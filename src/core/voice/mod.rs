@@ -174,7 +174,7 @@ impl VoiceEngine {
 
         #[cfg(feature = "voice-native")]
         {
-            let calls = self.get_or_init_calls(_assistant_index)?;
+            let calls = self.get_or_init_calls(assistant_index)?;
             let stream_src = track.stream_url.clone();
             let source = if is_video {
                 tgcalls::Source::from(stream_src.as_str())

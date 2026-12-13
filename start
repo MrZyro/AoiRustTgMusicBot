@@ -1,23 +1,36 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-mkdir -p "$HOME/.local/bin"
+mkdir -p "$HOME/.local/bin" "$HOME/.local/aoi-libs"
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/cargo/bin:$PATH"
 
-# 1. Discover any rootless APT prefix created by Aoi Hosting (e.g. .apt, ../.apt, $HOME/.apt)
-APT_ROOT=""
-for candidate in "$PWD/.apt" "$PWD/../.apt" "$HOME/.apt" "${APT_DIR:-}" "${BUILDPACK_DIR:-}"; do
-  if [ -n "$candidate" ] && [ -d "$candidate/usr/bin" ]; then
-    APT_ROOT="$candidate"
+# 1. Locate C compiler first (Aoi Hosting puts gcc in /tmp/mall/bp_envN/apt_root/usr/bin/gcc)
+LINKER_BIN=""
+for bin in gcc cc x86_64-linux-gnu-gcc gcc-13 gcc-12 gcc-11 clang; do
+  if command -v "$bin" >/dev/null 2>&1; then
+    LINKER_BIN="$(command -v "$bin")"
     break
   fi
 done
+
+# 2. Detect rootless APT prefix directly from LINKER_BIN (e.g. /tmp/mall/bp_env2/apt_root) or common dirs
+APT_ROOT=""
+if [[ "$LINKER_BIN" == */usr/bin/* ]] && [[ "$LINKER_BIN" != /usr/bin/* ]]; then
+  APT_ROOT="${LINKER_BIN%/usr/bin/*}"
+else
+  for candidate in "$PWD/.apt" "$PWD/../.apt" "$HOME/.apt" /tmp/mall/bp_env*/apt_root "${APT_DIR:-}" "${BUILDPACK_DIR:-}"; do
+    if [ -n "$candidate" ] && [ -d "$candidate/usr/bin" ]; then
+      APT_ROOT="$candidate"
+      break
+    fi
+  done
+fi
 
 if [ -n "$APT_ROOT" ]; then
   echo "[start] Detected rootless APT prefix: $APT_ROOT"
   export PATH="$APT_ROOT/usr/bin:$APT_ROOT/bin:$PATH"
   export LD_LIBRARY_PATH="$APT_ROOT/usr/lib/x86_64-linux-gnu:$APT_ROOT/usr/lib:$APT_ROOT/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
-  export LIBRARY_PATH="$APT_ROOT/usr/lib/x86_64-linux-gnu:$APT_ROOT/usr/lib:$APT_ROOT/lib/x86_64-linux-gnu:${LIBRARY_PATH:-}"
+  export LIBRARY_PATH="$HOME/.local/aoi-libs:$APT_ROOT/usr/lib/x86_64-linux-gnu:$APT_ROOT/usr/lib:$APT_ROOT/lib/x86_64-linux-gnu:${LIBRARY_PATH:-}"
   export C_INCLUDE_PATH="$APT_ROOT/usr/include/x86_64-linux-gnu:$APT_ROOT/usr/include:${C_INCLUDE_PATH:-}"
   export CPATH="$APT_ROOT/usr/include/x86_64-linux-gnu:$APT_ROOT/usr/include:${CPATH:-}"
   export PKG_CONFIG_PATH="$APT_ROOT/usr/lib/x86_64-linux-gnu/pkgconfig:$APT_ROOT/usr/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
@@ -30,64 +43,79 @@ if [ -n "$APT_ROOT" ]; then
       export PATH="$gcc_libexec:$PATH"
     fi
   done
+
+  # Re-check LINKER_BIN after updating PATH
+  if [ -z "$LINKER_BIN" ]; then
+    for bin in gcc cc x86_64-linux-gnu-gcc gcc-13 gcc-12 gcc-11 clang; do
+      if command -v "$bin" >/dev/null 2>&1; then
+        LINKER_BIN="$(command -v "$bin")"
+        break
+      fi
+    done
+  fi
+
+  # 3. CRITICAL FIX for rootless APT:
+  # Debian's libc6-dev ships GNU ld linker scripts (libc.so, libm.so, libpthread.so) with hardcoded
+  # absolute paths like /usr/lib/x86_64-linux-gnu/libc_nonshared.a which fail when unpacked under $APT_ROOT.
+  # Rewrite those scripts into $HOME/.local/aoi-libs (searched first via -L) pointing to the real files.
+  for ldscript in libc.so libm.so libpthread.so; do
+    src_script="$APT_ROOT/usr/lib/x86_64-linux-gnu/$ldscript"
+    if [ -f "$src_script" ] && head -c 64 "$src_script" 2>/dev/null | grep -q "GNU ld script"; then
+      out_script="$HOME/.local/aoi-libs/$ldscript"
+      cp "$src_script" "$out_script"
+      for abs_path in $(grep -oE '/(usr/)?lib(64)?/[A-Za-z0-9_./+-]+' "$out_script" | sort -u); do
+        if [ ! -e "$abs_path" ] && [ -e "$APT_ROOT$abs_path" ]; then
+          sed -i "s|$abs_path|$APT_ROOT$abs_path|g" "$out_script"
+        fi
+      done
+      echo "[start] Patched rootless linker script: $out_script"
+    fi
+  done
 fi
 
-# 2. Locate C compiler / linker (rootless APT often installs gcc-12 / x86_64-linux-gnu-gcc without a 'cc' symlink)
-LINKER_BIN=""
-for bin in cc gcc x86_64-linux-gnu-gcc gcc-13 gcc-12 gcc-11 clang; do
-  if command -v "$bin" >/dev/null 2>&1; then
-    LINKER_BIN="$(command -v "$bin")"
-    break
-  fi
-done
-
 if [ -z "$LINKER_BIN" ]; then
-  echo "[start] ERROR: No C compiler/linker (cc/gcc/clang) found in PATH: $PATH"
-  echo "[start] On Aoi Hosting, enable Buildpacks: gcc + ffmpeg and APT packages: build-essential, gcc, binutils, libc6-dev, then Rebuild."
+  echo "[start] ERROR: No C compiler/linker (gcc/cc/clang) found in PATH: $PATH"
+  echo "[start] On Aoi Hosting, enable Buildpacks: FFmpeg + GCC + APT, then Rebuild."
   exit 1
 fi
 
 echo "[start] Using C linker: $LINKER_BIN"
 
-# Ensure 'cc' exists in PATH for Cargo build scripts (proc-macro2, ring, aws-lc-sys, etc.)
-if ! command -v cc >/dev/null 2>&1; then
-  cat > "$HOME/.local/bin/cc" <<EOF
-#!/usr/bin/env bash
-exec "$LINKER_BIN" "\$@"
-EOF
-  chmod +x "$HOME/.local/bin/cc"
-fi
-
-export CC="${CC:-$LINKER_BIN}"
-export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$LINKER_BIN"
-export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="$LINKER_BIN"
-
-# If running under rootless APT, pass -B and -L flags so gcc finds crt1.o/libc even outside /usr
+# 4. Create a wrapper for cc/gcc that passes rootless -B, -L, and -I search paths
+GCC_EXTRA_FLAGS=""
 if [ -n "$APT_ROOT" ]; then
-  GCC_EXTRA_FLAGS=""
-  for dir in "$APT_ROOT/usr/lib/x86_64-linux-gnu" "$APT_ROOT/usr/lib" "$APT_ROOT"/usr/lib/gcc/*/*; do
+  GCC_EXTRA_FLAGS="-L$HOME/.local/aoi-libs"
+  for dir in "$APT_ROOT/usr/lib/x86_64-linux-gnu" "$APT_ROOT/usr/lib" "$APT_ROOT/lib/x86_64-linux-gnu" "$APT_ROOT"/usr/lib/gcc/*/*; do
     if [ -d "$dir" ]; then
       GCC_EXTRA_FLAGS="$GCC_EXTRA_FLAGS -B$dir -L$dir"
     fi
   done
-  cat > "$HOME/.local/bin/aoi-cc" <<EOF
+  for inc in "$APT_ROOT/usr/include/x86_64-linux-gnu" "$APT_ROOT/usr/include"; do
+    if [ -d "$inc" ]; then
+      GCC_EXTRA_FLAGS="$GCC_EXTRA_FLAGS -isystem $inc"
+    fi
+  done
+fi
+
+cat > "$HOME/.local/bin/aoi-cc" <<EOF
 #!/usr/bin/env bash
 exec "$LINKER_BIN" $GCC_EXTRA_FLAGS "\$@"
 EOF
-  chmod +x "$HOME/.local/bin/aoi-cc"
-  export CC="$HOME/.local/bin/aoi-cc"
-  export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$HOME/.local/bin/aoi-cc"
-  cp "$HOME/.local/bin/aoi-cc" "$HOME/.local/bin/cc"
-fi
+chmod +x "$HOME/.local/bin/aoi-cc"
+cp "$HOME/.local/bin/aoi-cc" "$HOME/.local/bin/cc"
 
-# 3. Auto-install Rust toolchain if the hosting container doesn't have cargo yet
+export CC="$HOME/.local/bin/aoi-cc"
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$HOME/.local/bin/aoi-cc"
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="$HOME/.local/bin/aoi-cc"
+
+# 5. Auto-install Rust toolchain if the hosting container doesn't have cargo yet
 if ! command -v cargo >/dev/null 2>&1; then
   echo "[start] Rust toolchain not found — installing stable rustup into \$HOME/.cargo..."
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
   export PATH="$HOME/.cargo/bin:$PATH"
 fi
 
-# 4. Build release binary if not already built
+# 6. Build release binary if not already built
 if [ ! -x "./target/release/aoitgmusicbot" ]; then
   echo "[start] Building aoitgmusicbot (release, low-RAM mode)..."
   CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}" cargo build --release

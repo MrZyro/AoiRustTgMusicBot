@@ -1,21 +1,29 @@
 {
   "name": "AoiMusic Bot (Rust)",
   "description": "100% Rust Telegram Voice Chat Music, Video Streaming & Group Management Bot powered by Teloxide, Ferogram, TgCalls, Aoi Music API, and MongoDB.",
+  "website": "https://www.aoinetwork.in",
+  "keywords": [
+    "telegram",
+    "music",
+    "rust",
+    "ffmpeg",
+    "mongodb",
+    "bot"
+  ],
   "branch": "main",
   "start_command": "bash start",
   "buildpacks": [
     "ffmpeg",
-    "gcc"
+    "gcc",
+    "apt"
   ],
   "apt_packages": [
-    "build-essential",
-    "gcc",
-    "binutils",
-    "libc6-dev",
     "curl",
     "pkg-config",
     "libssl-dev",
-    "ca-certificates"
+    "ca-certificates",
+    "libc6-dev",
+    "binutils"
   ],
   "recommended_ram": 1024,
   "env": {
@@ -59,7 +67,7 @@
       "required": true
     },
     "MEDIA_API_URL": {
-      "description": "Aoi Music API base URL (https://www.aoinetwork.in or https://host-repository.vercel.app)",
+      "description": "Aoi Music API base URL",
       "value": "https://www.aoinetwork.in",
       "required": false
     },

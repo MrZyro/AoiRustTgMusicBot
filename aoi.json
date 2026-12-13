@@ -8,6 +8,10 @@
     "gcc"
   ],
   "apt_packages": [
+    "build-essential",
+    "gcc",
+    "binutils",
+    "libc6-dev",
     "curl",
     "pkg-config",
     "libssl-dev",

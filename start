@@ -1,20 +1,96 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export PATH="$HOME/.cargo/bin:/usr/local/cargo/bin:$PATH"
+mkdir -p "$HOME/.local/bin"
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/cargo/bin:$PATH"
 
-# Auto-install Rust toolchain if the hosting container doesn't have cargo yet
+# 1. Discover any rootless APT prefix created by Aoi Hosting (e.g. .apt, ../.apt, $HOME/.apt)
+APT_ROOT=""
+for candidate in "$PWD/.apt" "$PWD/../.apt" "$HOME/.apt" "${APT_DIR:-}" "${BUILDPACK_DIR:-}"; do
+  if [ -n "$candidate" ] && [ -d "$candidate/usr/bin" ]; then
+    APT_ROOT="$candidate"
+    break
+  fi
+done
+
+if [ -n "$APT_ROOT" ]; then
+  echo "[start] Detected rootless APT prefix: $APT_ROOT"
+  export PATH="$APT_ROOT/usr/bin:$APT_ROOT/bin:$PATH"
+  export LD_LIBRARY_PATH="$APT_ROOT/usr/lib/x86_64-linux-gnu:$APT_ROOT/usr/lib:$APT_ROOT/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
+  export LIBRARY_PATH="$APT_ROOT/usr/lib/x86_64-linux-gnu:$APT_ROOT/usr/lib:$APT_ROOT/lib/x86_64-linux-gnu:${LIBRARY_PATH:-}"
+  export C_INCLUDE_PATH="$APT_ROOT/usr/include/x86_64-linux-gnu:$APT_ROOT/usr/include:${C_INCLUDE_PATH:-}"
+  export CPATH="$APT_ROOT/usr/include/x86_64-linux-gnu:$APT_ROOT/usr/include:${CPATH:-}"
+  export PKG_CONFIG_PATH="$APT_ROOT/usr/lib/x86_64-linux-gnu/pkgconfig:$APT_ROOT/usr/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+
+  # Expose GCC internal executables (cc1, collect2, lto1) in rootless APT
+  for gcc_libexec in "$APT_ROOT"/usr/lib/gcc/*/* "$APT_ROOT"/usr/libexec/gcc/*/*; do
+    if [ -d "$gcc_libexec" ]; then
+      export COMPILER_PATH="$gcc_libexec:${COMPILER_PATH:-}"
+      export LIBRARY_PATH="$gcc_libexec:${LIBRARY_PATH:-}"
+      export PATH="$gcc_libexec:$PATH"
+    fi
+  done
+fi
+
+# 2. Locate C compiler / linker (rootless APT often installs gcc-12 / x86_64-linux-gnu-gcc without a 'cc' symlink)
+LINKER_BIN=""
+for bin in cc gcc x86_64-linux-gnu-gcc gcc-13 gcc-12 gcc-11 clang; do
+  if command -v "$bin" >/dev/null 2>&1; then
+    LINKER_BIN="$(command -v "$bin")"
+    break
+  fi
+done
+
+if [ -z "$LINKER_BIN" ]; then
+  echo "[start] ERROR: No C compiler/linker (cc/gcc/clang) found in PATH: $PATH"
+  echo "[start] On Aoi Hosting, enable Buildpacks: gcc + ffmpeg and APT packages: build-essential, gcc, binutils, libc6-dev, then Rebuild."
+  exit 1
+fi
+
+echo "[start] Using C linker: $LINKER_BIN"
+
+# Ensure 'cc' exists in PATH for Cargo build scripts (proc-macro2, ring, aws-lc-sys, etc.)
+if ! command -v cc >/dev/null 2>&1; then
+  cat > "$HOME/.local/bin/cc" <<EOF
+#!/usr/bin/env bash
+exec "$LINKER_BIN" "\$@"
+EOF
+  chmod +x "$HOME/.local/bin/cc"
+fi
+
+export CC="${CC:-$LINKER_BIN}"
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$LINKER_BIN"
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="$LINKER_BIN"
+
+# If running under rootless APT, pass -B and -L flags so gcc finds crt1.o/libc even outside /usr
+if [ -n "$APT_ROOT" ]; then
+  GCC_EXTRA_FLAGS=""
+  for dir in "$APT_ROOT/usr/lib/x86_64-linux-gnu" "$APT_ROOT/usr/lib" "$APT_ROOT"/usr/lib/gcc/*/*; do
+    if [ -d "$dir" ]; then
+      GCC_EXTRA_FLAGS="$GCC_EXTRA_FLAGS -B$dir -L$dir"
+    fi
+  done
+  cat > "$HOME/.local/bin/aoi-cc" <<EOF
+#!/usr/bin/env bash
+exec "$LINKER_BIN" $GCC_EXTRA_FLAGS "\$@"
+EOF
+  chmod +x "$HOME/.local/bin/aoi-cc"
+  export CC="$HOME/.local/bin/aoi-cc"
+  export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$HOME/.local/bin/aoi-cc"
+  cp "$HOME/.local/bin/aoi-cc" "$HOME/.local/bin/cc"
+fi
+
+# 3. Auto-install Rust toolchain if the hosting container doesn't have cargo yet
 if ! command -v cargo >/dev/null 2>&1; then
   echo "[start] Rust toolchain not found — installing stable rustup into \$HOME/.cargo..."
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
   export PATH="$HOME/.cargo/bin:$PATH"
 fi
 
-# Build release binary if not already built
+# 4. Build release binary if not already built
 if [ ! -x "./target/release/aoitgmusicbot" ]; then
-  echo "[start] Building aoitgmusicbot (release)..."
-  # Limit parallelism on 512MB/1GB hosting containers to avoid OOM
-  CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}" cargo build --release
+  echo "[start] Building aoitgmusicbot (release, low-RAM mode)..."
+  CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}" cargo build --release
 fi
 
 exec ./target/release/aoitgmusicbot

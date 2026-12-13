@@ -35,6 +35,7 @@ pub fn parse_command(text: &str) -> Option<(String, String)> {
 
 pub async fn run_bot(state: Arc<AppState>) -> anyhow::Result<()> {
     let bot = Bot::new(state.config.bot_token.clone());
+    state.voice.attach_bot(bot.clone());
     let me = bot.get_me().await?;
     info!("Bot authenticated as @{} (id={})", me.username(), me.id);
 
@@ -132,6 +133,9 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, state: Arc<AppState>) -> Re
                 let _ = bot.delete_message(msg.chat.id, msg.id).await;
             }
             let _ = bot.answer_callback_query(q.id.clone()).await;
+            return Ok(());
+        }
+        if tools::handle_tools_callback(&bot, &q, &state, data).await? {
             return Ok(());
         }
         admins::handle_admin_callback(&bot, &q, &state, data).await?;

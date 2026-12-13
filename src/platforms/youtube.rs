@@ -187,6 +187,7 @@ impl YouTubePlatform {
         let canonical = format!("https://www.youtube.com/watch?v={vid}");
 
         // Primary: www.aoinetwork.in `/api/{audio|video}/{vid}?key=...` (via `api.link`)
+        let mut api_err = String::from("no stream URL returned");
         match self
             .api
             .link(&canonical, kind, if video { Some(720) } else { None })
@@ -213,31 +214,26 @@ impl YouTubePlatform {
                 warn!("AoiMusic API returned no stream URL for {vid}");
             }
             Err(e) => {
-                warn!("AoiMusic API failed for {vid}: {e}");
+                api_err = e.to_string();
+                warn!("AoiMusic API failed for {vid}: {api_err}");
             }
         }
 
         // Secondary: standalone yt-dlp binary if installed
-        if let Ok(meta) = self.yt_dlp_fallback(&canonical, video).await {
-            return Ok(meta);
+        match self.yt_dlp_fallback(&canonical, video).await {
+            Ok(meta) if meta.stream_url.is_some() => return Ok(meta),
+            Ok(_) => {}
+            Err(e) => {
+                warn!("yt-dlp fallback failed for {vid}: {e}");
+                return Err(anyhow!(
+                    "Stream resolution failed for `{vid}` via AoiMusic API ({api_err}) and fallback ({e})"
+                ));
+            }
         }
 
-        // Metadata-only fallback via oEmbed so queue/UI still works cleanly
-        let title = match known_title {
-            Some(t) if !t.is_empty() => t,
-            _ => self.fetch_oembed_title(&canonical).await.unwrap_or_else(|_| vid.to_string()),
-        };
-
-        Ok(TrackMetadata {
-            id: vid.to_string(),
-            title,
-            duration_secs: known_dur,
-            duration_label: seconds_to_time(known_dur),
-            thumbnail: Some(format!("https://i.ytimg.com/vi/{vid}/hq720.jpg")),
-            source_url: canonical,
-            stream_url: None,
-            platform: "youtube",
-        })
+        Err(anyhow!(
+            "Stream resolution failed for `{vid}` via AoiMusic API: {api_err}"
+        ))
     }
 
     async fn fetch_oembed_title(&self, url: &str) -> Result<String> {

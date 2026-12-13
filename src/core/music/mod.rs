@@ -163,6 +163,13 @@ impl QueueManager {
         count
     }
 
+    pub fn loop_mode(&self, chat_id: i64) -> LoopMode {
+        self.chats
+            .get(&chat_id)
+            .map(|q| q.loop_mode)
+            .unwrap_or(LoopMode::Off)
+    }
+
     pub fn set_loop(&self, chat_id: i64, mode: LoopMode) {
         self.chats.entry(chat_id).or_default().loop_mode = mode;
     }

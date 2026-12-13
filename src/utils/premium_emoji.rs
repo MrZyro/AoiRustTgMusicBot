@@ -213,19 +213,17 @@ pub fn format_now_playing_card(
     source_url: Option<&str>,
 ) -> String {
     let safe_title = escape_html(title);
+    let safe_user = escape_html(requested_by);
     let title_link = match source_url {
         Some(u) if !u.is_empty() => format!("<a href=\"{}\">{}</a>", escape_html(u), safe_title),
         _ => safe_title,
     };
     format!(
-        "{note} <b>{hdr}</b>\n\n{disc} <b>{t_lbl}:</b> {title_link}\n{eq} <b>{d_lbl}:</b> <code>{duration}</code> ({stream_type})\n{mic} <b>{r_lbl}:</b> {requested_by}",
+        "{note} <b>{hdr}</b>\n\n▸ <b>{t_lbl}:</b> {title_link}\n▸ <b>{d_lbl}:</b> <code>{duration}</code> <i>({stream_type})</i>\n▸ <b>{r_lbl}:</b> {safe_user}",
         note = pe("DOUBLE_MUSIC_NOTES"),
         hdr = to_small_caps("STARTED STREAMING"),
-        disc = pe("VINYL_DISC"),
         t_lbl = to_small_caps("TITLE"),
-        eq = pe("EQUALIZER"),
         d_lbl = to_small_caps("DURATION"),
-        mic = pe("MICROPHONE"),
         r_lbl = to_small_caps("REQUESTED BY"),
     )
 }

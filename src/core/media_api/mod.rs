@@ -394,6 +394,136 @@ impl AoiMusicApi {
         info!("AoiMusic API wrote {written} bytes to {}", path.display());
         Ok(path.to_path_buf())
     }
+
+    /// Download a resolved direct media stream URL to a local file in `dest_dir`
+    /// so `tgcalls` / `ffmpeg` plays from local disk without CDN/redirect drops.
+    pub async fn download_stream_to(
+        &self,
+        url: &str,
+        dest_dir: &Path,
+        file_stem: &str,
+        is_video: bool,
+    ) -> Result<PathBuf, AoiMusicApiError> {
+        let existing = Path::new(url);
+        if existing.exists() && existing.is_file() {
+            return Ok(existing.to_path_buf());
+        }
+
+        let mut req = self
+            .client
+            .get(url)
+            .header(
+                header::USER_AGENT,
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            );
+        if url.starts_with(&self.base_url) {
+            if let Some(ref key) = self.api_key {
+                if let Ok(val) = header::HeaderValue::from_str(key) {
+                    req = req.header("x-api-key", val);
+                }
+            }
+        }
+
+        let resp = req.send().await?;
+        let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if status.is_client_error() || status.is_server_error() {
+            let payload: Option<Value> = resp.json().await.ok();
+            return Err(Self::parse_api_error(status, payload));
+        }
+
+        if content_type.starts_with("text/html") || content_type.starts_with("application/json") {
+            let body_preview = resp.text().await.unwrap_or_default();
+            let snippet: String = body_preview.chars().take(180).collect();
+            return Err(AoiMusicApiError::Api {
+                status: 502,
+                code: "NON_MEDIA_RESPONSE".to_string(),
+                message: format!("Expected audio/video stream, got `{content_type}`: {snippet}"),
+                error_id: None,
+                payload: None,
+            });
+        }
+
+        let ext = if content_type.contains("webm") {
+            "webm"
+        } else if content_type.contains("ogg") || content_type.contains("opus") {
+            "ogg"
+        } else if content_type.contains("mpeg") || content_type.contains("mp3") {
+            "mp3"
+        } else if content_type.contains("aac") {
+            "aac"
+        } else if content_type.contains("mp4") || is_video {
+            "mp4"
+        } else {
+            "m4a"
+        };
+
+        let safe_stem: String = file_stem
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect();
+        tokio::fs::create_dir_all(dest_dir).await?;
+        let out_path = dest_dir.join(format!("{safe_stem}.{ext}"));
+
+        // Reuse valid cached file if already downloaded and non-empty
+        if let Ok(meta) = tokio::fs::metadata(&out_path).await {
+            if meta.len() > 2048 {
+                info!("Reusing cached media file {} ({} bytes)", out_path.display(), meta.len());
+                return Ok(out_path);
+            }
+        }
+
+        let tmp_path = dest_dir.join(format!("{safe_stem}.{ext}.part"));
+        let mut file = tokio::fs::File::create(&tmp_path).await?;
+        let mut stream = resp.bytes_stream();
+        let mut written = 0usize;
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk?;
+            file.write_all(&bytes).await?;
+            written += bytes.len();
+        }
+        file.flush().await?;
+        drop(file);
+
+        if written < 1024 {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(AoiMusicApiError::Api {
+                status: 502,
+                code: "EMPTY_MEDIA_STREAM".to_string(),
+                message: format!("Downloaded stream was too small ({written} bytes)"),
+                error_id: None,
+                payload: None,
+            });
+        }
+
+        tokio::fs::rename(&tmp_path, &out_path).await?;
+        info!(
+            "Downloaded stream ({written} bytes, content-type={content_type}) to {}",
+            out_path.display()
+        );
+        Ok(out_path)
+    }
+
+    /// Fetch raw image bytes (e.g., cover thumbnail) with a short timeout.
+    pub async fn fetch_bytes(&self, url: &str) -> Option<Vec<u8>> {
+        let resp = self
+            .client
+            .get(url)
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.bytes().await.ok().map(|b| b.to_vec())
+    }
 }
 
 #[cfg(test)]

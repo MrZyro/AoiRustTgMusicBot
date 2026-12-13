@@ -66,8 +66,8 @@ async fn main() -> Result<()> {
     );
 
     let voice = VoiceEngine::new();
-    voice.attach_assistants(assistants.clone());
     let queue = QueueManager::new();
+    voice.attach_runtime(assistants.clone(), media_api.clone(), queue.clone());
 
     let state = Arc::new(AppState {
         config: config.clone(),

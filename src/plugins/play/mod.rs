@@ -5,23 +5,37 @@
 use crate::core::music::{QueuedTrack, StreamKind};
 use crate::core::AppState;
 use crate::utils::premium_emoji::{escape_html, format_now_playing_card, pe, to_small_caps};
+use crate::utils::thumbnails::generate_now_playing_thumbnail;
+use std::path::Path;
 use std::sync::Arc;
 use teloxide::prelude::*;
-use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, ParseMode};
+use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, InputFile, LinkPreviewOptions, ParseMode};
+
+pub fn no_preview() -> LinkPreviewOptions {
+    LinkPreviewOptions {
+        is_disabled: true,
+        url: None,
+        prefer_small_media: false,
+        prefer_large_media: false,
+        show_above_text: false,
+    }
+}
 
 pub fn playback_controls_markup(chat_id: i64) -> InlineKeyboardMarkup {
     InlineKeyboardMarkup::new(vec![
         vec![
-            InlineKeyboardButton::callback("▶️", format!("ADMIN Resume|{chat_id}")),
-            InlineKeyboardButton::callback("⏸️", format!("ADMIN Pause|{chat_id}")),
-            InlineKeyboardButton::callback("⏭️", format!("ADMIN Skip|{chat_id}")),
-            InlineKeyboardButton::callback("⏹️", format!("ADMIN Stop|{chat_id}")),
+            InlineKeyboardButton::callback("▷", format!("ADMIN Resume|{chat_id}")),
+            InlineKeyboardButton::callback("II", format!("ADMIN Pause|{chat_id}")),
+            InlineKeyboardButton::callback("‣‣I", format!("ADMIN Skip|{chat_id}")),
+            InlineKeyboardButton::callback("▢", format!("ADMIN Stop|{chat_id}")),
         ],
         vec![
-            InlineKeyboardButton::callback("🔀", format!("ADMIN Shuffle|{chat_id}")),
-            InlineKeyboardButton::callback("🔁", format!("ADMIN Loop|{chat_id}")),
+            InlineKeyboardButton::callback("🔀 Shuffle", format!("ADMIN Shuffle|{chat_id}")),
+            InlineKeyboardButton::callback("🔁 Loop", format!("ADMIN Loop|{chat_id}")),
+        ],
+        vec![
             InlineKeyboardButton::callback("📋 Queue", format!("GetQueued {chat_id}")),
-            InlineKeyboardButton::callback("❌ Close", "close"),
+            InlineKeyboardButton::callback("✖ Close", "close"),
         ],
     ])
 }
@@ -81,12 +95,33 @@ pub async fn handle_play_command(
                 StreamKind::Audio
             };
 
-            let track = QueuedTrack {
+            let resolved_stream_url = match meta.stream_url.clone() {
+                Some(u) if !u.trim().is_empty() => u,
+                _ => {
+                    let _ = bot
+                        .edit_message_text(
+                            msg.chat.id,
+                            status_msg.id,
+                            format!(
+                                "{} <b>{}:</b>\n<blockquote>◈ No direct audio/video stream URL was returned for <b>{}</b>.</blockquote>",
+                                pe("CLOSE"),
+                                to_small_caps("STREAM UNAVAILABLE"),
+                                escape_html(&meta.title)
+                            ),
+                        )
+                        .parse_mode(ParseMode::Html)
+                        .link_preview_options(no_preview())
+                        .await;
+                    return Ok(());
+                }
+            };
+
+            let mut track = QueuedTrack {
                 id: meta.id.clone(),
                 title: meta.title.clone(),
                 duration_secs: meta.duration_secs,
                 duration_label: meta.duration_label.clone(),
-                stream_url: meta.stream_url.clone().unwrap_or_else(|| meta.source_url.clone()),
+                stream_url: resolved_stream_url.clone(),
                 source_url: Some(meta.source_url.clone()),
                 thumbnail: meta.thumbnail.clone(),
                 kind,
@@ -97,6 +132,46 @@ pub async fn handle_play_command(
 
             match state.queue.enqueue(target_chat_id, track.clone(), force_front) {
                 Ok(0) => {
+                    if kind != StreamKind::LiveRadio && resolved_stream_url.starts_with("http") {
+                        let _ = bot
+                            .edit_message_text(
+                                msg.chat.id,
+                                status_msg.id,
+                                format!("{} <b>{}...</b>", pe("DOWNLOAD"), to_small_caps("DOWNLOADING")),
+                            )
+                            .parse_mode(ParseMode::Html)
+                            .await;
+                        let stem = format!("{target_chat_id}_{}", track.id);
+                        match state
+                            .media_api
+                            .download_stream_to(&resolved_stream_url, Path::new("downloads"), &stem, is_video)
+                            .await
+                        {
+                            Ok(local_path) => {
+                                track.stream_url = local_path.to_string_lossy().into_owned();
+                            }
+                            Err(e) => {
+                                tracing::error!("Media download failed for {target_chat_id}: {e}");
+                                state.queue.clear(target_chat_id);
+                                let _ = bot
+                                    .edit_message_text(
+                                        msg.chat.id,
+                                        status_msg.id,
+                                        format!(
+                                            "{} <b>{}:</b>\n<blockquote>◈ {}</blockquote>",
+                                            pe("CLOSE"),
+                                            to_small_caps("DOWNLOAD FAILED"),
+                                            escape_html(&e.to_string())
+                                        ),
+                                    )
+                                    .parse_mode(ParseMode::Html)
+                                    .link_preview_options(no_preview())
+                                    .await;
+                                return Ok(());
+                            }
+                        }
+                    }
+
                     let assistant_idx = state
                         .assistants
                         .assign_for_chat(target_chat_id)
@@ -108,43 +183,88 @@ pub async fn handle_play_command(
                         .await
                     {
                         tracing::error!("VoiceEngine join_call failed for {target_chat_id}: {e}");
-                        let _ = state.queue.clear(target_chat_id);
+                        state.queue.clear(target_chat_id);
                         let _ = bot
                             .edit_message_text(
                                 msg.chat.id,
                                 status_msg.id,
-                                format!("{} <b>VC JOIN FAILED:</b> {}", pe("ERROR"), escape_html(&e.to_string())),
+                                format!(
+                                    "{} <b>{}:</b>\n<blockquote>◈ {}</blockquote>",
+                                    pe("CLOSE"),
+                                    to_small_caps("VC JOIN FAILED"),
+                                    escape_html(&e.to_string())
+                                ),
                             )
                             .parse_mode(ParseMode::Html)
+                            .link_preview_options(no_preview())
                             .await;
                         return Ok(());
                     }
+
+                    let stream_label = if kind == StreamKind::LiveRadio {
+                        "Radio"
+                    } else if is_video {
+                        "Video"
+                    } else {
+                        "Audio"
+                    };
                     let card = format_now_playing_card(
                         &meta.title,
                         &meta.duration_label,
                         &user_name,
-                        if is_video { "Video" } else { "Audio" },
+                        stream_label,
                         Some(&meta.source_url),
                     );
-                    let _ = bot
-                        .edit_message_text(msg.chat.id, status_msg.id, card)
-                        .parse_mode(ParseMode::Html)
-                        .reply_markup(playback_controls_markup(target_chat_id))
-                        .await;
+
+                    // Try sending generated Now-Playing thumbnail card; fall back to link-preview-disabled text card.
+                    let mut sent_photo = false;
+                    if let Some(ref thumb_url) = meta.thumbnail {
+                        if let Some(cover_bytes) = state.media_api.fetch_bytes(thumb_url).await {
+                            let thumb_out = Path::new("downloads").join(format!("thumb_{target_chat_id}_{}.png", meta.id));
+                            if let Ok(path) = generate_now_playing_thumbnail(
+                                Some(&cover_bytes),
+                                Path::new("assets/now_playing_base.png"),
+                                &thumb_out,
+                            ) {
+                                if bot
+                                    .send_photo(msg.chat.id, InputFile::file(path))
+                                    .caption(card.clone())
+                                    .parse_mode(ParseMode::Html)
+                                    .reply_markup(playback_controls_markup(target_chat_id))
+                                    .await
+                                    .is_ok()
+                                {
+                                    let _ = bot.delete_message(msg.chat.id, status_msg.id).await;
+                                    sent_photo = true;
+                                }
+                            }
+                        }
+                    }
+
+                    if !sent_photo {
+                        let _ = bot
+                            .edit_message_text(msg.chat.id, status_msg.id, card)
+                            .parse_mode(ParseMode::Html)
+                            .link_preview_options(no_preview())
+                            .reply_markup(playback_controls_markup(target_chat_id))
+                            .await;
+                    }
                 }
                 Ok(pos) => {
                     let text = format!(
-                        "{} <b>{} #{}</b>\n{} <b>{}</b> (<code>{}</code>)",
+                        "{} <b>{} #{}</b>\n\n▸ <b>{}:</b> {}\n▸ <b>{}:</b> <code>{}</code>",
                         pe("QUEUE_LIST"),
                         to_small_caps("ADDED TO QUEUE"),
                         pos,
-                        pe("MUSIC_NOTE"),
-                        crate::utils::premium_emoji::escape_html(&meta.title),
+                        to_small_caps("TITLE"),
+                        escape_html(&meta.title),
+                        to_small_caps("DURATION"),
                         meta.duration_label
                     );
                     let _ = bot
                         .edit_message_text(msg.chat.id, status_msg.id, text)
                         .parse_mode(ParseMode::Html)
+                        .link_preview_options(no_preview())
                         .await;
                 }
                 Err(e) => {

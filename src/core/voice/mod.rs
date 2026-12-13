@@ -2,17 +2,24 @@
 //!
 //! Reimplements `AoiMusic/core/call.py` with:
 //! - Concurrent multi-group call state tracking
-//! - Zero-RAM-buffering FFmpeg audio/video streaming & seeking (`tokio::process::Command`)
+//! - Local-first media caching + FFmpeg audio/video streaming & seeking
 //! - Pause, resume, mute, unmute, seek, stop, stream replacement
-//! - Automatic disconnection recovery & idle auto-leave scheduling
+//! - Automatic queue advance & cleanup on `tgcalls::GroupEvent::StreamEnded`
 //! - Native Telegram WebRTC transport via `tgcalls::Calls` + `ferogram` (`--features voice-native`)
 
-use crate::core::music::{QueuedTrack, StreamKind};
+use crate::core::media_api::AoiMusicApi;
+use crate::core::music::{QueueManager, QueuedTrack, StreamKind};
 use crate::core::userbot::AssistantManager;
+use crate::utils::premium_emoji::{format_now_playing_card, pe, to_small_caps};
 use anyhow::{anyhow, Result};
 use dashmap::DashMap;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
+#[allow(unused_imports)]
+use std::time::{Duration, Instant};
+use teloxide::prelude::*;
+use teloxide::types::{LinkPreviewOptions, ParseMode};
 use tokio::process::Command;
 use tracing::{info, warn};
 
@@ -37,7 +44,11 @@ pub struct ActiveCall {
 #[derive(Clone, Default)]
 pub struct VoiceEngine {
     active_calls: Arc<DashMap<i64, ActiveCall>>,
+    last_started: Arc<DashMap<i64, Instant>>,
     assistants: Arc<OnceLock<AssistantManager>>,
+    media_api: Arc<OnceLock<AoiMusicApi>>,
+    queue: Arc<OnceLock<QueueManager>>,
+    bot: Arc<OnceLock<Bot>>,
     #[cfg(feature = "voice-native")]
     tgcalls_by_assistant: Arc<DashMap<usize, Arc<tgcalls::Calls>>>,
 }
@@ -49,6 +60,53 @@ impl VoiceEngine {
 
     pub fn attach_assistants(&self, assistants: AssistantManager) {
         let _ = self.assistants.set(assistants);
+    }
+
+    pub fn attach_runtime(
+        &self,
+        assistants: AssistantManager,
+        media_api: AoiMusicApi,
+        queue: QueueManager,
+    ) {
+        let _ = self.assistants.set(assistants);
+        let _ = self.media_api.set(media_api);
+        let _ = self.queue.set(queue);
+    }
+
+    pub fn attach_bot(&self, bot: Bot) {
+        let _ = self.bot.set(bot);
+    }
+
+    async fn resolve_playable_source(&self, chat_id: i64, track: &mut QueuedTrack) -> Result<String> {
+        let raw = track.stream_url.trim().to_string();
+        if raw.is_empty() {
+            return Err(anyhow!("Empty stream URL for track `{}`", track.title));
+        }
+        if track.kind == StreamKind::LiveRadio {
+            return Ok(raw);
+        }
+        if Path::new(&raw).exists() {
+            return Ok(raw);
+        }
+        if raw.contains("youtube.com/watch") || raw.contains("youtu.be/") {
+            return Err(anyhow!(
+                "Cannot stream webpage URL directly; media API did not return a direct audio/video stream"
+            ));
+        }
+        if raw.starts_with("http://") || raw.starts_with("https://") {
+            if let Some(api) = self.media_api.get() {
+                let is_video = matches!(track.kind, StreamKind::Video | StreamKind::TelegramVideo);
+                let stem = format!("{chat_id}_{}", track.id);
+                let local_path = api
+                    .download_stream_to(&raw, Path::new("downloads"), &stem, is_video)
+                    .await
+                    .map_err(|e| anyhow!("Media download failed: {e}"))?;
+                let local_str = local_path.to_string_lossy().into_owned();
+                track.stream_url = local_str.clone();
+                return Ok(local_str);
+            }
+        }
+        Ok(raw)
     }
 
     #[cfg(feature = "voice-native")]
@@ -72,11 +130,102 @@ impl VoiceEngine {
                 .build(),
         );
         self.tgcalls_by_assistant.insert(assistant_index, calls.clone());
+        self.spawn_event_listener(assistant_index, &calls);
         Ok(calls)
     }
 
-    /// Build FFmpeg arguments for streaming audio or video to Telegram group calls
-    /// (48kHz stereo signed 16-bit PCM for audio, H.264/YUV420P for video, optional seek).
+    #[cfg(feature = "voice-native")]
+    fn spawn_event_listener(&self, assistant_index: usize, calls: &Arc<tgcalls::Calls>) {
+        let mut events = calls.events();
+        let engine = self.clone();
+        tokio::spawn(async move {
+            while let Some((chat, event)) = events.next().await {
+                let chat_id = chat.get();
+                match event {
+                    tgcalls::Event::Group(tgcalls::GroupEvent::StreamEnded(..)) => {
+                        if let Some(ts) = engine.last_started.get(&chat_id) {
+                            if ts.elapsed() < Duration::from_secs(2) {
+                                continue;
+                            }
+                        }
+                        if !engine.active_calls.contains_key(&chat_id) {
+                            continue;
+                        }
+                        info!("StreamEnded in chat {chat_id} (assistant #{assistant_index})");
+                        engine.handle_track_finished(chat_id).await;
+                    }
+                    tgcalls::Event::Group(
+                        tgcalls::GroupEvent::Left | tgcalls::GroupEvent::Ended,
+                    ) => {
+                        info!("Voice chat {chat_id} left/ended (assistant #{assistant_index})");
+                        engine.active_calls.remove(&chat_id);
+                        if let Some(q) = engine.queue.get() {
+                            q.clear(chat_id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    #[allow(dead_code)]
+    async fn handle_track_finished(&self, chat_id: i64) {
+        let next = self.queue.get().and_then(|q| q.advance(chat_id));
+        if let Some(next_track) = next {
+            match self.change_stream(chat_id, next_track.clone()).await {
+                Ok(()) => {
+                    if let Some(bot) = self.bot.get() {
+                        let stream_type = match next_track.kind {
+                            StreamKind::Video | StreamKind::TelegramVideo => "Video",
+                            StreamKind::LiveRadio => "Radio",
+                            _ => "Audio",
+                        };
+                        let card = format_now_playing_card(
+                            &next_track.title,
+                            &next_track.duration_label,
+                            &next_track.requested_by,
+                            stream_type,
+                            next_track.source_url.as_deref(),
+                        );
+                        let _ = bot
+                            .send_message(ChatId(chat_id), card)
+                            .parse_mode(ParseMode::Html)
+                            .link_preview_options(LinkPreviewOptions {
+                                is_disabled: true,
+                                url: None,
+                                prefer_small_media: false,
+                                prefer_large_media: false,
+                                show_above_text: false,
+                            })
+                            .reply_markup(crate::plugins::play::playback_controls_markup(chat_id))
+                            .await;
+                    }
+                }
+                Err(e) => {
+                    warn!("Auto-advance failed in chat {chat_id}: {e}");
+                    let _ = self.stop_stream(chat_id).await;
+                }
+            }
+        } else {
+            let _ = self.stop_stream(chat_id).await;
+            if let Some(bot) = self.bot.get() {
+                let _ = bot
+                    .send_message(
+                        ChatId(chat_id),
+                        format!(
+                            "{} <b>{}</b>\n<blockquote>◈ Queue finished. Left the voice chat.</blockquote>",
+                            pe("STOP"),
+                            to_small_caps("STREAM ENDED")
+                        ),
+                    )
+                    .parse_mode(ParseMode::Html)
+                    .await;
+            }
+        }
+    }
+
+    /// Build FFmpeg arguments for streaming audio or video to Telegram group calls.
     pub fn build_ffmpeg_args(
         input_source: &str,
         kind: StreamKind,
@@ -164,21 +313,22 @@ impl VoiceEngine {
         &self,
         chat_id: i64,
         assistant_index: usize,
-        track: QueuedTrack,
+        mut track: QueuedTrack,
     ) -> Result<()> {
         let is_video = matches!(track.kind, StreamKind::Video | StreamKind::TelegramVideo);
+        let stream_src = self.resolve_playable_source(chat_id, &mut track).await?;
         info!(
-            "VoiceEngine joining chat {chat_id} via assistant #{assistant_index} (video={is_video}): {}",
+            "VoiceEngine joining chat {chat_id} via assistant #{assistant_index} (video={is_video}, src={stream_src}): {}",
             track.title
         );
+
+        self.last_started.insert(chat_id, Instant::now());
 
         #[cfg(feature = "voice-native")]
         {
             let calls = self.get_or_init_calls(assistant_index)?;
-            let stream_src = track.stream_url.clone();
             let source = if is_video {
-                tgcalls::Source::from(stream_src.as_str())
-                    .video(tgcalls::VideoQuality::new(1280, 720, 30))
+                tgcalls::Source::from(stream_src.as_str()).video(tgcalls::VideoQuality::HD_720)
             } else {
                 tgcalls::Source::from(stream_src.as_str()).audio_only()
             };
@@ -203,26 +353,34 @@ impl VoiceEngine {
         Ok(())
     }
 
-    pub async fn change_stream(&self, chat_id: i64, track: QueuedTrack) -> Result<()> {
-        if let Some(mut call) = self.active_calls.get_mut(&chat_id) {
-            let _assistant_index = call.assistant_index;
+    pub async fn change_stream(&self, chat_id: i64, mut track: QueuedTrack) -> Result<()> {
+        if let Some(existing) = self.active_calls.get(&chat_id) {
+            let assistant_index = existing.assistant_index;
+            drop(existing);
             let is_video = matches!(track.kind, StreamKind::Video | StreamKind::TelegramVideo);
+            let stream_src = self.resolve_playable_source(chat_id, &mut track).await?;
+            self.last_started.insert(chat_id, Instant::now());
 
             #[cfg(feature = "voice-native")]
             {
-                let calls = self.get_or_init_calls(_assistant_index)?;
+                let calls = self.get_or_init_calls(assistant_index)?;
                 let source = if is_video {
-                    tgcalls::Source::from(track.stream_url.as_str())
-                        .video(tgcalls::VideoQuality::new(1280, 720, 30))
+                    tgcalls::Source::from(stream_src.as_str()).video(tgcalls::VideoQuality::HD_720)
                 } else {
-                    tgcalls::Source::from(track.stream_url.as_str()).audio_only()
+                    tgcalls::Source::from(stream_src.as_str()).audio_only()
                 };
-                calls.play(chat_id, source).await.map_err(|e| anyhow!("tgcalls switch failed: {e}"))?;
+                calls
+                    .play(chat_id, source)
+                    .await
+                    .map_err(|e| anyhow!("tgcalls switch failed: {e}"))?;
             }
+            let _ = (&assistant_index, &stream_src);
 
-            call.is_video = is_video;
-            call.current_track = track;
-            call.status = CallStatus::Playing;
+            if let Some(mut call) = self.active_calls.get_mut(&chat_id) {
+                call.is_video = is_video;
+                call.current_track = track;
+                call.status = CallStatus::Playing;
+            }
             Ok(())
         } else {
             let assistant_index = self
@@ -305,10 +463,9 @@ impl VoiceEngine {
         };
         #[cfg(feature = "voice-native")]
         if let Ok(calls) = self.get_or_init_calls(assistant_index) {
-            let offset = std::time::Duration::from_secs(target_secs);
+            let offset = Duration::from_secs(target_secs);
             let source = if is_video {
-                tgcalls::Source::from(stream_url.as_str())
-                    .video(tgcalls::VideoQuality::new(1280, 720, 30))
+                tgcalls::Source::from(stream_url.as_str()).video(tgcalls::VideoQuality::HD_720)
             } else {
                 tgcalls::Source::from(stream_url.as_str()).audio_only()
             };
@@ -320,6 +477,7 @@ impl VoiceEngine {
 
     pub async fn stop_stream(&self, chat_id: i64) -> Result<()> {
         if let Some((_, call)) = self.active_calls.remove(&chat_id) {
+            self.last_started.remove(&chat_id);
             #[cfg(feature = "voice-native")]
             if let Ok(calls) = self.get_or_init_calls(call.assistant_index) {
                 let _ = calls.leave(chat_id).await;
@@ -358,8 +516,6 @@ mod tests {
         let ver = VoiceEngine::verify_ffmpeg().await.expect("ffmpeg installed");
         assert!(ver.to_lowercase().contains("ffmpeg"));
 
-        // Generate 0.2s of real 48kHz stereo PCM audio via FFmpeg lavfi sine wave
-        // and verify streaming bytes through pipe:1 without writing a file to disk.
         let out = Command::new("ffmpeg")
             .args([
                 "-nostdin", "-hide_banner", "-loglevel", "error",
@@ -370,7 +526,6 @@ mod tests {
             .await
             .expect("spawn ffmpeg");
         assert!(out.status.success());
-        // 48000 samples/sec * 2 channels * 2 bytes/sample * 0.2s = 38400 bytes
         assert!(out.stdout.len() >= 30_000, "got {} PCM bytes", out.stdout.len());
     }
 }

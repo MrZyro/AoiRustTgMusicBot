@@ -2,12 +2,13 @@
 //! /loop, /shuffle, /mute (VC), /unmute (VC), /voteskip, /auth, /unauth, /authusers,
 //! and inline playback callbacks (`ADMIN ...`, `VSkip|...`).
 
-use crate::core::music::LoopMode;
+use crate::core::music::{LoopMode, StreamKind};
 use crate::core::AppState;
-use crate::utils::premium_emoji::{pe, to_small_caps};
+use crate::plugins::play::{no_preview, playback_controls_markup};
+use crate::utils::premium_emoji::{escape_html, format_now_playing_card, pe, to_small_caps};
 use std::sync::Arc;
 use teloxide::prelude::*;
-use teloxide::types::ParseMode;
+use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, ParseMode};
 
 pub async fn handle_admin_music_command(
     bot: &Bot,
@@ -172,6 +173,43 @@ pub async fn handle_admin_callback(
     state: &Arc<AppState>,
     data: &str,
 ) -> ResponseResult<()> {
+    if let Some(rest) = data.strip_prefix("GetQueued ") {
+        if let Ok(chat_id) = rest.trim().parse::<i64>() {
+            let tracks = state.queue.list(chat_id);
+            let msg_chat = q.regular_message().map(|m| m.chat.id).unwrap_or(ChatId(chat_id));
+            if tracks.is_empty() {
+                let _ = bot.answer_callback_query(q.id.clone()).text("Queue is currently empty.").await;
+            } else {
+                let mut lines = vec![format!(
+                    "{} <b>{}</b> ({})
+",
+                    pe("QUEUE_LIST"),
+                    to_small_caps("CURRENT QUEUE"),
+                    tracks.len()
+                )];
+                for (i, t) in tracks.iter().take(15).enumerate() {
+                    let prefix = if i == 0 { "▸ <b>[Now]</b>" } else { "▸" };
+                    lines.push(format!(
+                        "{prefix} <b>{}.</b> {} (<code>{}</code>)",
+                        i + 1,
+                        escape_html(&t.title),
+                        t.duration_label
+                    ));
+                }
+                let kb = InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback("✖ Close", "close")]]);
+                let _ = bot
+                    .send_message(msg_chat, lines.join("
+"))
+                    .parse_mode(ParseMode::Html)
+                    .link_preview_options(no_preview())
+                    .reply_markup(kb)
+                    .await;
+                let _ = bot.answer_callback_query(q.id.clone()).await;
+            }
+            return Ok(());
+        }
+    }
+
     let parts: Vec<&str> = data.split('|').collect();
     if parts.len() == 2 && parts[0].starts_with("ADMIN ") {
         let action = parts[0].trim_start_matches("ADMIN ");
@@ -180,36 +218,66 @@ pub async fn handle_admin_callback(
                 "Pause" => {
                     let _ = state.voice.pause_stream(chat_id).await;
                     state.queue.set_paused(chat_id, true);
-                    "⏸ Stream paused"
+                    "⏸ Stream paused".to_string()
                 }
                 "Resume" => {
                     let _ = state.voice.resume_stream(chat_id).await;
                     state.queue.set_paused(chat_id, false);
-                    "▶️ Stream resumed"
+                    "▶ Stream resumed".to_string()
                 }
                 "Skip" => {
                     if let Some(next) = state.queue.advance(chat_id) {
-                        let _ = state.voice.change_stream(chat_id, next).await;
-                        "⏭ Skipped to next track"
+                        if let Err(e) = state.voice.change_stream(chat_id, next.clone()).await {
+                            format!("❌ Skip failed: {e}")
+                        } else {
+                            let stream_type = match next.kind {
+                                StreamKind::Video | StreamKind::TelegramVideo => "Video",
+                                StreamKind::LiveRadio => "Radio",
+                                _ => "Audio",
+                            };
+                            let card = format_now_playing_card(
+                                &next.title,
+                                &next.duration_label,
+                                &next.requested_by,
+                                stream_type,
+                                next.source_url.as_deref(),
+                            );
+                            if let Some(msg) = q.regular_message() {
+                                let _ = bot
+                                    .send_message(msg.chat.id, card)
+                                    .parse_mode(ParseMode::Html)
+                                    .link_preview_options(no_preview())
+                                    .reply_markup(playback_controls_markup(chat_id))
+                                    .await;
+                            }
+                            format!("⏭ Skipped to {}", next.title)
+                        }
                     } else {
                         let _ = state.voice.stop_stream(chat_id).await;
-                        "⏹ Queue ended"
+                        state.queue.clear(chat_id);
+                        "⏹ Queue ended, left voice chat".to_string()
                     }
                 }
                 "Stop" => {
                     let _ = state.voice.stop_stream(chat_id).await;
                     state.queue.clear(chat_id);
-                    "⏹ Stream stopped"
+                    "⏹ Stream stopped".to_string()
                 }
                 "Shuffle" => {
-                    state.queue.shuffle(chat_id);
-                    "🔀 Queue shuffled"
+                    let n = state.queue.shuffle(chat_id);
+                    format!("🔀 Shuffled {n} queued tracks")
                 }
                 "Loop" => {
-                    state.queue.set_loop(chat_id, LoopMode::Single(1));
-                    "🔁 Loop enabled (x1)"
+                    let current = state.queue.loop_mode(chat_id);
+                    let (next_mode, label) = match current {
+                        LoopMode::Off => (LoopMode::Single(1), "🔁 Loop: Single (x1)"),
+                        LoopMode::Single(_) => (LoopMode::Queue, "🔁 Loop: Queue"),
+                        LoopMode::Queue => (LoopMode::Off, "🔁 Loop: Off"),
+                    };
+                    state.queue.set_loop(chat_id, next_mode);
+                    label.to_string()
                 }
-                _ => "Action completed",
+                _ => "Action completed".to_string(),
             };
             let _ = bot.answer_callback_query(q.id.clone()).text(reply).await;
         }

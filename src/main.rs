@@ -48,7 +48,7 @@ async fn main() -> Result<()> {
     }
 
     let assistants = AssistantManager::from_sessions(&config.string_sessions);
-    assistants.connect_all(config.api_id, &config.api_hash).await;
+    assistants.connect_all(config.api_id.max(0) as u32, &config.api_hash).await;
     info!(
         "Assistant pool initialized: {} total, {} decoded/healthy",
         assistants.count(),

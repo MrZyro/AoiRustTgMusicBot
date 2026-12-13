@@ -4,7 +4,7 @@
 
 use crate::core::music::{QueuedTrack, StreamKind};
 use crate::core::AppState;
-use crate::utils::premium_emoji::{format_now_playing_card, pe, to_small_caps};
+use crate::utils::premium_emoji::{escape_html, format_now_playing_card, pe, to_small_caps};
 use std::sync::Arc;
 use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, ParseMode};
@@ -108,7 +108,7 @@ pub async fn handle_play_command(
                         .await
                     {
                         tracing::error!("VoiceEngine join_call failed for {target_chat_id}: {e}");
-                        let _ = state.queue.stop(target_chat_id);
+                        let _ = state.queue.clear(target_chat_id);
                         let _ = bot
                             .edit_message_text(
                                 msg.chat.id,

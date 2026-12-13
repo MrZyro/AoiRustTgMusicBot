@@ -174,21 +174,18 @@ impl VoiceEngine {
 
         #[cfg(feature = "voice-native")]
         {
-            let calls = self.get_or_init_calls(assistant_index)?;
+            let calls = self.get_or_init_calls(_assistant_index)?;
             let stream_src = track.stream_url.clone();
-            if is_video {
-                let media = tgcalls::Media::av(&stream_src, tgcalls::VideoQuality::new(1280, 720, 30)).await;
-                calls
-                    .play(chat_id, media)
-                    .await
-                    .map_err(|e| anyhow!("tgcalls video play failed: {e}"))?;
+            let source = if is_video {
+                tgcalls::Source::from(stream_src.as_str())
+                    .video(tgcalls::VideoQuality::new(1280, 720, 30))
             } else {
-                let media = tgcalls::Media::audio(&stream_src).await;
-                calls
-                    .play(chat_id, media)
-                    .await
-                    .map_err(|e| anyhow!("tgcalls audio play failed: {e}"))?;
-            }
+                tgcalls::Source::from(stream_src.as_str()).audio_only()
+            };
+            calls
+                .play(chat_id, source)
+                .await
+                .map_err(|e| anyhow!("tgcalls play failed: {e}"))?;
             info!("TgCalls streaming live in chat {chat_id} via assistant #{assistant_index}");
         }
 
@@ -208,19 +205,19 @@ impl VoiceEngine {
 
     pub async fn change_stream(&self, chat_id: i64, track: QueuedTrack) -> Result<()> {
         if let Some(mut call) = self.active_calls.get_mut(&chat_id) {
-            let assistant_index = call.assistant_index;
+            let _assistant_index = call.assistant_index;
             let is_video = matches!(track.kind, StreamKind::Video | StreamKind::TelegramVideo);
 
             #[cfg(feature = "voice-native")]
             {
-                let calls = self.get_or_init_calls(assistant_index)?;
-                if is_video {
-                    let media = tgcalls::Media::av(&track.stream_url, tgcalls::VideoQuality::new(1280, 720, 30)).await;
-                    calls.play(chat_id, media).await.map_err(|e| anyhow!("tgcalls switch failed: {e}"))?;
+                let calls = self.get_or_init_calls(_assistant_index)?;
+                let source = if is_video {
+                    tgcalls::Source::from(track.stream_url.as_str())
+                        .video(tgcalls::VideoQuality::new(1280, 720, 30))
                 } else {
-                    let media = tgcalls::Media::audio(&track.stream_url).await;
-                    calls.play(chat_id, media).await.map_err(|e| anyhow!("tgcalls switch failed: {e}"))?;
-                }
+                    tgcalls::Source::from(track.stream_url.as_str()).audio_only()
+                };
+                calls.play(chat_id, source).await.map_err(|e| anyhow!("tgcalls switch failed: {e}"))?;
             }
 
             call.is_video = is_video;
@@ -309,13 +306,13 @@ impl VoiceEngine {
         #[cfg(feature = "voice-native")]
         if let Ok(calls) = self.get_or_init_calls(assistant_index) {
             let offset = std::time::Duration::from_secs(target_secs);
-            if is_video {
-                let media = tgcalls::Media::av(&stream_url, tgcalls::VideoQuality::new(1280, 720, 30)).await;
-                let _ = calls.seek(chat_id, media, offset).await;
+            let source = if is_video {
+                tgcalls::Source::from(stream_url.as_str())
+                    .video(tgcalls::VideoQuality::new(1280, 720, 30))
             } else {
-                let media = tgcalls::Media::audio(&stream_url).await;
-                let _ = calls.seek(chat_id, media, offset).await;
-            }
+                tgcalls::Source::from(stream_url.as_str()).audio_only()
+            };
+            let _ = calls.seek(chat_id, source, offset).await;
         }
         let _ = (assistant_index, stream_url, is_video);
         Ok(())

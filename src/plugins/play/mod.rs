@@ -1,381 +1,441 @@
-//! Playback plugins: /play, /vplay, /playforce, /vplayforce, /cplay, /cvplay,
-//! /channelplay, /stream, /autoplay, /playmode, /instantplay, /playlist, /playplaylist,
-//! /deleteplaylist, /addplaylist.
+//! Music & Video playback commands (`/play`, `/vplay`, `/playforce`, `/vplayforce`,
+//! `/cplay`, `/cvplay`, `/stream`, `/channelplay`, `/autoplay`, `/playmode`)
+//! and Autoplay / Suggestions callbacks — 1:1 parity with `AoiTgMusicBot-main`.
 
 use crate::core::music::{QueuedTrack, StreamKind};
 use crate::core::AppState;
-use crate::utils::premium_emoji::{escape_html, format_now_playing_card, pe, to_small_caps};
-use crate::utils::thumbnails::generate_now_playing_thumbnail;
-use std::path::Path;
+use crate::utils::inline;
+use crate::utils::premium_emoji::{escape_html, pe};
+use crate::utils::rich_msg::{format_lang, pbtn, rich_md, BtnStyle, RichKeyboard};
 use std::sync::Arc;
 use teloxide::prelude::*;
-use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, InputFile, LinkPreviewOptions, ParseMode};
-
-pub fn no_preview() -> LinkPreviewOptions {
-    LinkPreviewOptions {
-        is_disabled: true,
-        url: None,
-        prefer_small_media: false,
-        prefer_large_media: false,
-        show_above_text: false,
-    }
-}
-
-pub fn playback_controls_markup(chat_id: i64) -> InlineKeyboardMarkup {
-    InlineKeyboardMarkup::new(vec![
-        vec![
-            InlineKeyboardButton::callback("▷", format!("ADMIN Resume|{chat_id}")),
-            InlineKeyboardButton::callback("II", format!("ADMIN Pause|{chat_id}")),
-            InlineKeyboardButton::callback("‣‣I", format!("ADMIN Skip|{chat_id}")),
-            InlineKeyboardButton::callback("▢", format!("ADMIN Stop|{chat_id}")),
-        ],
-        vec![
-            InlineKeyboardButton::callback("🔀 Shuffle", format!("ADMIN Shuffle|{chat_id}")),
-            InlineKeyboardButton::callback("🔁 Loop", format!("ADMIN Loop|{chat_id}")),
-        ],
-        vec![
-            InlineKeyboardButton::callback("📋 Queue", format!("GetQueued {chat_id}")),
-            InlineKeyboardButton::callback("✖ Close", "close"),
-        ],
-    ])
-}
+use tracing::warn;
 
 pub async fn handle_play_command(
-    bot: &Bot,
+    _bot: &Bot,
     msg: &Message,
     state: &Arc<AppState>,
     cmd: &str,
     args: &str,
 ) -> ResponseResult<()> {
     let chat_id = msg.chat.id.0;
-    let target_chat_id = if cmd.starts_with('c') {
-        state.db.get_cmode(chat_id).unwrap_or(chat_id)
+    let lang = state.db.get_lang(chat_id).await;
+    let target_chat = if cmd.starts_with('c') {
+        match state.db.get_cmode(chat_id) {
+            Some(cid) => cid,
+            None => {
+                let text = rich_md(&state.i18n.get(&lang, "cplay_4"));
+                let _ = state
+                    .tg_rich
+                    .send_message(chat_id, &text, None, Some(msg.id.0), true)
+                    .await;
+                return Ok(());
+            }
+        }
     } else {
         chat_id
     };
 
-    let is_video = cmd.contains("vplay");
-    let force_front = cmd.contains("force");
+    let video = cmd.contains("vplay");
+    let force = cmd.contains("force");
+    let is_live = cmd.contains("stream");
 
-    if args.trim().is_empty() {
-        bot.send_message(
-            msg.chat.id,
-            format!(
-                "{} <b>{}</b>\nUsage: <code>/{cmd} &lt;song name or URL&gt;</code>",
-                pe("MUSIC_NOTE"),
-                to_small_caps("PROVIDE A SONG OR URL")
-            ),
-        )
-        .parse_mode(ParseMode::Html)
-        .await?;
+    let query = args.trim();
+    if query.is_empty() {
+        let text = rich_md(&state.i18n.get(&lang, "play_2"));
+        let _ = state
+            .tg_rich
+            .send_message(chat_id, &text, None, Some(msg.id.0), true)
+            .await;
         return Ok(());
     }
 
-    let status_msg = bot
-        .send_message(
-            msg.chat.id,
-            format!("{} <b>{}...</b>", pe("HEADPHONES"), to_small_caps("SEARCHING")),
-        )
-        .parse_mode(ParseMode::Html)
-        .await?;
+    let searching_txt = format!(
+        "{} {}",
+        pe("LOADING"),
+        rich_md(&state.i18n.get(&lang, "play_1"))
+    );
+    let status_msg_id = state
+        .tg_rich
+        .send_message(chat_id, &searching_txt, None, Some(msg.id.0), true)
+        .await
+        .ok();
 
-    match state.platforms.resolve_any(args, is_video).await {
-        Ok(meta) => {
-            let user_name = msg
-                .from
-                .as_ref()
-                .map(|u| u.first_name.clone())
-                .unwrap_or_else(|| "User".to_string());
-            let user_id = msg.from.as_ref().map(|u| u.id.0).unwrap_or(0);
-            let kind = if meta.platform == "radio" {
-                StreamKind::LiveRadio
-            } else if is_video {
-                StreamKind::Video
-            } else {
-                StreamKind::Audio
-            };
+    let requester = msg
+        .from
+        .as_ref()
+        .map(|u| u.full_name())
+        .unwrap_or_else(|| "User".to_string());
+    let requester_id = msg.from.as_ref().map(|u| u.id.0).unwrap_or(0);
 
-            let resolved_stream_url = match meta.stream_url.clone() {
-                Some(u) if !u.trim().is_empty() => u,
-                _ => {
-                    let _ = bot
-                        .edit_message_text(
-                            msg.chat.id,
-                            status_msg.id,
-                            format!(
-                                "{} <b>{}:</b>\n<blockquote>◈ No direct audio/video stream URL was returned for <b>{}</b>.</blockquote>",
-                                pe("CLOSE"),
-                                to_small_caps("STREAM UNAVAILABLE"),
-                                escape_html(&meta.title)
-                            ),
-                        )
-                        .parse_mode(ParseMode::Html)
-                        .link_preview_options(no_preview())
-                        .await;
-                    return Ok(());
-                }
-            };
+    let resolved = if is_live {
+        Ok(crate::platforms::TrackMetadata {
+            id: format!("live_{}", rand::random::<u32>()),
+            title: "Live Stream".into(),
+            duration_secs: 0,
+            duration_label: "LIVE".into(),
+            stream_url: Some(query.to_string()),
+            source_url: query.to_string(),
+            thumbnail: None,
+            platform: "Live",
+        })
+    } else {
+        state.platforms.resolve_any(query, video).await
+    };
 
-            let mut track = QueuedTrack {
-                id: meta.id.clone(),
-                title: meta.title.clone(),
-                duration_secs: meta.duration_secs,
-                duration_label: meta.duration_label.clone(),
-                stream_url: resolved_stream_url.clone(),
-                source_url: Some(meta.source_url.clone()),
-                thumbnail: meta.thumbnail.clone(),
-                kind,
-                requested_by: user_name.clone(),
-                requested_by_id: user_id,
-                position_secs: 0,
-            };
-
-            match state.queue.enqueue(target_chat_id, track.clone(), force_front) {
-                Ok(0) => {
-                    if kind != StreamKind::LiveRadio && resolved_stream_url.starts_with("http") {
-                        let _ = bot
-                            .edit_message_text(
-                                msg.chat.id,
-                                status_msg.id,
-                                format!("{} <b>{}...</b>", pe("DOWNLOAD"), to_small_caps("DOWNLOADING")),
-                            )
-                            .parse_mode(ParseMode::Html)
-                            .await;
-                        let stem = format!("{target_chat_id}_{}", track.id);
-                        match state
-                            .media_api
-                            .download_stream_to(&resolved_stream_url, Path::new("downloads"), &stem, is_video)
-                            .await
-                        {
-                            Ok(local_path) => {
-                                track.stream_url = local_path.to_string_lossy().into_owned();
-                            }
-                            Err(e) => {
-                                tracing::error!("Media download failed for {target_chat_id}: {e}");
-                                state.queue.clear(target_chat_id);
-                                let _ = bot
-                                    .edit_message_text(
-                                        msg.chat.id,
-                                        status_msg.id,
-                                        format!(
-                                            "{} <b>{}:</b>\n<blockquote>◈ {}</blockquote>",
-                                            pe("CLOSE"),
-                                            to_small_caps("DOWNLOAD FAILED"),
-                                            escape_html(&e.to_string())
-                                        ),
-                                    )
-                                    .parse_mode(ParseMode::Html)
-                                    .link_preview_options(no_preview())
-                                    .await;
-                                return Ok(());
-                            }
-                        }
-                    }
-
-                    let assistant_idx = state
-                        .assistants
-                        .assign_for_chat(target_chat_id)
-                        .map(|a| a.index)
-                        .unwrap_or(1);
-                    if let Err(e) = state
-                        .voice
-                        .join_call(target_chat_id, assistant_idx, track)
-                        .await
-                    {
-                        tracing::error!("VoiceEngine join_call failed for {target_chat_id}: {e}");
-                        state.queue.clear(target_chat_id);
-                        let _ = bot
-                            .edit_message_text(
-                                msg.chat.id,
-                                status_msg.id,
-                                format!(
-                                    "{} <b>{}:</b>\n<blockquote>◈ {}</blockquote>",
-                                    pe("CLOSE"),
-                                    to_small_caps("VC JOIN FAILED"),
-                                    escape_html(&e.to_string())
-                                ),
-                            )
-                            .parse_mode(ParseMode::Html)
-                            .link_preview_options(no_preview())
-                            .await;
-                        return Ok(());
-                    }
-
-                    let stream_label = if kind == StreamKind::LiveRadio {
-                        "Radio"
-                    } else if is_video {
-                        "Video"
-                    } else {
-                        "Audio"
-                    };
-                    let card = format_now_playing_card(
-                        &meta.title,
-                        &meta.duration_label,
-                        &user_name,
-                        stream_label,
-                        Some(&meta.source_url),
-                    );
-
-                    // Try sending generated Now-Playing thumbnail card; fall back to link-preview-disabled text card.
-                    let mut sent_photo = false;
-                    if let Some(ref thumb_url) = meta.thumbnail {
-                        if let Some(cover_bytes) = state.media_api.fetch_bytes(thumb_url).await {
-                            let thumb_out = Path::new("downloads").join(format!("thumb_{target_chat_id}_{}.png", meta.id));
-                            if let Ok(path) = generate_now_playing_thumbnail(
-                                Some(&cover_bytes),
-                                Path::new("assets/now_playing_base.png"),
-                                &thumb_out,
-                            ) {
-                                if bot
-                                    .send_photo(msg.chat.id, InputFile::file(path))
-                                    .caption(card.clone())
-                                    .parse_mode(ParseMode::Html)
-                                    .reply_markup(playback_controls_markup(target_chat_id))
-                                    .await
-                                    .is_ok()
-                                {
-                                    let _ = bot.delete_message(msg.chat.id, status_msg.id).await;
-                                    sent_photo = true;
-                                }
-                            }
-                        }
-                    }
-
-                    if !sent_photo {
-                        let _ = bot
-                            .edit_message_text(msg.chat.id, status_msg.id, card)
-                            .parse_mode(ParseMode::Html)
-                            .link_preview_options(no_preview())
-                            .reply_markup(playback_controls_markup(target_chat_id))
-                            .await;
-                    }
-                }
-                Ok(pos) => {
-                    let text = format!(
-                        "{} <b>{} #{}</b>\n\n▸ <b>{}:</b> {}\n▸ <b>{}:</b> <code>{}</code>",
-                        pe("QUEUE_LIST"),
-                        to_small_caps("ADDED TO QUEUE"),
-                        pos,
-                        to_small_caps("TITLE"),
-                        escape_html(&meta.title),
-                        to_small_caps("DURATION"),
-                        meta.duration_label
-                    );
-                    let _ = bot
-                        .edit_message_text(msg.chat.id, status_msg.id, text)
-                        .parse_mode(ParseMode::Html)
-                        .link_preview_options(no_preview())
-                        .await;
-                }
-                Err(e) => {
-                    let _ = bot
-                        .edit_message_text(msg.chat.id, status_msg.id, format!("{} {e}", pe("CLOSE")))
-                        .parse_mode(ParseMode::Html)
-                        .await;
-                }
-            }
-        }
+    let meta = match resolved {
+        Ok(m) => m,
         Err(e) => {
-            let _ = bot
-                .edit_message_text(
-                    msg.chat.id,
-                    status_msg.id,
-                    format!("{} <b>{}:</b> <code>{e}</code>", pe("CLOSE"), to_small_caps("RESOLUTION FAILED")),
-                )
-                .parse_mode(ParseMode::Html)
-                .await;
+            warn!("Track resolution failed for `{query}`: {e}");
+            let err_txt = rich_md(&state.i18n.get(&lang, "play_3"));
+            if let Some(mid) = status_msg_id {
+                let _ = state
+                    .tg_rich
+                    .edit_message(chat_id, mid, &err_txt, None, Some(false))
+                    .await;
+            } else {
+                let _ = state
+                    .tg_rich
+                    .send_message(chat_id, &err_txt, None, Some(msg.id.0), true)
+                    .await;
+            }
+            return Ok(());
         }
+    };
+
+    let kind = if is_live {
+        StreamKind::LiveRadio
+    } else if video {
+        StreamKind::Video
+    } else {
+        StreamKind::Audio
+    };
+
+    let track = QueuedTrack {
+        id: meta.id.clone(),
+        title: meta.title.clone(),
+        duration_secs: meta.duration_secs,
+        duration_label: meta.duration_label.clone(),
+        stream_url: meta.stream_url.clone().unwrap_or_else(|| meta.source_url.clone()),
+        source_url: Some(meta.source_url.clone()),
+        thumbnail: meta.thumbnail.clone(),
+        kind,
+        requested_by: requester.clone(),
+        requested_by_id: requester_id,
+        position_secs: 0,
+    };
+
+    let position = match state.queue.enqueue(target_chat, track.clone(), force) {
+        Ok(pos) => pos,
+        Err(e) => {
+            let txt = format!("{} {}", pe("WARNING"), escape_html(e));
+            if let Some(mid) = status_msg_id {
+                let _ = state
+                    .tg_rich
+                    .edit_message(chat_id, mid, &txt, None, Some(false))
+                    .await;
+            }
+            return Ok(());
+        }
+    };
+
+    if let Some(mid) = status_msg_id {
+        let _ = state.tg_rich.delete_message(chat_id, mid).await;
     }
+
+    let autoplay = state.db.is_autoplay(target_chat);
+    if position == 0 {
+        let _ = state.voice.join_call(target_chat, 0, track.clone()).await;
+        let _ = state
+            .panels
+            .spawn_now_playing(&state.tg_rich, &state.queue, target_chat, &track, autoplay)
+            .await;
+    } else {
+        let tpl = state.i18n.get(&lang, "queue_4");
+        let queued_text = rich_md(&format_lang(
+            &tpl,
+            &[
+                &position.to_string(),
+                &escape_html(&track.title),
+                &escape_html(&track.duration_label),
+                &escape_html(&requester),
+            ],
+        ));
+        let kb = vec![vec![pbtn("ᴄʟᴏsᴇ", "close", Some(BtnStyle::Danger), Some("CLOSE"))]];
+        let _ = state
+            .tg_rich
+            .send_message(chat_id, &queued_text, Some(&kb), Some(msg.id.0), true)
+            .await;
+        // Refresh the active Now Playing card so "Up Next" updates immediately
+        state
+            .panels
+            .refresh_panel(&state.tg_rich, &state.queue, target_chat, autoplay)
+            .await;
+    }
+
     Ok(())
 }
 
 pub async fn handle_channelplay(
-    bot: &Bot,
+    _bot: &Bot,
     msg: &Message,
     state: &Arc<AppState>,
     args: &str,
 ) -> ResponseResult<()> {
     let chat_id = msg.chat.id.0;
-    if args.trim().eq_ignore_ascii_case("disable") {
-        let _ = state.db.set_cmode(chat_id, 0).await;
-        bot.send_message(msg.chat.id, format!("{} Channel play disabled.", pe("CHECK_CIRCLE")))
-            .parse_mode(ParseMode::Html)
-            .await?;
+    let lang = state.db.get_lang(chat_id).await;
+    let arg = args.trim();
+    if arg.eq_ignore_ascii_case("disable") {
+        state.db.cplay_cache.remove(&chat_id);
+        let text = rich_md(&state.i18n.get(&lang, "cplay_7"));
+        let _ = state
+            .tg_rich
+            .send_message(chat_id, &text, None, Some(msg.id.0), true)
+            .await;
         return Ok(());
     }
-    if let Ok(ch_id) = args.trim().parse::<i64>() {
-        let _ = state.db.set_cmode(chat_id, ch_id).await;
-        bot.send_message(
-            msg.chat.id,
-            format!("{} Linked channel <code>{ch_id}</code> for /cplay.", pe("CHECK_CIRCLE")),
-        )
-        .parse_mode(ParseMode::Html)
-        .await?;
+    if let Ok(cid) = arg.parse::<i64>() {
+        let _ = state.db.set_cmode(chat_id, cid).await;
+        let text = format!(
+            "{} <b>ᴄʜᴀɴɴᴇʟ ᴘʟᴀʏ</b>\n\nLinked channel: <code>{cid}</code>",
+            pe("CHECK_CIRCLE")
+        );
+        let _ = state
+            .tg_rich
+            .send_message(chat_id, &text, None, Some(msg.id.0), true)
+            .await;
     } else {
-        bot.send_message(
-            msg.chat.id,
-            "Usage: <code>/channelplay &lt;channel_id|disable&gt;</code>",
-        )
-        .parse_mode(ParseMode::Html)
-        .await?;
+        let text = rich_md(&state.i18n.get(&lang, "cplay_1"));
+        let _ = state
+            .tg_rich
+            .send_message(chat_id, &text, None, Some(msg.id.0), true)
+            .await;
     }
     Ok(())
 }
 
 pub async fn handle_autoplay(
-    bot: &Bot,
+    _bot: &Bot,
     msg: &Message,
     state: &Arc<AppState>,
     args: &str,
 ) -> ResponseResult<()> {
     let chat_id = msg.chat.id.0;
-    let enabled = match args.trim().to_ascii_lowercase().as_str() {
-        "on" | "enable" | "true" => true,
-        "off" | "disable" | "false" => false,
-        _ => !state.db.autoplay_cache.get(&chat_id).map(|v| *v).unwrap_or(false),
+    let arg = args.trim().to_ascii_lowercase();
+    let enabled = match arg.as_str() {
+        "on" | "enable" | "true" | "1" => {
+            state.db.autoplay_cache.insert(chat_id, true);
+            true
+        }
+        "off" | "disable" | "false" | "0" => {
+            state.db.autoplay_cache.insert(chat_id, false);
+            false
+        }
+        _ => state.db.is_autoplay(chat_id),
     };
-    state.db.autoplay_cache.insert(chat_id, enabled);
-    bot.send_message(
-        msg.chat.id,
-        format!(
-            "{} <b>{}</b>: {}",
-            pe("REPEAT"),
-            to_small_caps("AUTOPLAY"),
-            if enabled { "Enabled" } else { "Disabled" }
-        ),
-    )
-    .parse_mode(ParseMode::Html)
-    .await?;
+
+    let status_lbl = if enabled { "ᴇɴᴀʙʟᴇᴅ" } else { "ᴅɪsᴀʙʟᴇᴅ" };
+    let text = format!(
+        "<blockquote>{} <b>ᴀᴜᴛᴏᴘʟᴀʏ</b>\n\n\
+         {} <b>sᴛᴀᴛᴜs :</b> <code>{status_lbl}</code>\n\
+         <i>ᴡʜᴇɴ ᴇɴᴀʙʟᴇᴅ, sɪᴍɪʟᴀʀ sᴏɴɢs ᴡɪʟʟ ᴀᴜᴛᴏᴍᴀᴛɪᴄᴀʟʟʏ ǫᴜᴇᴜᴇ ᴡʜᴇɴ ᴛʜᴇ ᴄᴜʀʀᴇɴᴛ ǫᴜᴇᴜᴇ ᴇɴᴅs.</i></blockquote>",
+        pe("SPARKLES_AI"),
+        pe(if enabled { "CHECK_CIRCLE" } else { "BAN_BLOCK" }),
+    );
+    let kb = inline::autoplay_markup(chat_id, enabled);
+    let _ = state
+        .tg_rich
+        .send_message(chat_id, &text, Some(&kb), Some(msg.id.0), true)
+        .await;
+    state
+        .panels
+        .refresh_panel(&state.tg_rich, &state.queue, chat_id, enabled)
+        .await;
     Ok(())
 }
 
 pub async fn handle_playmode(
-    bot: &Bot,
+    _bot: &Bot,
     msg: &Message,
     state: &Arc<AppState>,
 ) -> ResponseResult<()> {
     let chat_id = msg.chat.id.0;
-    let mode = state
-        .db
-        .playmode_cache
-        .get(&chat_id)
-        .map(|v| v.clone())
-        .unwrap_or_else(|| "Direct".to_string());
-    let playtype = state
-        .db
-        .playtype_cache
-        .get(&chat_id)
-        .map(|v| v.clone())
-        .unwrap_or_else(|| "Everyone".to_string());
-    bot.send_message(
-        msg.chat.id,
-        format!(
-            "{} <b>{}</b>\n• Search Mode: <code>{mode}</code>\n• Play Type: <code>{playtype}</code>",
-            pe("SLIDERS_EQ"),
-            to_small_caps("PLAYMODE SETTINGS")
-        ),
-    )
-    .parse_mode(ParseMode::Html)
-    .await?;
+    let lang = state.db.get_lang(chat_id).await;
+    let chat_title = msg.chat.title().unwrap_or("Group");
+    let tpl = state.i18n.get(&lang, "playmode_1");
+    let text = rich_md(&format_lang(&tpl, &[&escape_html(chat_title)]));
+    let kb = inline::playmode_users_markup(
+        &state.i18n,
+        &lang,
+        state.db.is_direct_playmode(chat_id),
+        state.db.is_nonadmin_chat(chat_id),
+        state.db.is_playtype_everyone(chat_id),
+    );
+    let _ = state
+        .tg_rich
+        .send_message(chat_id, &text, Some(&kb), Some(msg.id.0), true)
+        .await;
     Ok(())
+}
+
+/// Handle `AutoplayToggle|{chat_id}`, `GetSuggestions|{chat_id}`, and `play_{vidid}` callbacks.
+pub async fn handle_play_callback(
+    _bot: &Bot,
+    q: &CallbackQuery,
+    state: &Arc<AppState>,
+    data: &str,
+) -> ResponseResult<bool> {
+    let Some(msg) = q.regular_message() else {
+        return Ok(false);
+    };
+    let msg_chat_id = msg.chat.id.0;
+    let msg_id = msg.id.0;
+
+    if let Some(cid_str) = data.strip_prefix("AutoplayToggle|") {
+        let chat_id = cid_str.parse::<i64>().unwrap_or(msg_chat_id);
+        let enabled = state.db.toggle_autoplay(chat_id);
+        let alert = if enabled {
+            "✨ Autoplay Enabled!"
+        } else {
+            "🚫 Autoplay Disabled!"
+        };
+        let _ = state.tg_rich.answer_callback(&q.id.0, Some(alert), false).await;
+
+        // If triggered from a Now Playing panel, refresh panel; otherwise refresh /autoplay card
+        let is_np_panel = state
+            .panels
+            .active
+            .get(&chat_id)
+            .map(|p| p.message_id == msg_id)
+            .unwrap_or(false);
+
+        if is_np_panel {
+            state
+                .panels
+                .refresh_panel(&state.tg_rich, &state.queue, chat_id, enabled)
+                .await;
+        } else {
+            let status_lbl = if enabled { "ᴇɴᴀʙʟᴇᴅ" } else { "ᴅɪsᴀʙʟᴇᴅ" };
+            let text = format!(
+                "<blockquote>{} <b>ᴀᴜᴛᴏᴘʟᴀʏ</b>\n\n\
+                 {} <b>sᴛᴀᴛᴜs :</b> <code>{status_lbl}</code>\n\
+                 <i>ᴡʜᴇɴ ᴇɴᴀʙʟᴇᴅ, sɪᴍɪʟᴀʀ sᴏɴɢs ᴡɪʟʟ ᴀᴜᴛᴏᴍᴀᴛɪᴄᴀʟʟʏ ǫᴜᴇᴜᴇ ᴡʜᴇɴ ᴛʜᴇ ᴄᴜʀʀᴇɴᴛ ǫᴜᴇᴜᴇ ᴇɴᴅs.</i></blockquote>",
+                pe("SPARKLES_AI"),
+                pe(if enabled { "CHECK_CIRCLE" } else { "BAN_BLOCK" }),
+            );
+            let kb = inline::autoplay_markup(chat_id, enabled);
+            let _ = state
+                .tg_rich
+                .edit_message(msg_chat_id, msg_id, &text, Some(&kb), None)
+                .await;
+        }
+        return Ok(true);
+    }
+
+    if let Some(cid_str) = data.strip_prefix("GetSuggestions|") {
+        let chat_id = cid_str.parse::<i64>().unwrap_or(msg_chat_id);
+        let _ = state
+            .tg_rich
+            .answer_callback(&q.id.0, Some("✨ Fetching song suggestions..."), false)
+            .await;
+
+        let seed_title = state
+            .queue
+            .current(chat_id)
+            .map(|t| t.title)
+            .unwrap_or_else(|| "trending music".to_string());
+
+        let mut kb: RichKeyboard = Vec::new();
+        let mut lines = vec![format!(
+            "<blockquote>{} <b>sᴏɴɢ sᴜɢɢᴇsᴛɪᴏɴs</b>\n<i>ʙᴀsᴇᴅ ᴏɴ : {}</i></blockquote>\n",
+            pe("SPARKLES_AI"),
+            escape_html(&seed_title)
+        )];
+
+        if let Ok(meta) = state
+            .platforms
+            .resolve_any(&format!("{seed_title} mix"), false)
+            .await
+        {
+            lines.push(format!(
+                "• {} <code>[{}]</code>",
+                escape_html(&meta.title),
+                escape_html(&meta.duration_label)
+            ));
+            kb.push(vec![pbtn(
+                format!("▶ {}", meta.title.chars().take(28).collect::<String>()),
+                format!("play_{}", meta.id),
+                Some(BtnStyle::Primary),
+                Some("PLAY"),
+            )]);
+        } else {
+            lines.push("<i>No suggestions available right now — use /play &lt;song&gt;.</i>".into());
+        }
+        kb.push(vec![pbtn("ᴄʟᴏsᴇ", "close", Some(BtnStyle::Danger), Some("CLOSE"))]);
+
+        let _ = state
+            .tg_rich
+            .send_message(msg_chat_id, &lines.join("\n"), Some(&kb), None, true)
+            .await;
+        return Ok(true);
+    }
+
+    if let Some(vidid) = data.strip_prefix("play_") {
+        let _ = state
+            .tg_rich
+            .answer_callback(&q.id.0, Some("🎵 Queuing suggested track..."), false)
+            .await;
+        let query = if vidid.starts_with("http") {
+            vidid.to_string()
+        } else {
+            format!("https://www.youtube.com/watch?v={vidid}")
+        };
+        if let Ok(meta) = state.platforms.resolve_any(&query, false).await {
+            let track = QueuedTrack {
+                id: meta.id.clone(),
+                title: meta.title.clone(),
+                duration_secs: meta.duration_secs,
+                duration_label: meta.duration_label.clone(),
+                stream_url: meta.stream_url.clone().unwrap_or_else(|| meta.source_url.clone()),
+                source_url: Some(meta.source_url.clone()),
+                thumbnail: meta.thumbnail.clone(),
+                kind: StreamKind::Audio,
+                requested_by: q.from.full_name(),
+                requested_by_id: q.from.id.0,
+                position_secs: 0,
+            };
+            if let Ok(pos) = state.queue.enqueue(msg_chat_id, track.clone(), false) {
+                let autoplay = state.db.is_autoplay(msg_chat_id);
+                if pos == 0 {
+                    let _ = state.voice.join_call(msg_chat_id, 0, track.clone()).await;
+                    let _ = state
+                        .panels
+                        .spawn_now_playing(&state.tg_rich, &state.queue, msg_chat_id, &track, autoplay)
+                        .await;
+                } else {
+                    state
+                        .panels
+                        .refresh_panel(&state.tg_rich, &state.queue, msg_chat_id, autoplay)
+                        .await;
+                }
+            }
+        }
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
+/// Compatibility Teloxide keyboard for `VoiceEngine` auto-advance notifications.
+pub fn playback_controls_markup(chat_id: i64) -> teloxide::types::InlineKeyboardMarkup {
+    use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup};
+    InlineKeyboardMarkup::new(vec![
+        vec![
+            InlineKeyboardButton::callback("⏸️", format!("ADMIN Pp|{chat_id}")),
+            InlineKeyboardButton::callback("🔁", format!("ADMIN Replay|{chat_id}")),
+            InlineKeyboardButton::callback("⏭️", format!("ADMIN Skip|{chat_id}")),
+            InlineKeyboardButton::callback("⏹️", format!("ADMIN Stop|{chat_id}")),
+        ],
+        vec![InlineKeyboardButton::callback("ᴄʟᴏsᴇ", "close")],
+    ])
 }

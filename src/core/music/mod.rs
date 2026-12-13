@@ -142,6 +142,24 @@ impl QueueManager {
         entry.tracks.front().cloned()
     }
 
+    pub fn replay_current(&self, chat_id: i64) -> Option<QueuedTrack> {
+        let mut entry = self.chats.get_mut(&chat_id)?;
+        entry.paused = false;
+        if let Some(front) = entry.tracks.front_mut() {
+            front.position_secs = 0;
+            return Some(front.clone());
+        }
+        None
+    }
+
+    pub fn remove_at(&self, chat_id: i64, index: usize) -> Option<QueuedTrack> {
+        let mut entry = self.chats.get_mut(&chat_id)?;
+        if index == 0 || index >= entry.tracks.len() {
+            return None;
+        }
+        entry.tracks.remove(index)
+    }
+
     pub fn shuffle(&self, chat_id: i64) -> usize {
         let Some(mut entry) = self.chats.get_mut(&chat_id) else {
             return 0;
@@ -174,16 +192,35 @@ impl QueueManager {
         self.chats.entry(chat_id).or_default().loop_mode = mode;
     }
 
+    pub fn is_paused(&self, chat_id: i64) -> bool {
+        self.chats.get(&chat_id).map(|q| q.paused).unwrap_or(false)
+    }
+
     pub fn set_paused(&self, chat_id: i64, paused: bool) {
         if let Some(mut q) = self.chats.get_mut(&chat_id) {
             q.paused = paused;
         }
     }
 
+    pub fn is_muted(&self, chat_id: i64) -> bool {
+        self.chats.get(&chat_id).map(|q| q.muted).unwrap_or(false)
+    }
+
     pub fn set_muted(&self, chat_id: i64, muted: bool) {
         if let Some(mut q) = self.chats.get_mut(&chat_id) {
             q.muted = muted;
         }
+    }
+
+    pub fn tick_position(&self, chat_id: i64, delta_secs: u64) -> Option<QueuedTrack> {
+        let mut q = self.chats.get_mut(&chat_id)?;
+        let track = q.tracks.front_mut()?;
+        if track.duration_secs > 0 {
+            track.position_secs = (track.position_secs + delta_secs).min(track.duration_secs);
+        } else {
+            track.position_secs += delta_secs;
+        }
+        Some(track.clone())
     }
 
     pub fn seek(&self, chat_id: i64, delta_secs: i64) -> Option<u64> {
@@ -250,11 +287,11 @@ mod tests {
 
         qm.set_loop(-1001, LoopMode::Single(1));
         assert_eq!(qm.advance(-1001).unwrap().id, "1");
-        assert_eq!(qm.advance(-1001).unwrap().id, "2");
+        assert_eq!(qm.loop_mode(-1001), LoopMode::Off);
 
-        let (v1, reached1) = qm.vote_skip(-1001, 10, 2);
-        assert_eq!((v1, reached1), (1, false));
-        let (v2, reached2) = qm.vote_skip(-1001, 20, 2);
-        assert_eq!((v2, reached2), (2, true));
+        let (cnt, quorum) = qm.vote_skip(-1001, 100, 2);
+        assert_eq!((cnt, quorum), (1, false));
+        let (cnt, quorum) = qm.vote_skip(-1001, 200, 2);
+        assert_eq!((cnt, quorum), (2, true));
     }
 }

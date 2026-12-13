@@ -84,6 +84,14 @@ pub struct Database {
     pub playtype_cache: std::sync::Arc<DashMap<i64, String>>,
     pub cplay_cache: std::sync::Arc<DashMap<i64, i64>>,
     pub autoplay_cache: std::sync::Arc<DashMap<i64, bool>>,
+    pub audio_quality_cache: std::sync::Arc<DashMap<i64, String>>,
+    pub video_quality_cache: std::sync::Arc<DashMap<i64, String>>,
+    pub cleanmode_cache: std::sync::Arc<DashMap<i64, bool>>,
+    pub commanddelete_cache: std::sync::Arc<DashMap<i64, bool>>,
+    pub nonadmin_cache: std::sync::Arc<DashMap<i64, bool>>,
+    pub instant_play_cache: std::sync::Arc<DashMap<i64, bool>>,
+    pub auth_users_cache: std::sync::Arc<DashMap<i64, HashSet<u64>>>,
+    pub playlists_cache: std::sync::Arc<DashMap<u64, Vec<(String, String)>>>,
     pub sudoers_cache: std::sync::Arc<DashMap<u64, ()>>,
     pub gbanned_cache: std::sync::Arc<DashMap<u64, ()>>,
     pub blocked_cache: std::sync::Arc<DashMap<u64, ()>>,
@@ -128,6 +136,14 @@ impl Database {
             playtype_cache: Default::default(),
             cplay_cache: Default::default(),
             autoplay_cache: Default::default(),
+            audio_quality_cache: Default::default(),
+            video_quality_cache: Default::default(),
+            cleanmode_cache: Default::default(),
+            commanddelete_cache: Default::default(),
+            nonadmin_cache: Default::default(),
+            instant_play_cache: Default::default(),
+            auth_users_cache: Default::default(),
+            playlists_cache: Default::default(),
             sudoers_cache: Default::default(),
             gbanned_cache: Default::default(),
             blocked_cache: Default::default(),
@@ -192,7 +208,7 @@ impl Database {
         }
     }
 
-    // ── Language, Loop, Playmode, Channelplay, Autoplay ────────────────────
+    // ── Language, Loop, Playmode, Channelplay, Autoplay, Settings ──────────
 
     pub async fn get_lang(&self, chat_id: i64) -> String {
         if let Some(l) = self.lang_cache.get(&chat_id) {
@@ -221,6 +237,134 @@ impl Database {
             .await?;
         }
         Ok(())
+    }
+
+    pub fn get_audio_quality(&self, chat_id: i64) -> String {
+        self.audio_quality_cache
+            .get(&chat_id)
+            .map(|v| v.clone())
+            .unwrap_or_else(|| "STUDIO".to_string())
+    }
+
+    pub fn set_audio_quality(&self, chat_id: i64, quality: &str) {
+        self.audio_quality_cache.insert(chat_id, quality.to_string());
+    }
+
+    pub fn get_video_quality(&self, chat_id: i64) -> String {
+        self.video_quality_cache
+            .get(&chat_id)
+            .map(|v| v.clone())
+            .unwrap_or_else(|| "HD_720p".to_string())
+    }
+
+    pub fn set_video_quality(&self, chat_id: i64, quality: &str) {
+        self.video_quality_cache.insert(chat_id, quality.to_string());
+    }
+
+    pub fn is_direct_playmode(&self, chat_id: i64) -> bool {
+        self.playmode_cache
+            .get(&chat_id)
+            .map(|v| v.as_str() == "Direct")
+            .unwrap_or(true)
+    }
+
+    pub fn toggle_playmode(&self, chat_id: i64) -> bool {
+        let next = !self.is_direct_playmode(chat_id);
+        self.playmode_cache.insert(
+            chat_id,
+            if next { "Direct".into() } else { "Inline".into() },
+        );
+        next
+    }
+
+    pub fn is_playtype_everyone(&self, chat_id: i64) -> bool {
+        self.playtype_cache
+            .get(&chat_id)
+            .map(|v| v.as_str() == "Everyone")
+            .unwrap_or(true)
+    }
+
+    pub fn toggle_playtype(&self, chat_id: i64) -> bool {
+        let next = !self.is_playtype_everyone(chat_id);
+        self.playtype_cache.insert(
+            chat_id,
+            if next { "Everyone".into() } else { "Admin".into() },
+        );
+        next
+    }
+
+    pub fn is_nonadmin_chat(&self, chat_id: i64) -> bool {
+        self.nonadmin_cache
+            .get(&chat_id)
+            .map(|v| *v)
+            .unwrap_or(false)
+    }
+
+    pub fn toggle_nonadmin_chat(&self, chat_id: i64) -> bool {
+        let next = !self.is_nonadmin_chat(chat_id);
+        self.nonadmin_cache.insert(chat_id, next);
+        next
+    }
+
+    pub fn is_cleanmode(&self, chat_id: i64) -> bool {
+        self.cleanmode_cache
+            .get(&chat_id)
+            .map(|v| *v)
+            .unwrap_or(false)
+    }
+
+    pub fn toggle_cleanmode(&self, chat_id: i64) -> bool {
+        let next = !self.is_cleanmode(chat_id);
+        self.cleanmode_cache.insert(chat_id, next);
+        next
+    }
+
+    pub fn is_commanddelete(&self, chat_id: i64) -> bool {
+        self.commanddelete_cache
+            .get(&chat_id)
+            .map(|v| *v)
+            .unwrap_or(false)
+    }
+
+    pub fn toggle_commanddelete(&self, chat_id: i64) -> bool {
+        let next = !self.is_commanddelete(chat_id);
+        self.commanddelete_cache.insert(chat_id, next);
+        next
+    }
+
+    pub fn is_instant_play(&self, chat_id: i64, default: bool) -> bool {
+        self.instant_play_cache
+            .get(&chat_id)
+            .map(|v| *v)
+            .unwrap_or(default)
+    }
+
+    pub fn toggle_instant_play(&self, chat_id: i64, default: bool) -> bool {
+        let next = !self.is_instant_play(chat_id, default);
+        self.instant_play_cache.insert(chat_id, next);
+        next
+    }
+
+    pub fn is_autoplay(&self, chat_id: i64) -> bool {
+        self.autoplay_cache
+            .get(&chat_id)
+            .map(|v| *v)
+            .unwrap_or(false)
+    }
+
+    pub fn toggle_autoplay(&self, chat_id: i64) -> bool {
+        let next = !self.is_autoplay(chat_id);
+        self.autoplay_cache.insert(chat_id, next);
+        next
+    }
+
+    pub fn add_to_playlist(&self, user_id: u64, vidid: String, title: String) -> bool {
+        let mut entry = self.playlists_cache.entry(user_id).or_default();
+        if entry.iter().any(|(id, _)| id == &vidid) {
+            return false;
+        }
+        entry.push((vidid, title));
+        true
     }
 
     pub async fn set_cmode(&self, chat_id: i64, channel_id: i64) -> Result<()> {

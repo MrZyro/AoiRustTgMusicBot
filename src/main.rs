@@ -7,12 +7,14 @@ use aoitgmusicbot::core::media_api::AoiMusicApi;
 use aoitgmusicbot::core::music::QueueManager;
 use aoitgmusicbot::core::userbot::AssistantManager;
 use aoitgmusicbot::core::voice::VoiceEngine;
-use aoitgmusicbot::core::AppState;
+use aoitgmusicbot::core::{AppState, BotInfo};
 use aoitgmusicbot::platforms::Platforms;
 use aoitgmusicbot::utils::i18n::I18n;
 use aoitgmusicbot::utils::permissions::init_logging;
+use aoitgmusicbot::utils::rich_msg::TgRichClient;
+use aoitgmusicbot::utils::rich_panels::PanelManager;
 use aoitgmusicbot::web::{serve as serve_web, WebState};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -21,7 +23,7 @@ use tracing::{info, warn};
 async fn main() -> Result<()> {
     init_logging();
     let started_at = Instant::now();
-    info!("Starting AoiTgMusicBot (100% Rust Edition)...");
+    info!("Starting AoiTgMusicBot...");
 
     let config = AppConfig::from_env()?;
     info!("Loaded configuration: {:?}", config);
@@ -69,6 +71,17 @@ async fn main() -> Result<()> {
     let queue = QueueManager::new();
     voice.attach_runtime(assistants.clone(), media_api.clone(), queue.clone());
 
+    let tg_rich = TgRichClient::new(config.bot_token.clone());
+    let panels = PanelManager::new();
+
+    // Start 18s live progress-bar ticker matching `AoiMusic/utils/rich_panels.py`
+    let db_for_ticker = db.clone();
+    panels.clone().spawn_live_ticker(
+        tg_rich.clone(),
+        queue.clone(),
+        Arc::new(move |cid| db_for_ticker.is_autoplay(cid)),
+    );
+
     let state = Arc::new(AppState {
         config: config.clone(),
         db,
@@ -78,6 +91,9 @@ async fn main() -> Result<()> {
         queue,
         assistants,
         voice: voice.clone(),
+        tg_rich,
+        panels,
+        bot_info: Arc::new(RwLock::new(BotInfo::default())),
         started_at,
     });
 

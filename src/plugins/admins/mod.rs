@@ -1,286 +1,641 @@
-//! Playback Admin Controls: /pause, /resume, /skip, /stop, /end, /seek, /seekback,
-//! /loop, /shuffle, /mute (VC), /unmute (VC), /voteskip, /auth, /unauth, /authusers,
-//! and inline playback callbacks (`ADMIN ...`, `VSkip|...`).
+//! Playback admin controls (`/pause`, `/resume`, `/skip`, `/stop`, `/shuffle`,
+//! `/loop`, `/seek`, `/seekback`, `/vcmute`, `/vcunmute`, `/voteskip`, `/auth`,
+//! `/unauth`, `/authusers`) and Now Playing callbacks (`ADMIN ...`, `PanelMarkup`,
+//! `MainMarkup`, `Pages`, `VSkip`, `GetTimer`, `add_playlist`) — 1:1 parity with `AoiTgMusicBot-main`.
 
-use crate::core::music::{LoopMode, StreamKind};
+use crate::core::music::LoopMode;
 use crate::core::AppState;
-use crate::plugins::play::{no_preview, playback_controls_markup};
-use crate::utils::premium_emoji::{escape_html, format_now_playing_card, pe, to_small_caps};
+use crate::utils::premium_emoji::{escape_html, pe};
+use crate::utils::rich_msg::{format_lang, rich_md};
+use crate::utils::rich_panels::fmt_secs;
 use std::sync::Arc;
 use teloxide::prelude::*;
-use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, ParseMode};
 
 pub async fn handle_admin_music_command(
-    bot: &Bot,
+    _bot: &Bot,
     msg: &Message,
     state: &Arc<AppState>,
     cmd: &str,
     args: &str,
 ) -> ResponseResult<()> {
-    let chat_id = if cmd.starts_with('c') && cmd != "clean" {
-        state.db.get_cmode(msg.chat.id.0).unwrap_or(msg.chat.id.0)
+    let chat_id = msg.chat.id.0;
+    let lang = state.db.get_lang(chat_id).await;
+    let target_chat = if cmd.starts_with('c') {
+        state.db.get_cmode(chat_id).unwrap_or(chat_id)
     } else {
-        msg.chat.id.0
+        chat_id
     };
+    let user_name = msg
+        .from
+        .as_ref()
+        .map(|u| u.full_name())
+        .unwrap_or_else(|| "Admin".into());
+    let autoplay = state.db.is_autoplay(target_chat);
 
-    match cmd {
-        "pause" | "cpause" => {
-            let _ = state.voice.pause_stream(chat_id).await;
-            state.queue.set_paused(chat_id, true);
-            bot.send_message(msg.chat.id, format!("{} <b>{}</b>", pe("PAUSE"), to_small_caps("STREAM PAUSED")))
-                .parse_mode(ParseMode::Html)
-                .await?;
+    match cmd.trim_start_matches('c') {
+        "pause" => {
+            state.queue.set_paused(target_chat, true);
+            let _ = state.voice.pause_stream(target_chat).await;
+            let text = rich_md(&format_lang(
+                &state.i18n.get(&lang, "admin_2"),
+                &[&escape_html(&user_name)],
+            ));
+            let _ = state
+                .tg_rich
+                .send_message(chat_id, &text, None, Some(msg.id.0), true)
+                .await;
+            state
+                .panels
+                .refresh_panel(&state.tg_rich, &state.queue, target_chat, autoplay)
+                .await;
         }
-        "resume" | "cresume" => {
-            let _ = state.voice.resume_stream(chat_id).await;
-            state.queue.set_paused(chat_id, false);
-            bot.send_message(msg.chat.id, format!("{} <b>{}</b>", pe("PLAY"), to_small_caps("STREAM RESUMED")))
-                .parse_mode(ParseMode::Html)
-                .await?;
+        "resume" => {
+            state.queue.set_paused(target_chat, false);
+            let _ = state.voice.resume_stream(target_chat).await;
+            let text = rich_md(&format_lang(
+                &state.i18n.get(&lang, "admin_4"),
+                &[&escape_html(&user_name)],
+            ));
+            let _ = state
+                .tg_rich
+                .send_message(chat_id, &text, None, Some(msg.id.0), true)
+                .await;
+            state
+                .panels
+                .refresh_panel(&state.tg_rich, &state.queue, target_chat, autoplay)
+                .await;
         }
-        "skip" | "cskip" => {
-            let count = args.trim().parse::<usize>().unwrap_or(1);
-            if let Some(next) = state.queue.skip_n(chat_id, count) {
-                let _ = state.voice.change_stream(chat_id, next.clone()).await;
-                bot.send_message(
-                    msg.chat.id,
-                    format!("{} <b>{}</b> → {}", pe("NEXT_TRACK"), to_small_caps("SKIPPED"), next.title),
-                )
-                .parse_mode(ParseMode::Html)
-                .await?;
+        "skip" => {
+            let count = args.trim().parse::<usize>().unwrap_or(1).max(1);
+            let next = state.queue.skip_n(target_chat, count);
+            if let Some(track) = next {
+                let _ = state.voice.change_stream(target_chat, track.clone()).await;
+                let _ = state
+                    .panels
+                    .spawn_now_playing(&state.tg_rich, &state.queue, target_chat, &track, autoplay)
+                    .await;
             } else {
-                let _ = state.voice.stop_stream(chat_id).await;
-                state.queue.clear(chat_id);
-                bot.send_message(
-                    msg.chat.id,
-                    format!("{} <b>{}</b>", pe("STOP"), to_small_caps("QUEUE EMPTY, STREAM ENDED")),
-                )
-                .parse_mode(ParseMode::Html)
-                .await?;
+                let _ = state.voice.stop_stream(target_chat).await;
+                let text = rich_md(&format_lang(
+                    &state.i18n.get(&lang, "admin_6"),
+                    &[&escape_html(&user_name)],
+                ));
+                let _ = state
+                    .tg_rich
+                    .send_message(chat_id, &text, None, Some(msg.id.0), true)
+                    .await;
             }
         }
-        "stop" | "end" | "cstop" | "cend" => {
-            let _ = state.voice.stop_stream(chat_id).await;
-            state.queue.clear(chat_id);
-            bot.send_message(msg.chat.id, format!("{} <b>{}</b>", pe("STOP"), to_small_caps("STREAM STOPPED")))
-                .parse_mode(ParseMode::Html)
-                .await?;
+        "stop" | "end" => {
+            state.queue.clear(target_chat);
+            let _ = state.voice.stop_stream(target_chat).await;
+            if let Some((_, old)) = state.panels.active.remove(&target_chat) {
+                let _ = state.tg_rich.delete_message(target_chat, old.message_id).await;
+            }
+            let text = rich_md(&format_lang(
+                &state.i18n.get(&lang, "admin_9"),
+                &[&escape_html(&user_name)],
+            ));
+            let _ = state
+                .tg_rich
+                .send_message(chat_id, &text, None, Some(msg.id.0), true)
+                .await;
         }
-        "shuffle" | "cshuffle" => {
-            let n = state.queue.shuffle(chat_id);
-            bot.send_message(
-                msg.chat.id,
-                format!("{} <b>{}</b> ({n} queued tracks)", pe("SHUFFLE"), to_small_caps("QUEUE SHUFFLED")),
-            )
-            .parse_mode(ParseMode::Html)
-            .await?;
+        "shuffle" => {
+            let count = state.queue.shuffle(target_chat);
+            let text = rich_md(&format_lang(
+                &state.i18n.get(&lang, "admin_16"),
+                &[&escape_html(&user_name)],
+            ));
+            let _ = state
+                .tg_rich
+                .send_message(
+                    chat_id,
+                    &format!("{text} ({count})"),
+                    None,
+                    Some(msg.id.0),
+                    true,
+                )
+                .await;
+            state
+                .panels
+                .refresh_panel(&state.tg_rich, &state.queue, target_chat, autoplay)
+                .await;
         }
-        "loop" | "cloop" => {
+        "loop" => {
             let arg = args.trim().to_ascii_lowercase();
-            let (mode, desc) = if arg == "disable" || arg == "off" || arg == "0" {
-                (LoopMode::Off, "Disabled".to_string())
-            } else if arg == "enable" || arg == "queue" {
-                (LoopMode::Queue, "Queue Loop Enabled".to_string())
-            } else if let Ok(n) = arg.parse::<u32>() {
-                (LoopMode::Single(n.min(10)), format!("Single Track x{}", n.min(10)))
-            } else {
-                (LoopMode::Single(1), "Single Track x1".to_string())
+            let mode = match arg.as_str() {
+                "disable" | "off" | "0" => LoopMode::Off,
+                "enable" | "queue" | "all" => LoopMode::Queue,
+                n => match n.parse::<u32>() {
+                    Ok(v) if (1..=10).contains(&v) => LoopMode::Single(v),
+                    _ => LoopMode::Queue,
+                },
             };
-            state.queue.set_loop(chat_id, mode);
-            bot.send_message(msg.chat.id, format!("{} <b>{}:</b> {desc}", pe("REPEAT"), to_small_caps("LOOP")))
-                .parse_mode(ParseMode::Html)
-                .await?;
+            state.queue.set_loop(target_chat, mode);
+            let text = format!(
+                "{} <b>ʟᴏᴏᴘ ᴍᴏᴅᴇ :</b> <code>{mode:?}</code> — {}",
+                pe("REPEAT"),
+                escape_html(&user_name)
+            );
+            let _ = state
+                .tg_rich
+                .send_message(chat_id, &text, None, Some(msg.id.0), true)
+                .await;
         }
-        "seek" | "cseek" | "seekback" | "cseekback" => {
+        "seek" | "seekback" => {
             let secs = args.trim().parse::<i64>().unwrap_or(10);
             let delta = if cmd.contains("back") { -secs.abs() } else { secs.abs() };
-            if let Some(new_pos) = state.queue.seek(chat_id, delta) {
-                let _ = state.voice.seek_stream(chat_id, new_pos).await;
-                bot.send_message(
-                    msg.chat.id,
-                    format!(
-                        "{} Seeked to <code>{}</code>",
-                        pe("EQUALIZER"),
-                        crate::config::seconds_to_time(new_pos)
-                    ),
-                )
-                .parse_mode(ParseMode::Html)
-                .await?;
-            } else {
-                bot.send_message(msg.chat.id, format!("{} Nothing is currently playing.", pe("CLOSE")))
-                    .parse_mode(ParseMode::Html)
-                    .await?;
-            }
+            let text = match state.queue.seek(target_chat, delta) {
+                Some(pos) => format!(
+                    "{} <b>sᴇᴇᴋᴇᴅ</b> ᴛᴏ <code>{}</code> — {}",
+                    pe("FORWARD_ARROW"),
+                    fmt_secs(pos),
+                    escape_html(&user_name)
+                ),
+                None => rich_md(&state.i18n.get(&lang, "admin_23")),
+            };
+            let _ = state
+                .tg_rich
+                .send_message(chat_id, &text, None, Some(msg.id.0), true)
+                .await;
+            state
+                .panels
+                .refresh_panel(&state.tg_rich, &state.queue, target_chat, autoplay)
+                .await;
         }
-        "vcmute" | "cmute" => {
-            let _ = state.voice.mute_stream(chat_id, true).await;
-            state.queue.set_muted(chat_id, true);
-            bot.send_message(msg.chat.id, format!("{} Voice chat muted.", pe("VOLUME_MUTE")))
-                .parse_mode(ParseMode::Html)
-                .await?;
+        "vcmute" | "mute" => {
+            state.queue.set_muted(target_chat, true);
+            let text = rich_md(&format_lang(
+                &state.i18n.get(&lang, "admin_10"),
+                &[&escape_html(&user_name)],
+            ));
+            let _ = state
+                .tg_rich
+                .send_message(chat_id, &text, None, Some(msg.id.0), true)
+                .await;
         }
-        "vcunmute" | "cunmute" => {
-            let _ = state.voice.mute_stream(chat_id, false).await;
-            state.queue.set_muted(chat_id, false);
-            bot.send_message(msg.chat.id, format!("{} Voice chat unmuted.", pe("VOLUME_UP")))
-                .parse_mode(ParseMode::Html)
-                .await?;
+        "vcunmute" | "unmute" => {
+            state.queue.set_muted(target_chat, false);
+            let text = rich_md(&format_lang(
+                &state.i18n.get(&lang, "admin_12"),
+                &[&escape_html(&user_name)],
+            ));
+            let _ = state
+                .tg_rich
+                .send_message(chat_id, &text, None, Some(msg.id.0), true)
+                .await;
         }
         "voteskip" => {
             let uid = msg.from.as_ref().map(|u| u.id.0).unwrap_or(0);
-            let req = state.config.vote_skip_limit;
-            let (votes, reached) = state.queue.vote_skip(chat_id, uid, req);
-            if reached {
-                if let Some(next) = state.queue.advance(chat_id) {
-                    let _ = state.voice.change_stream(chat_id, next.clone()).await;
-                    bot.send_message(
-                        msg.chat.id,
-                        format!("{} Vote skip passed ({votes}/{req}) → {}", pe("NEXT_TRACK"), next.title),
-                    )
-                    .parse_mode(ParseMode::Html)
-                    .await?;
+            let required = state.config.vote_skip_limit.max(1);
+            let (count, passed) = state.queue.vote_skip(target_chat, uid, required);
+            if passed {
+                let next = state.queue.advance(target_chat);
+                if let Some(track) = next {
+                    let _ = state.voice.change_stream(target_chat, track.clone()).await;
+                    let _ = state
+                        .panels
+                        .spawn_now_playing(&state.tg_rich, &state.queue, target_chat, &track, autoplay)
+                        .await;
                 } else {
-                    let _ = state.voice.stop_stream(chat_id).await;
-                    bot.send_message(msg.chat.id, format!("{} Vote skip passed. Queue empty.", pe("STOP")))
-                        .parse_mode(ParseMode::Html)
-                        .await?;
+                    let _ = state.voice.stop_stream(target_chat).await;
+                    let _ = state
+                        .tg_rich
+                        .send_message(
+                            chat_id,
+                            &format!("{} Vote skip passed ({count}/{required}) — queue ended.", pe("CHECK_CIRCLE")),
+                            None,
+                            Some(msg.id.0),
+                            true,
+                        )
+                        .await;
                 }
             } else {
-                bot.send_message(
-                    msg.chat.id,
-                    format!("{} Vote skip recorded: <code>{votes}/{req}</code>", pe("CHECK")),
-                )
-                .parse_mode(ParseMode::Html)
-                .await?;
+                let _ = state
+                    .tg_rich
+                    .send_message(
+                        chat_id,
+                        &format!("{} Vote skip recorded: <code>{count}/{required}</code>", pe("USERS_GROUP")),
+                        None,
+                        Some(msg.id.0),
+                        true,
+                    )
+                    .await;
             }
         }
-        "auth" | "unauth" | "authusers" => {
-            bot.send_message(
-                msg.chat.id,
-                format!("{} Auth command <code>/{cmd}</code> processed for chat <code>{chat_id}</code>.", pe("CHECK_CIRCLE")),
-            )
-            .parse_mode(ParseMode::Html)
-            .await?;
+        "auth" => {
+            if let Some(target_uid) = msg
+                .reply_to_message()
+                .and_then(|r| r.from.as_ref())
+                .map(|u| u.id.0)
+                .or_else(|| args.trim().parse::<u64>().ok())
+            {
+                state
+                    .db
+                    .auth_users_cache
+                    .entry(chat_id)
+                    .or_default()
+                    .insert(target_uid);
+                let _ = state
+                    .tg_rich
+                    .send_message(
+                        chat_id,
+                        &format!("{} Added <code>{target_uid}</code> to authorized users.", pe("CHECK_CIRCLE")),
+                        None,
+                        Some(msg.id.0),
+                        true,
+                    )
+                    .await;
+            } else {
+                let text = rich_md(&state.i18n.get(&lang, "general_1"));
+                let _ = state
+                    .tg_rich
+                    .send_message(chat_id, &text, None, Some(msg.id.0), true)
+                    .await;
+            }
+        }
+        "unauth" => {
+            if let Some(target_uid) = msg
+                .reply_to_message()
+                .and_then(|r| r.from.as_ref())
+                .map(|u| u.id.0)
+                .or_else(|| args.trim().parse::<u64>().ok())
+            {
+                if let Some(mut set) = state.db.auth_users_cache.get_mut(&chat_id) {
+                    set.remove(&target_uid);
+                }
+                let _ = state
+                    .tg_rich
+                    .send_message(
+                        chat_id,
+                        &format!("{} Removed <code>{target_uid}</code> from authorized users.", pe("CHECK_CIRCLE")),
+                        None,
+                        Some(msg.id.0),
+                        true,
+                    )
+                    .await;
+            }
+        }
+        "authusers" => {
+            let users: Vec<String> = state
+                .db
+                .auth_users_cache
+                .get(&chat_id)
+                .map(|s| s.iter().map(|id| format!("• <code>{id}</code>")).collect())
+                .unwrap_or_default();
+            let text = if users.is_empty() {
+                format!("{} <b>ᴀᴜᴛʜ ᴜsᴇʀs</b>\n\nNo authorized users yet.", pe("SHIELD_ADMIN"))
+            } else {
+                format!(
+                    "{} <b>ᴀᴜᴛʜ ᴜsᴇʀs</b>\n\n{}",
+                    pe("SHIELD_ADMIN"),
+                    users.join("\n")
+                )
+            };
+            let _ = state
+                .tg_rich
+                .send_message(chat_id, &text, None, Some(msg.id.0), true)
+                .await;
         }
         _ => {}
     }
     Ok(())
 }
 
+/// Handle all Now Playing panel & playback admin callbacks:
+/// `GetTimer`, `PanelMarkup`, `MainMarkup`, `Pages Back|...`, `Pages Forw|...`,
+/// `ADMIN ...`, `VSkip|...`, `add_playlist ...`.
 pub async fn handle_admin_callback(
-    bot: &Bot,
+    _bot: &Bot,
     q: &CallbackQuery,
     state: &Arc<AppState>,
     data: &str,
 ) -> ResponseResult<()> {
-    if let Some(rest) = data.strip_prefix("GetQueued ") {
-        if let Ok(chat_id) = rest.trim().parse::<i64>() {
-            let tracks = state.queue.list(chat_id);
-            let msg_chat = q.regular_message().map(|m| m.chat.id).unwrap_or(ChatId(chat_id));
-            if tracks.is_empty() {
-                let _ = bot.answer_callback_query(q.id.clone()).text("Queue is currently empty.").await;
-            } else {
-                let mut lines = vec![format!(
-                    "{} <b>{}</b> ({})
-",
-                    pe("QUEUE_LIST"),
-                    to_small_caps("CURRENT QUEUE"),
-                    tracks.len()
-                )];
-                for (i, t) in tracks.iter().take(15).enumerate() {
-                    let prefix = if i == 0 { "▸ <b>[Now]</b>" } else { "▸" };
-                    lines.push(format!(
-                        "{prefix} <b>{}.</b> {} (<code>{}</code>)",
-                        i + 1,
-                        escape_html(&t.title),
-                        t.duration_label
-                    ));
-                }
-                let kb = InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback("✖ Close", "close")]]);
-                let _ = bot
-                    .send_message(msg_chat, lines.join("
-"))
-                    .parse_mode(ParseMode::Html)
-                    .link_preview_options(no_preview())
-                    .reply_markup(kb)
-                    .await;
-                let _ = bot.answer_callback_query(q.id.clone()).await;
-            }
-            return Ok(());
+    let Some(msg) = q.regular_message() else {
+        return Ok(());
+    };
+    let msg_chat_id = msg.chat.id.0;
+    let msg_id = msg.id.0;
+    let user_name = q.from.full_name();
+
+    if data == "GetTimer" {
+        if let Some(track) = state.queue.current(msg_chat_id) {
+            let _ = state
+                .tg_rich
+                .answer_callback(
+                    &q.id.0,
+                    Some(&format!(
+                        "⏱ {} / {}",
+                        fmt_secs(track.position_secs),
+                        track.duration_label
+                    )),
+                    false,
+                )
+                .await;
+        } else {
+            let _ = state
+                .tg_rich
+                .answer_callback(&q.id.0, Some("Nothing playing."), false)
+                .await;
         }
+        return Ok(());
     }
 
-    let parts: Vec<&str> = data.split('|').collect();
-    if parts.len() == 2 && parts[0].starts_with("ADMIN ") {
-        let action = parts[0].trim_start_matches("ADMIN ");
-        if let Ok(chat_id) = parts[1].parse::<i64>() {
-            let reply = match action {
-                "Pause" => {
+    if let Some(rest) = data.strip_prefix("PanelMarkup ") {
+        let mut parts = rest.split('|');
+        let vidid = parts.next().unwrap_or("");
+        let chat_id = parts
+            .next()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(msg_chat_id);
+        state
+            .panels
+            .show_menu(&state.tg_rich, &state.queue, chat_id, msg_id, vidid, 0)
+            .await;
+        let _ = state.tg_rich.answer_callback(&q.id.0, None, false).await;
+        return Ok(());
+    }
+
+    if let Some(rest) = data.strip_prefix("MainMarkup ") {
+        let mut parts = rest.split('|');
+        let vidid = parts.next().unwrap_or("");
+        let chat_id = parts
+            .next()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(msg_chat_id);
+        let autoplay = state.db.is_autoplay(chat_id);
+        state
+            .panels
+            .show_main(&state.tg_rich, &state.queue, chat_id, msg_id, vidid, autoplay)
+            .await;
+        let _ = state.tg_rich.answer_callback(&q.id.0, None, false).await;
+        return Ok(());
+    }
+
+    if let Some(rest) = data.strip_prefix("Pages ") {
+        let parts: Vec<&str> = rest.split('|').collect();
+        if parts.len() >= 4 {
+            let dir = parts[0];
+            let cur_page = parts[1].parse::<u8>().unwrap_or(0);
+            let vidid = parts[2];
+            let chat_id = parts[3].parse::<i64>().unwrap_or(msg_chat_id);
+            let next_page = if dir.eq_ignore_ascii_case("Back") {
+                (cur_page + 2) % 3
+            } else {
+                (cur_page + 1) % 3
+            };
+            state
+                .panels
+                .show_menu(&state.tg_rich, &state.queue, chat_id, msg_id, vidid, next_page)
+                .await;
+        }
+        let _ = state.tg_rich.answer_callback(&q.id.0, None, false).await;
+        return Ok(());
+    }
+
+    if let Some(vidid) = data.strip_prefix("add_playlist ") {
+        let title = state
+            .queue
+            .current(msg_chat_id)
+            .map(|t| t.title)
+            .unwrap_or_else(|| vidid.to_string());
+        let added = state
+            .db
+            .add_to_playlist(q.from.id.0, vidid.to_string(), title.clone());
+        let msg_txt = if added {
+            format!("✅ Added `{title}` to your playlist!")
+        } else {
+            "ℹ️ Already in your playlist.".to_string()
+        };
+        let _ = state
+            .tg_rich
+            .answer_callback(&q.id.0, Some(&msg_txt), false)
+            .await;
+        return Ok(());
+    }
+
+    if let Some(cid_str) = data.strip_prefix("VSkip|") {
+        let chat_id = cid_str.parse::<i64>().unwrap_or(msg_chat_id);
+        let required = state.config.vote_skip_limit.max(1);
+        let (count, passed) = state.queue.vote_skip(chat_id, q.from.id.0, required);
+        let autoplay = state.db.is_autoplay(chat_id);
+        if passed {
+            let _ = state
+                .tg_rich
+                .answer_callback(&q.id.0, Some("✅ Vote-skip passed!"), false)
+                .await;
+            if let Some(next) = state.queue.advance(chat_id) {
+                let _ = state.voice.change_stream(chat_id, next.clone()).await;
+                let _ = state
+                    .panels
+                    .spawn_now_playing(&state.tg_rich, &state.queue, chat_id, &next, autoplay)
+                    .await;
+            } else {
+                let _ = state.voice.stop_stream(chat_id).await;
+            }
+        } else {
+            let _ = state
+                .tg_rich
+                .answer_callback(
+                    &q.id.0,
+                    Some(&format!("Vote-skip: {count}/{required}")),
+                    false,
+                )
+                .await;
+        }
+        return Ok(());
+    }
+
+    // `ADMIN <action>|<chat_id>`
+    if let Some(rest) = data.strip_prefix("ADMIN ") {
+        let mut parts = rest.split('|');
+        let action = parts.next().unwrap_or("");
+        let chat_id = parts
+            .next()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(msg_chat_id);
+        let autoplay = state.db.is_autoplay(chat_id);
+
+        match action {
+            "Pp" => {
+                let paused = !state.queue.is_paused(chat_id);
+                state.queue.set_paused(chat_id, paused);
+                if paused {
                     let _ = state.voice.pause_stream(chat_id).await;
-                    state.queue.set_paused(chat_id, true);
-                    "⏸ Stream paused".to_string()
-                }
-                "Resume" => {
+                } else {
                     let _ = state.voice.resume_stream(chat_id).await;
-                    state.queue.set_paused(chat_id, false);
-                    "▶ Stream resumed".to_string()
                 }
-                "Skip" => {
-                    if let Some(next) = state.queue.advance(chat_id) {
-                        if let Err(e) = state.voice.change_stream(chat_id, next.clone()).await {
-                            format!("❌ Skip failed: {e}")
-                        } else {
-                            let stream_type = match next.kind {
-                                StreamKind::Video | StreamKind::TelegramVideo => "Video",
-                                StreamKind::LiveRadio => "Radio",
-                                _ => "Audio",
-                            };
-                            let card = format_now_playing_card(
-                                &next.title,
-                                &next.duration_label,
-                                &next.requested_by,
-                                stream_type,
-                                next.source_url.as_deref(),
-                            );
-                            if let Some(msg) = q.regular_message() {
-                                let _ = bot
-                                    .send_message(msg.chat.id, card)
-                                    .parse_mode(ParseMode::Html)
-                                    .link_preview_options(no_preview())
-                                    .reply_markup(playback_controls_markup(chat_id))
-                                    .await;
-                            }
-                            format!("⏭ Skipped to {}", next.title)
-                        }
-                    } else {
-                        let _ = state.voice.stop_stream(chat_id).await;
-                        state.queue.clear(chat_id);
-                        "⏹ Queue ended, left voice chat".to_string()
+                let alert = if paused {
+                    format!("⏸ Paused by {user_name}")
+                } else {
+                    format!("▶️ Resumed by {user_name}")
+                };
+                let _ = state.tg_rich.answer_callback(&q.id.0, Some(&alert), false).await;
+                state
+                    .panels
+                    .refresh_panel(&state.tg_rich, &state.queue, chat_id, autoplay)
+                    .await;
+            }
+            "Pause" => {
+                state.queue.set_paused(chat_id, true);
+                let _ = state.voice.pause_stream(chat_id).await;
+                let _ = state
+                    .tg_rich
+                    .answer_callback(&q.id.0, Some("⏸ Paused"), false)
+                    .await;
+                state
+                    .panels
+                    .refresh_panel(&state.tg_rich, &state.queue, chat_id, autoplay)
+                    .await;
+            }
+            "Resume" => {
+                state.queue.set_paused(chat_id, false);
+                let _ = state.voice.resume_stream(chat_id).await;
+                let _ = state
+                    .tg_rich
+                    .answer_callback(&q.id.0, Some("▶️ Resumed"), false)
+                    .await;
+                state
+                    .panels
+                    .refresh_panel(&state.tg_rich, &state.queue, chat_id, autoplay)
+                    .await;
+            }
+            "Replay" => {
+                if let Some(track) = state.queue.replay_current(chat_id) {
+                    let _ = state.voice.change_stream(chat_id, track.clone()).await;
+                    let _ = state
+                        .tg_rich
+                        .answer_callback(&q.id.0, Some("🔁 Replaying track"), false)
+                        .await;
+                    state
+                        .panels
+                        .refresh_panel(&state.tg_rich, &state.queue, chat_id, autoplay)
+                        .await;
+                } else {
+                    let _ = state
+                        .tg_rich
+                        .answer_callback(&q.id.0, Some("Nothing to replay"), false)
+                        .await;
+                }
+            }
+            "Skip" => {
+                let _ = state
+                    .tg_rich
+                    .answer_callback(&q.id.0, Some("⏭ Skipped"), false)
+                    .await;
+                if let Some(next) = state.queue.advance(chat_id) {
+                    let _ = state.voice.change_stream(chat_id, next.clone()).await;
+                    let _ = state
+                        .panels
+                        .spawn_now_playing(&state.tg_rich, &state.queue, chat_id, &next, autoplay)
+                        .await;
+                } else {
+                    let _ = state.voice.stop_stream(chat_id).await;
+                    if let Some((_, old)) = state.panels.active.remove(&chat_id) {
+                        let _ = state.tg_rich.delete_message(chat_id, old.message_id).await;
                     }
                 }
-                "Stop" => {
-                    let _ = state.voice.stop_stream(chat_id).await;
-                    state.queue.clear(chat_id);
-                    "⏹ Stream stopped".to_string()
+            }
+            "Stop" => {
+                state.queue.clear(chat_id);
+                let _ = state.voice.stop_stream(chat_id).await;
+                if let Some((_, old)) = state.panels.active.remove(&chat_id) {
+                    let _ = state.tg_rich.delete_message(chat_id, old.message_id).await;
                 }
-                "Shuffle" => {
-                    let n = state.queue.shuffle(chat_id);
-                    format!("🔀 Shuffled {n} queued tracks")
-                }
-                "Loop" => {
-                    let current = state.queue.loop_mode(chat_id);
-                    let (next_mode, label) = match current {
-                        LoopMode::Off => (LoopMode::Single(1), "🔁 Loop: Single (x1)"),
-                        LoopMode::Single(_) => (LoopMode::Queue, "🔁 Loop: Queue"),
-                        LoopMode::Queue => (LoopMode::Off, "🔁 Loop: Off"),
-                    };
-                    state.queue.set_loop(chat_id, next_mode);
-                    label.to_string()
-                }
-                _ => "Action completed".to_string(),
-            };
-            let _ = bot.answer_callback_query(q.id.clone()).text(reply).await;
+                let _ = state
+                    .tg_rich
+                    .answer_callback(&q.id.0, Some("⏹ Stopped & cleared queue"), false)
+                    .await;
+            }
+            "Mute" => {
+                state.queue.set_muted(chat_id, true);
+                let _ = state
+                    .tg_rich
+                    .answer_callback(&q.id.0, Some("🔇 Muted"), false)
+                    .await;
+            }
+            "Unmute" => {
+                state.queue.set_muted(chat_id, false);
+                let _ = state
+                    .tg_rich
+                    .answer_callback(&q.id.0, Some("🔊 Unmuted"), false)
+                    .await;
+            }
+            "Shuffle" => {
+                let n = state.queue.shuffle(chat_id);
+                let _ = state
+                    .tg_rich
+                    .answer_callback(&q.id.0, Some(&format!("🔀 Shuffled {n} tracks")), false)
+                    .await;
+                state
+                    .panels
+                    .refresh_panel(&state.tg_rich, &state.queue, chat_id, autoplay)
+                    .await;
+            }
+            "Loop" => {
+                let next_mode = match state.queue.loop_mode(chat_id) {
+                    LoopMode::Off => LoopMode::Queue,
+                    LoopMode::Queue => LoopMode::Single(1),
+                    LoopMode::Single(_) => LoopMode::Off,
+                };
+                state.queue.set_loop(chat_id, next_mode);
+                let _ = state
+                    .tg_rich
+                    .answer_callback(&q.id.0, Some(&format!("🔁 Loop: {next_mode:?}")), false)
+                    .await;
+            }
+            "1" => {
+                let pos = state.queue.seek(chat_id, -10).unwrap_or(0);
+                let _ = state
+                    .tg_rich
+                    .answer_callback(&q.id.0, Some(&format!("⏪ -10s ({})", fmt_secs(pos))), false)
+                    .await;
+                state
+                    .panels
+                    .refresh_panel(&state.tg_rich, &state.queue, chat_id, autoplay)
+                    .await;
+            }
+            "2" => {
+                let pos = state.queue.seek(chat_id, 10).unwrap_or(0);
+                let _ = state
+                    .tg_rich
+                    .answer_callback(&q.id.0, Some(&format!("⏩ +10s ({})", fmt_secs(pos))), false)
+                    .await;
+                state
+                    .panels
+                    .refresh_panel(&state.tg_rich, &state.queue, chat_id, autoplay)
+                    .await;
+            }
+            "3" => {
+                let pos = state.queue.seek(chat_id, -30).unwrap_or(0);
+                let _ = state
+                    .tg_rich
+                    .answer_callback(&q.id.0, Some(&format!("⏪ -30s ({})", fmt_secs(pos))), false)
+                    .await;
+                state
+                    .panels
+                    .refresh_panel(&state.tg_rich, &state.queue, chat_id, autoplay)
+                    .await;
+            }
+            "4" => {
+                let pos = state.queue.seek(chat_id, 30).unwrap_or(0);
+                let _ = state
+                    .tg_rich
+                    .answer_callback(&q.id.0, Some(&format!("⏩ +30s ({})", fmt_secs(pos))), false)
+                    .await;
+                state
+                    .panels
+                    .refresh_panel(&state.tg_rich, &state.queue, chat_id, autoplay)
+                    .await;
+            }
+            _ => {
+                let _ = state.tg_rich.answer_callback(&q.id.0, None, false).await;
+            }
         }
+        return Ok(());
     }
+
+    let _ = state.tg_rich.answer_callback(&q.id.0, None, false).await;
     Ok(())
 }

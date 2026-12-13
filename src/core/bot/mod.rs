@@ -1,12 +1,16 @@
 //! Teloxide Telegram Bot API dispatcher with multi-prefix command routing
-//! (`/`, `!`, `%`, `,`, `@`, `#`), callback query routing, inline queries,
-//! and graceful cancellation.
+//! (`/`, `!`, `%`, `,`, `@`, `#`), localized command alias resolution,
+//! full callback query routing, inline queries, and bot avatar caching.
 
-use crate::core::AppState;
+use crate::core::{AppState, BotInfo};
 use crate::plugins::{admins, manage, play, sudo, tools};
+use crate::utils::thumbnails::BOT_AVATAR_CACHE_PATH;
+use std::path::Path;
 use std::sync::Arc;
 use teloxide::prelude::*;
-use teloxide::types::{InlineQueryResult, InlineQueryResultArticle, InputMessageContent, InputMessageContentText};
+use teloxide::types::{
+    InlineQueryResult, InlineQueryResultArticle, InputMessageContent, InputMessageContentText,
+};
 use tracing::info;
 
 const PREFIXES: &[char] = &['/', '!', '%', ',', '@', '#'];
@@ -37,7 +41,25 @@ pub async fn run_bot(state: Arc<AppState>) -> anyhow::Result<()> {
     let bot = Bot::new(state.config.bot_token.clone());
     state.voice.attach_bot(bot.clone());
     let me = bot.get_me().await?;
-    info!("Bot authenticated as @{} (id={})", me.username(), me.id);
+    let bot_id = me.id.0;
+    let username = me.username().to_string();
+    let name = me.first_name.clone();
+    if let Ok(mut info_guard) = state.bot_info.write() {
+        *info_guard = BotInfo {
+            id: bot_id,
+            username: username.clone(),
+            name: name.clone(),
+        };
+    }
+    info!("Bot authenticated as @{username} (id={bot_id})");
+
+    // Pre-cache bot avatar for the right neon circle on Now Playing thumbnails
+    let tg_rich_bg = state.tg_rich.clone();
+    tokio::spawn(async move {
+        let _ = tg_rich_bg
+            .fetch_bot_avatar(bot_id, Path::new(BOT_AVATAR_CACHE_PATH))
+            .await;
+    });
 
     let handler = dptree::entry()
         .branch(Update::filter_message().endpoint(handle_message))
@@ -67,28 +89,33 @@ async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Respons
         return Ok(());
     };
 
-    // Check custom filters if not a command
     if let Some((cmd, args)) = parse_command(text) {
-        // 1. Play commands
-        match cmd.as_str() {
+        let resolved_key = state
+            .i18n
+            .resolve_command_key(&cmd)
+            .unwrap_or("");
+
+        // 1. Play commands (supports localized aliases from strings/cmds/*.yml)
+        if matches!(
+            cmd.as_str(),
             "play" | "vplay" | "playforce" | "vplayforce" | "cplay" | "cvplay" | "cplayforce"
-            | "cvplayforce" | "stream" | "cstream" | "streamforce" | "cstreamforce" => {
-                play::handle_play_command(&bot, &msg, &state, &cmd, &args).await?;
-                return Ok(());
-            }
-            "channelplay" => {
-                play::handle_channelplay(&bot, &msg, &state, &args).await?;
-                return Ok(());
-            }
-            "autoplay" | "cautoplay" => {
-                play::handle_autoplay(&bot, &msg, &state, &args).await?;
-                return Ok(());
-            }
-            "playmode" => {
-                play::handle_playmode(&bot, &msg, &state).await?;
-                return Ok(());
-            }
-            _ => {}
+                | "cvplayforce" | "stream" | "cstream" | "streamforce" | "cstreamforce"
+        ) || matches!(resolved_key, "PLAY_COMMAND" | "STREAM_COMMAND")
+        {
+            play::handle_play_command(&bot, &msg, &state, &cmd, &args).await?;
+            return Ok(());
+        }
+        if cmd == "channelplay" || resolved_key == "CHANNELPLAY_COMMAND" {
+            play::handle_channelplay(&bot, &msg, &state, &args).await?;
+            return Ok(());
+        }
+        if matches!(cmd.as_str(), "autoplay" | "cautoplay") {
+            play::handle_autoplay(&bot, &msg, &state, &args).await?;
+            return Ok(());
+        }
+        if cmd == "playmode" || resolved_key == "PLAYMODE_COMMAND" {
+            play::handle_playmode(&bot, &msg, &state).await?;
+            return Ok(());
         }
 
         // 2. Playback admin controls
@@ -98,6 +125,21 @@ async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Respons
                 | "cstop" | "cend" | "shuffle" | "cshuffle" | "loop" | "cloop" | "seek"
                 | "cseek" | "seekback" | "cseekback" | "vcmute" | "cmute" | "vcunmute"
                 | "cunmute" | "voteskip" | "auth" | "unauth" | "authusers"
+        ) || matches!(
+            resolved_key,
+            "PAUSE_COMMAND"
+                | "RESUME_COMMAND"
+                | "SKIP_COMMAND"
+                | "STOP_COMMAND"
+                | "SHUFFLE_COMMAND"
+                | "LOOP_COMMAND"
+                | "SEEK_COMMAND"
+                | "SEEK_BACK_COMMAND"
+                | "MUTE_COMMAND"
+                | "UNMUTE_COMMAND"
+                | "AUTH_COMMAND"
+                | "UNAUTH_COMMAND"
+                | "AUTHUSERS_COMMAND"
         ) {
             admins::handle_admin_music_command(&bot, &msg, &state, &cmd, &args).await?;
             return Ok(());
@@ -108,7 +150,7 @@ async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Respons
             return Ok(());
         }
 
-        // 4. Bot UI & Tools
+        // 4. Bot UI & Tools (/start, /help, /settings, /lang, /ping, /stats, /queue, /lyrics, /song, /id, /speedtest)
         if tools::handle_bot_and_tools_command(&bot, &msg, &state, &cmd, &args).await? {
             return Ok(());
         }
@@ -130,12 +172,26 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, state: Arc<AppState>) -> Re
     if let Some(ref data) = q.data {
         if data == "close" {
             if let Some(msg) = q.regular_message() {
-                let _ = bot.delete_message(msg.chat.id, msg.id).await;
+                let chat_id = msg.chat.id.0;
+                let msg_id = msg.id.0;
+                if state
+                    .panels
+                    .active
+                    .get(&chat_id)
+                    .map(|p| p.message_id == msg_id)
+                    .unwrap_or(false)
+                {
+                    state.panels.active.remove(&chat_id);
+                }
+                let _ = state.tg_rich.delete_message(chat_id, msg_id).await;
             }
-            let _ = bot.answer_callback_query(q.id.clone()).await;
+            let _ = state.tg_rich.answer_callback(&q.id.0, None, false).await;
             return Ok(());
         }
         if tools::handle_tools_callback(&bot, &q, &state, data).await? {
+            return Ok(());
+        }
+        if play::handle_play_callback(&bot, &q, &state, data).await? {
             return Ok(());
         }
         admins::handle_admin_callback(&bot, &q, &state, data).await?;
@@ -150,7 +206,9 @@ async fn handle_inline_query(
 ) -> ResponseResult<()> {
     let query = q.query.trim();
     if query.is_empty() {
-        let _ = bot.answer_inline_query(q.id, Vec::<InlineQueryResult>::new()).await;
+        let _ = bot
+            .answer_inline_query(q.id, Vec::<InlineQueryResult>::new())
+            .await;
         return Ok(());
     }
 

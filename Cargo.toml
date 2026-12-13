@@ -30,7 +30,7 @@ tgcalls = { version = "=0.4.0-beta4", optional = true }
 mongodb = { version = "3.1", features = ["rustls-tls"] }
 
 # HTTP Client & Web Health Server
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "gzip", "cookies"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "gzip", "cookies", "multipart"] }
 axum = "0.8"
 
 # Serialization & Configuration
@@ -51,8 +51,9 @@ urlencoding = "2"
 rand = "0.8"
 once_cell = "1"
 
-# Media & System Monitoring
+# Media, TrueType Font Rendering & System Monitoring
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+ab_glyph = "0.2"
 sysinfo = "0.33"
 
 # Logging & Error Handling

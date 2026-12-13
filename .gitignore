@@ -1,0 +1,7 @@
+/target
+.env
+*.log
+*.session
+downloads/
+cache/
+.DS_Store

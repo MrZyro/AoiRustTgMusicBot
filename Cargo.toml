@@ -1,0 +1,73 @@
+[package]
+name = "aoitgmusicbot"
+version = "1.0.0"
+edition = "2021"
+description = "100% Rust rewrite of AoiTgMusicBot — Telegram Voice Chat Music, Video Streaming & Group Management Bot"
+license = "MIT"
+readme = "README.md"
+
+[features]
+default = []
+# Enables native Ferogram MTProto userbot transport
+mtproto = ["dep:ferogram"]
+# Enables native Telegram WebRTC group-call streaming via TgCalls / NTgCalls
+voice-native = ["dep:tgcalls", "mtproto"]
+
+[dependencies]
+tokio = { version = "1.43", features = ["full"] }
+tokio-util = "0.7"
+futures = "0.3"
+
+# Telegram Bot API
+teloxide = { version = "0.17", default-features = false, features = ["rustls", "ctrlc_handler", "macros"] }
+
+# Optional Native MTProto Userbot & Telegram Voice Chat
+ferogram = { version = "0.6", optional = true }
+tgcalls = { version = "=0.4.0-beta4", optional = true }
+
+# Database (Official MongoDB Rust Driver)
+mongodb = { version = "3.1", features = ["rustls-tls"] }
+
+# HTTP Client & Web Health Server
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "gzip", "cookies"] }
+axum = "0.8"
+
+# Serialization & Configuration
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yml = "0.0.12"
+dotenvy = "0.15"
+
+# Concurrency, Caching & Utilities
+dashmap = "6"
+moka = { version = "0.12", features = ["future"] }
+chrono = { version = "0.4", features = ["serde"] }
+regex = "1"
+scraper = "0.22"
+base64 = "0.22"
+url = "2"
+urlencoding = "2"
+rand = "0.8"
+once_cell = "1"
+
+# Media & System Monitoring
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+sysinfo = "0.33"
+
+# Logging & Error Handling
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+anyhow = "1"
+thiserror = "2"
+
+[dev-dependencies]
+wiremock = "0.6"
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+
+[profile.release]
+opt-level = 2
+lto = false
+codegen-units = 4
+strip = true

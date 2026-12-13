@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mkdir -p "$HOME/.local/bin" "$HOME/.local/aoi-libs"
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/cargo/bin:$PATH"
+
+# 0. Fast-path: Run prebuilt binary immediately if present or downloadable from GitHub Releases (2-second boot!)
+if [ -x "./aoitgmusicbot" ]; then
+  exec ./aoitgmusicbot
+fi
+if [ -x "./target/release/aoitgmusicbot" ]; then
+  exec ./target/release/aoitgmusicbot
+fi
+
+# Auto-discover GitHub owner/repo from env (Aoi Hosting sets REPO_<MALL_SLOT> in launcher env) or .git
+REPO_SLUG="${GITHUB_REPO:-}"
+if [ -z "$REPO_SLUG" ]; then
+  SLOT_REPO_VAR="REPO_${MALL_SLOT:-}"
+  RAW_REPO="${!SLOT_REPO_VAR:-${REPO:-}}"
+  if [ -z "$RAW_REPO" ] && [ -d ".git" ] && command -v git >/dev/null 2>&1; then
+    RAW_REPO="$(git config --get remote.origin.url 2>/dev/null || true)"
+  fi
+  if [[ "$RAW_REPO" =~ github\.com[:/]([^/]+/[^/.]+)(\.git)?$ ]]; then
+    REPO_SLUG="${BASH_REMATCH[1]}"
+  elif [[ "$RAW_REPO" =~ ^([^/]+/[^/]+)$ ]]; then
+    REPO_SLUG="$RAW_REPO"
+  fi
+fi
+if [ -z "$REPO_SLUG" ]; then
+  REPO_SLUG="MrZyro/AoiRustTgMusicBot"
+fi
+
+SLOT_TOK_VAR="GITHUB_TOKEN_${MALL_SLOT:-}"
+GH_TOKEN="${!SLOT_TOK_VAR:-${GITHUB_TOKEN:-}}"
+
+if [ -n "${PREBUILT_BINARY_URL:-}" ] && command -v curl >/dev/null 2>&1; then
+  echo "[start] Downloading prebuilt binary from PREBUILT_BINARY_URL..."
+  if curl -fL --silent --show-error --max-time 45 "$PREBUILT_BINARY_URL" -o ./aoitgmusicbot.tmp && [ -s ./aoitgmusicbot.tmp ]; then
+    chmod +x ./aoitgmusicbot.tmp
+    mv ./aoitgmusicbot.tmp ./aoitgmusicbot
+    echo "[start] Prebuilt binary ready — starting immediately!"
+    exec ./aoitgmusicbot
+  fi
+  rm -f ./aoitgmusicbot.tmp
+elif [ -n "$REPO_SLUG" ] && command -v curl >/dev/null 2>&1; then
+  DIRECT_URL="https://github.com/${REPO_SLUG}/releases/latest/download/aoitgmusicbot-linux-x86_64"
+  echo "[start] Checking prebuilt release for ${REPO_SLUG}..."
+  if curl -fL --silent --max-time 30 "$DIRECT_URL" -o ./aoitgmusicbot.tmp && [ -s ./aoitgmusicbot.tmp ]; then
+    chmod +x ./aoitgmusicbot.tmp
+    mv ./aoitgmusicbot.tmp ./aoitgmusicbot
+    echo "[start] Prebuilt binary downloaded — starting immediately!"
+    exec ./aoitgmusicbot
+  fi
+  rm -f ./aoitgmusicbot.tmp
+
+  # Private repo fallback using GitHub Releases API + GITHUB_TOKEN
+  if [ -n "$GH_TOKEN" ]; then
+    ASSET_URL="$(curl -fsSL --max-time 15 \
+      -H "Authorization: Bearer $GH_TOKEN" \
+      -H "Accept: application/vnd.github+json" \
+      "https://api.github.com/repos/${REPO_SLUG}/releases/latest" 2>/dev/null \
+      | grep -oE 'https://api\.github\.com/repos/[^"]+/releases/assets/[0-9]+' | head -n1 || true)"
+    if [ -n "$ASSET_URL" ]; then
+      if curl -fL --silent --max-time 45 \
+        -H "Authorization: Bearer $GH_TOKEN" \
+        -H "Accept: application/octet-stream" \
+        "$ASSET_URL" -o ./aoitgmusicbot.tmp && [ -s ./aoitgmusicbot.tmp ]; then
+        chmod +x ./aoitgmusicbot.tmp
+        mv ./aoitgmusicbot.tmp ./aoitgmusicbot
+        echo "[start] Prebuilt private release downloaded — starting immediately!"
+        exec ./aoitgmusicbot
+      fi
+      rm -f ./aoitgmusicbot.tmp
+    fi
+  fi
+  echo "[start] No prebuilt release found yet for ${REPO_SLUG}; falling back to local Cargo build..."
+fi
+
+# 1. Locate C compiler first (Aoi Hosting puts gcc in /tmp/mall/bp_envN/apt_root/usr/bin/gcc)
+LINKER_BIN=""
+for bin in gcc cc x86_64-linux-gnu-gcc gcc-13 gcc-12 gcc-11 clang; do
+  if command -v "$bin" >/dev/null 2>&1; then
+    LINKER_BIN="$(command -v "$bin")"
+    break
+  fi
+done
+
+# 2. Detect rootless APT prefix directly from LINKER_BIN (e.g. /tmp/mall/bp_env2/apt_root) or common dirs
+APT_ROOT=""
+if [[ "$LINKER_BIN" == */usr/bin/* ]] && [[ "$LINKER_BIN" != /usr/bin/* ]]; then
+  APT_ROOT="${LINKER_BIN%/usr/bin/*}"
+else
+  for candidate in "$PWD/.apt" "$PWD/../.apt" "$HOME/.apt" /tmp/mall/bp_env*/apt_root "${APT_DIR:-}" "${BUILDPACK_DIR:-}"; do
+    if [ -n "$candidate" ] && [ -d "$candidate/usr/bin" ]; then
+      APT_ROOT="$candidate"
+      break
+    fi
+  done
+fi
+
+if [ -n "$APT_ROOT" ]; then
+  echo "[start] Detected rootless APT prefix: $APT_ROOT"
+  export PATH="$APT_ROOT/usr/bin:$APT_ROOT/bin:$PATH"
+  export LD_LIBRARY_PATH="$APT_ROOT/usr/lib/x86_64-linux-gnu:$APT_ROOT/usr/lib:$APT_ROOT/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
+  export LIBRARY_PATH="$HOME/.local/aoi-libs:$APT_ROOT/usr/lib/x86_64-linux-gnu:$APT_ROOT/usr/lib:$APT_ROOT/lib/x86_64-linux-gnu:${LIBRARY_PATH:-}"
+  export C_INCLUDE_PATH="$APT_ROOT/usr/include/x86_64-linux-gnu:$APT_ROOT/usr/include:${C_INCLUDE_PATH:-}"
+  export CPATH="$APT_ROOT/usr/include/x86_64-linux-gnu:$APT_ROOT/usr/include:${CPATH:-}"
+  export PKG_CONFIG_PATH="$APT_ROOT/usr/lib/x86_64-linux-gnu/pkgconfig:$APT_ROOT/usr/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+
+  for gcc_libexec in "$APT_ROOT"/usr/lib/gcc/*/* "$APT_ROOT"/usr/libexec/gcc/*/*; do
+    if [ -d "$gcc_libexec" ]; then
+      export COMPILER_PATH="$gcc_libexec:${COMPILER_PATH:-}"
+      export LIBRARY_PATH="$gcc_libexec:${LIBRARY_PATH:-}"
+      export PATH="$gcc_libexec:$PATH"
+    fi
+  done
+
+  if [ -z "$LINKER_BIN" ]; then
+    for bin in gcc cc x86_64-linux-gnu-gcc gcc-13 gcc-12 gcc-11 clang; do
+      if command -v "$bin" >/dev/null 2>&1; then
+        LINKER_BIN="$(command -v "$bin")"
+        break
+      fi
+    done
+  fi
+
+  # 3. Patch Debian rootless APT GNU ld linker scripts (libc.so, libm.so, libpthread.so)
+  for ldscript in libc.so libm.so libpthread.so; do
+    src_script="$APT_ROOT/usr/lib/x86_64-linux-gnu/$ldscript"
+    if [ -f "$src_script" ] && head -c 64 "$src_script" 2>/dev/null | grep -q "GNU ld script"; then
+      out_script="$HOME/.local/aoi-libs/$ldscript"
+      cp "$src_script" "$out_script"
+      for abs_path in $(grep -oE '/(usr/)?lib(64)?/[A-Za-z0-9_./+-]+' "$out_script" | sort -u); do
+        if [ ! -e "$abs_path" ] && [ -e "$APT_ROOT$abs_path" ]; then
+          sed -i "s|$abs_path|$APT_ROOT$abs_path|g" "$out_script"
+        fi
+      done
+      echo "[start] Patched rootless linker script: $out_script"
+    fi
+  done
+fi
+
+if [ -z "$LINKER_BIN" ]; then
+  echo "[start] ERROR: No C compiler/linker (gcc/cc/clang) found in PATH: $PATH"
+  echo "[start] On Aoi Hosting, enable Buildpacks: FFmpeg + GCC + APT, then Rebuild."
+  exit 1
+fi
+
+echo "[start] Using C linker: $LINKER_BIN"
+
+# 4. Wrap cc/gcc with rootless search paths
+GCC_EXTRA_FLAGS=""
+if [ -n "$APT_ROOT" ]; then
+  GCC_EXTRA_FLAGS="-L$HOME/.local/aoi-libs"
+  for dir in "$APT_ROOT/usr/lib/x86_64-linux-gnu" "$APT_ROOT/usr/lib" "$APT_ROOT/lib/x86_64-linux-gnu" "$APT_ROOT"/usr/lib/gcc/*/*; do
+    if [ -d "$dir" ]; then
+      GCC_EXTRA_FLAGS="$GCC_EXTRA_FLAGS -B$dir -L$dir"
+    fi
+  done
+  for inc in "$APT_ROOT/usr/include/x86_64-linux-gnu" "$APT_ROOT/usr/include"; do
+    if [ -d "$inc" ]; then
+      GCC_EXTRA_FLAGS="$GCC_EXTRA_FLAGS -isystem $inc"
+    fi
+  done
+fi
+
+cat > "$HOME/.local/bin/aoi-cc" <<EOF
+#!/usr/bin/env bash
+exec "$LINKER_BIN" $GCC_EXTRA_FLAGS "\$@"
+EOF
+chmod +x "$HOME/.local/bin/aoi-cc"
+cp "$HOME/.local/bin/aoi-cc" "$HOME/.local/bin/cc"
+
+export CC="$HOME/.local/bin/aoi-cc"
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$HOME/.local/bin/aoi-cc"
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="$HOME/.local/bin/aoi-cc"
+
+# 5. Auto-install Rust toolchain if missing
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "[start] Rust toolchain not found — installing stable rustup into \$HOME/.cargo..."
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+  export PATH="$HOME/.cargo/bin:$PATH"
+fi
+
+# 6. Build release binary (2 parallel jobs balances speed & 1 GB RAM limit)
+echo "[start] Building aoitgmusicbot (release)..."
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo build --release
+
+exec ./target/release/aoitgmusicbot

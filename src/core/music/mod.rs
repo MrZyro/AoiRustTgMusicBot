@@ -1,0 +1,253 @@
+//! Multi-group bounded music queue manager, loop modes, shuffle, seek state,
+//! vote-skip quorum tracker, and autoplay orchestration.
+
+use dashmap::DashMap;
+use rand::seq::SliceRandom;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
+
+pub const MAX_QUEUE_PER_CHAT: usize = 250;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamKind {
+    Audio,
+    Video,
+    LiveRadio,
+    TelegramAudio,
+    TelegramVideo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LoopMode {
+    Off,
+    Single(u32),
+    Queue,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueuedTrack {
+    pub id: String,
+    pub title: String,
+    pub duration_secs: u64,
+    pub duration_label: String,
+    pub stream_url: String,
+    pub source_url: Option<String>,
+    pub thumbnail: Option<String>,
+    pub kind: StreamKind,
+    pub requested_by: String,
+    pub requested_by_id: u64,
+    pub position_secs: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatQueue {
+    pub tracks: VecDeque<QueuedTrack>,
+    pub loop_mode: LoopMode,
+    pub paused: bool,
+    pub muted: bool,
+    pub autoplay: bool,
+    pub vote_skips: HashSet<u64>,
+}
+
+impl Default for ChatQueue {
+    fn default() -> Self {
+        Self {
+            tracks: VecDeque::new(),
+            loop_mode: LoopMode::Off,
+            paused: false,
+            muted: false,
+            autoplay: false,
+            vote_skips: HashSet::new(),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct QueueManager {
+    chats: Arc<DashMap<i64, ChatQueue>>,
+}
+
+impl QueueManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn enqueue(&self, chat_id: i64, track: QueuedTrack, force_front: bool) -> Result<usize, &'static str> {
+        let mut entry = self.chats.entry(chat_id).or_default();
+        if entry.tracks.len() >= MAX_QUEUE_PER_CHAT {
+            return Err("queue limit reached for this chat");
+        }
+        if force_front {
+            entry.tracks.push_front(track);
+            entry.vote_skips.clear();
+            Ok(0)
+        } else {
+            entry.tracks.push_back(track);
+            Ok(entry.tracks.len() - 1)
+        }
+    }
+
+    pub fn current(&self, chat_id: i64) -> Option<QueuedTrack> {
+        self.chats
+            .get(&chat_id)
+            .and_then(|q| q.tracks.front().cloned())
+    }
+
+    pub fn list(&self, chat_id: i64) -> Vec<QueuedTrack> {
+        self.chats
+            .get(&chat_id)
+            .map(|q| q.tracks.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Advance to the next track respecting `LoopMode`. Returns the new current track (if any).
+    pub fn advance(&self, chat_id: i64) -> Option<QueuedTrack> {
+        let mut entry = self.chats.get_mut(&chat_id)?;
+        entry.vote_skips.clear();
+        entry.paused = false;
+
+        match entry.loop_mode {
+            LoopMode::Single(rem) if rem > 0 => {
+                if rem == 1 {
+                    entry.loop_mode = LoopMode::Off;
+                } else {
+                    entry.loop_mode = LoopMode::Single(rem - 1);
+                }
+                if let Some(front) = entry.tracks.front_mut() {
+                    front.position_secs = 0;
+                }
+                entry.tracks.front().cloned()
+            }
+            LoopMode::Queue => {
+                if let Some(mut finished) = entry.tracks.pop_front() {
+                    finished.position_secs = 0;
+                    entry.tracks.push_back(finished);
+                }
+                entry.tracks.front().cloned()
+            }
+            _ => {
+                entry.tracks.pop_front();
+                entry.tracks.front().cloned()
+            }
+        }
+    }
+
+    pub fn skip_n(&self, chat_id: i64, count: usize) -> Option<QueuedTrack> {
+        let mut entry = self.chats.get_mut(&chat_id)?;
+        entry.vote_skips.clear();
+        for _ in 0..count.max(1) {
+            entry.tracks.pop_front();
+        }
+        entry.tracks.front().cloned()
+    }
+
+    pub fn shuffle(&self, chat_id: i64) -> usize {
+        let Some(mut entry) = self.chats.get_mut(&chat_id) else {
+            return 0;
+        };
+        if entry.tracks.len() <= 2 {
+            return entry.tracks.len().saturating_sub(1);
+        }
+        let current = entry.tracks.pop_front();
+        let mut rest: Vec<QueuedTrack> = entry.tracks.drain(..).collect();
+        let mut rng = rand::thread_rng();
+        rest.shuffle(&mut rng);
+        let count = rest.len();
+        if let Some(c) = current {
+            entry.tracks.push_back(c);
+        }
+        for t in rest {
+            entry.tracks.push_back(t);
+        }
+        count
+    }
+
+    pub fn set_loop(&self, chat_id: i64, mode: LoopMode) {
+        self.chats.entry(chat_id).or_default().loop_mode = mode;
+    }
+
+    pub fn set_paused(&self, chat_id: i64, paused: bool) {
+        if let Some(mut q) = self.chats.get_mut(&chat_id) {
+            q.paused = paused;
+        }
+    }
+
+    pub fn set_muted(&self, chat_id: i64, muted: bool) {
+        if let Some(mut q) = self.chats.get_mut(&chat_id) {
+            q.muted = muted;
+        }
+    }
+
+    pub fn seek(&self, chat_id: i64, delta_secs: i64) -> Option<u64> {
+        let mut q = self.chats.get_mut(&chat_id)?;
+        let track = q.tracks.front_mut()?;
+        let next = (track.position_secs as i64 + delta_secs).max(0) as u64;
+        track.position_secs = if track.duration_secs > 0 {
+            next.min(track.duration_secs.saturating_sub(1))
+        } else {
+            next
+        };
+        Some(track.position_secs)
+    }
+
+    pub fn vote_skip(&self, chat_id: i64, user_id: u64, required: usize) -> (usize, bool) {
+        let mut entry = self.chats.entry(chat_id).or_default();
+        entry.vote_skips.insert(user_id);
+        let count = entry.vote_skips.len();
+        (count, count >= required)
+    }
+
+    pub fn clear(&self, chat_id: i64) {
+        self.chats.remove(&chat_id);
+    }
+
+    pub fn active_chats(&self) -> Vec<(i64, StreamKind)> {
+        self.chats
+            .iter()
+            .filter_map(|e| e.value().tracks.front().map(|t| (*e.key(), t.kind)))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_track(id: &str) -> QueuedTrack {
+        QueuedTrack {
+            id: id.to_string(),
+            title: format!("Track {id}"),
+            duration_secs: 200,
+            duration_label: "03:20".into(),
+            stream_url: format!("https://example.com/{id}.mp3"),
+            source_url: None,
+            thumbnail: None,
+            kind: StreamKind::Audio,
+            requested_by: "Ram".into(),
+            requested_by_id: 1,
+            position_secs: 0,
+        }
+    }
+
+    #[test]
+    fn queue_loop_shuffle_seek_and_voteskip() {
+        let qm = QueueManager::new();
+        qm.enqueue(-1001, sample_track("1"), false).unwrap();
+        qm.enqueue(-1001, sample_track("2"), false).unwrap();
+        qm.enqueue(-1001, sample_track("3"), false).unwrap();
+
+        assert_eq!(qm.current(-1001).unwrap().id, "1");
+        assert_eq!(qm.seek(-1001, 30), Some(30));
+        assert_eq!(qm.seek(-1001, -10), Some(20));
+
+        qm.set_loop(-1001, LoopMode::Single(1));
+        assert_eq!(qm.advance(-1001).unwrap().id, "1");
+        assert_eq!(qm.advance(-1001).unwrap().id, "2");
+
+        let (v1, reached1) = qm.vote_skip(-1001, 10, 2);
+        assert_eq!((v1, reached1), (1, false));
+        let (v2, reached2) = qm.vote_skip(-1001, 20, 2);
+        assert_eq!((v2, reached2), (2, true));
+    }
+}

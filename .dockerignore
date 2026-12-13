@@ -1,0 +1,10 @@
+target/
+.env
+.cache
+*.log
+.DS_Store
+*.session
+raw_files/
+cache/
+downloads/
+*.session-journal

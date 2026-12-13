@@ -4,6 +4,40 @@ set -euo pipefail
 mkdir -p "$HOME/.local/bin" "$HOME/.local/aoi-libs"
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/cargo/bin:$PATH"
 
+# 0. Fast-path: Run prebuilt binary immediately if present or downloadable from GitHub Releases (2-second boot!)
+if [ -x "./aoitgmusicbot" ]; then
+  exec ./aoitgmusicbot
+fi
+if [ -x "./target/release/aoitgmusicbot" ]; then
+  exec ./target/release/aoitgmusicbot
+fi
+
+# Try downloading prebuilt Linux x86_64 binary from GitHub Releases (if repo has a release)
+RELEASE_URL="${PREBUILT_BINARY_URL:-}"
+if [ -z "$RELEASE_URL" ] && [ -n "${GITHUB_REPO:-}" ]; then
+  RELEASE_URL="https://github.com/${GITHUB_REPO}/releases/latest/download/aoitgmusicbot-linux-x86_64"
+fi
+if [ -z "$RELEASE_URL" ] && [ -d ".git" ] && command -v git >/dev/null 2>&1; then
+  ORIGIN_URL="$(git config --get remote.origin.url 2>/dev/null || true)"
+  if [[ "$ORIGIN_URL" =~ github\.com[:/]([^/]+/[^/.]+)(\.git)?$ ]]; then
+    RELEASE_URL="https://github.com/${BASH_REMATCH[1]}/releases/latest/download/aoitgmusicbot-linux-x86_64"
+  fi
+fi
+
+if [ -n "$RELEASE_URL" ] && command -v curl >/dev/null 2>&1; then
+  echo "[start] Checking for prebuilt binary at $RELEASE_URL ..."
+  if curl -fL --silent --show-error --max-time 30 "$RELEASE_URL" -o ./aoitgmusicbot.tmp; then
+    chmod +x ./aoitgmusicbot.tmp
+    if ./aoitgmusicbot.tmp --version >/dev/null 2>&1 || [ -s ./aoitgmusicbot.tmp ]; then
+      mv ./aoitgmusicbot.tmp ./aoitgmusicbot
+      echo "[start] Prebuilt binary downloaded — starting immediately!"
+      exec ./aoitgmusicbot
+    fi
+  fi
+  rm -f ./aoitgmusicbot.tmp
+  echo "[start] No prebuilt release found yet; falling back to local Cargo build..."
+fi
+
 # 1. Locate C compiler first (Aoi Hosting puts gcc in /tmp/mall/bp_envN/apt_root/usr/bin/gcc)
 LINKER_BIN=""
 for bin in gcc cc x86_64-linux-gnu-gcc gcc-13 gcc-12 gcc-11 clang; do
@@ -35,7 +69,6 @@ if [ -n "$APT_ROOT" ]; then
   export CPATH="$APT_ROOT/usr/include/x86_64-linux-gnu:$APT_ROOT/usr/include:${CPATH:-}"
   export PKG_CONFIG_PATH="$APT_ROOT/usr/lib/x86_64-linux-gnu/pkgconfig:$APT_ROOT/usr/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
 
-  # Expose GCC internal executables (cc1, collect2, lto1) in rootless APT
   for gcc_libexec in "$APT_ROOT"/usr/lib/gcc/*/* "$APT_ROOT"/usr/libexec/gcc/*/*; do
     if [ -d "$gcc_libexec" ]; then
       export COMPILER_PATH="$gcc_libexec:${COMPILER_PATH:-}"
@@ -44,7 +77,6 @@ if [ -n "$APT_ROOT" ]; then
     fi
   done
 
-  # Re-check LINKER_BIN after updating PATH
   if [ -z "$LINKER_BIN" ]; then
     for bin in gcc cc x86_64-linux-gnu-gcc gcc-13 gcc-12 gcc-11 clang; do
       if command -v "$bin" >/dev/null 2>&1; then
@@ -54,10 +86,7 @@ if [ -n "$APT_ROOT" ]; then
     done
   fi
 
-  # 3. CRITICAL FIX for rootless APT:
-  # Debian's libc6-dev ships GNU ld linker scripts (libc.so, libm.so, libpthread.so) with hardcoded
-  # absolute paths like /usr/lib/x86_64-linux-gnu/libc_nonshared.a which fail when unpacked under $APT_ROOT.
-  # Rewrite those scripts into $HOME/.local/aoi-libs (searched first via -L) pointing to the real files.
+  # 3. Patch Debian rootless APT GNU ld linker scripts (libc.so, libm.so, libpthread.so)
   for ldscript in libc.so libm.so libpthread.so; do
     src_script="$APT_ROOT/usr/lib/x86_64-linux-gnu/$ldscript"
     if [ -f "$src_script" ] && head -c 64 "$src_script" 2>/dev/null | grep -q "GNU ld script"; then
@@ -81,7 +110,7 @@ fi
 
 echo "[start] Using C linker: $LINKER_BIN"
 
-# 4. Create a wrapper for cc/gcc that passes rootless -B, -L, and -I search paths
+# 4. Wrap cc/gcc with rootless search paths
 GCC_EXTRA_FLAGS=""
 if [ -n "$APT_ROOT" ]; then
   GCC_EXTRA_FLAGS="-L$HOME/.local/aoi-libs"
@@ -108,17 +137,15 @@ export CC="$HOME/.local/bin/aoi-cc"
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$HOME/.local/bin/aoi-cc"
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="$HOME/.local/bin/aoi-cc"
 
-# 5. Auto-install Rust toolchain if the hosting container doesn't have cargo yet
+# 5. Auto-install Rust toolchain if missing
 if ! command -v cargo >/dev/null 2>&1; then
   echo "[start] Rust toolchain not found — installing stable rustup into \$HOME/.cargo..."
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
   export PATH="$HOME/.cargo/bin:$PATH"
 fi
 
-# 6. Build release binary if not already built
-if [ ! -x "./target/release/aoitgmusicbot" ]; then
-  echo "[start] Building aoitgmusicbot (release, low-RAM mode)..."
-  CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}" cargo build --release
-fi
+# 6. Build release binary (2 parallel jobs balances speed & 1 GB RAM limit)
+echo "[start] Building aoitgmusicbot (release)..."
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo build --release
 
 exec ./target/release/aoitgmusicbot

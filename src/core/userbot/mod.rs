@@ -107,6 +107,8 @@ pub struct AssistantManager {
     assistants: Arc<Vec<Arc<AssistantInstance>>>,
     chat_assignments: Arc<DashMap<i64, usize>>,
     next_rr: Arc<AtomicUsize>,
+    #[cfg(feature = "mtproto")]
+    clients: Arc<DashMap<usize, ferogram::Client>>,
 }
 
 impl AssistantManager {
@@ -143,7 +145,76 @@ impl AssistantManager {
             assistants: Arc::new(list),
             chat_assignments: Arc::new(DashMap::new()),
             next_rr: Arc::new(AtomicUsize::new(0)),
+            #[cfg(feature = "mtproto")]
+            clients: Arc::new(DashMap::new()),
         }
+    }
+
+
+    /// Connect all decoded Pyrogram v2 / Kurigram assistants to Telegram MTProto via `ferogram`.
+    #[cfg(feature = "mtproto")]
+    pub async fn connect_all(&self, api_id: u32, api_hash: &str) {
+        for inst in self.assistants.iter() {
+            let Some(ref decoded) = inst.session else {
+                continue;
+            };
+            let dc_addr = match (decoded.dc_id, decoded.test_mode) {
+                (1, false) => "149.154.175.53:443",
+                (2, false) => "149.154.167.51:443",
+                (3, false) => "149.154.175.100:443",
+                (4, false) => "149.154.167.91:443",
+                (5, false) => "91.108.56.130:443",
+                (1, true) => "149.154.175.10:443",
+                (2, true) => "149.154.167.40:443",
+                (3, true) => "149.154.175.117:443",
+                _ => "149.154.167.51:443",
+            };
+            let backend = Arc::new(ferogram::InMemoryBackend::new());
+            let persisted = ferogram_session::PersistedSession {
+                home_dc_id: decoded.dc_id as i32,
+                dcs: vec![ferogram::DcEntry {
+                    dc_id: decoded.dc_id as i32,
+                    addr: dc_addr.to_string(),
+                    auth_key: Some(decoded.auth_key),
+                    first_salt: 0,
+                    time_offset: 0,
+                    flags: ferogram::DcFlags::NONE,
+                }],
+                ..Default::default()
+            };
+            let _ = ferogram::SessionBackend::save(backend.as_ref(), &persisted);
+
+            let effective_api_id = if api_id > 0 { api_id } else { decoded.api_id };
+            match ferogram::Client::builder()
+                .api_id(effective_api_id as i32)
+                .api_hash(api_hash)
+                .session_backend(backend)
+                .connect()
+                .await
+            {
+                Ok((client, _shutdown)) => {
+                    info!(
+                        "Assistant #{} connected to Telegram MTProto (DC {}, user_id={})",
+                        inst.index, decoded.dc_id, decoded.user_id
+                    );
+                    self.clients.insert(inst.index, client);
+                }
+                Err(e) => {
+                    warn!("Assistant #{} MTProto connect failed: {e}", inst.index);
+                    inst.healthy.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(feature = "mtproto"))]
+    pub async fn connect_all(&self, _api_id: u32, _api_hash: &str) {
+        warn!("Built without `--features mtproto`; assistants cannot connect to Telegram MTProto");
+    }
+
+    #[cfg(feature = "mtproto")]
+    pub fn get_client(&self, assistant_index: usize) -> Option<ferogram::Client> {
+        self.clients.get(&assistant_index).map(|c| c.value().clone())
     }
 
     pub fn count(&self) -> usize {

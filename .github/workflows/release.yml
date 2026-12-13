@@ -15,14 +15,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libssl-dev clang cmake ffmpeg
+
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Build release binary
-        run: cargo build --release
+      - name: Build release binary with native MTProto & TgCalls WebRTC
+        run: cargo build --release --features voice-native
 
       - name: Rename binary artifact
         run: cp target/release/aoitgmusicbot aoitgmusicbot-linux-x86_64

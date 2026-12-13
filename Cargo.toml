@@ -9,7 +9,7 @@ readme = "README.md"
 [features]
 default = []
 # Enables native Ferogram MTProto userbot transport
-mtproto = ["dep:ferogram"]
+mtproto = ["dep:ferogram", "dep:ferogram-session"]
 # Enables native Telegram WebRTC group-call streaming via TgCalls / NTgCalls
 voice-native = ["dep:tgcalls", "mtproto"]
 
@@ -23,6 +23,7 @@ teloxide = { version = "0.17", default-features = false, features = ["rustls", "
 
 # Optional Native MTProto Userbot & Telegram Voice Chat
 ferogram = { version = "0.6", optional = true }
+ferogram-session = { version = "0.6", optional = true }
 tgcalls = { version = "=0.4.0-beta4", optional = true }
 
 # Database (Official MongoDB Rust Driver)

@@ -48,6 +48,7 @@ async fn main() -> Result<()> {
     }
 
     let assistants = AssistantManager::from_sessions(&config.string_sessions);
+    assistants.connect_all(config.api_id, &config.api_hash).await;
     info!(
         "Assistant pool initialized: {} total, {} decoded/healthy",
         assistants.count(),
@@ -65,6 +66,7 @@ async fn main() -> Result<()> {
     );
 
     let voice = VoiceEngine::new();
+    voice.attach_assistants(assistants.clone());
     let queue = QueueManager::new();
 
     let state = Arc::new(AppState {

@@ -102,10 +102,23 @@ pub async fn handle_play_command(
                         .assign_for_chat(target_chat_id)
                         .map(|a| a.index)
                         .unwrap_or(1);
-                    let _ = state
+                    if let Err(e) = state
                         .voice
                         .join_call(target_chat_id, assistant_idx, track)
-                        .await;
+                        .await
+                    {
+                        tracing::error!("VoiceEngine join_call failed for {target_chat_id}: {e}");
+                        let _ = state.queue.stop(target_chat_id);
+                        let _ = bot
+                            .edit_message_text(
+                                msg.chat.id,
+                                status_msg.id,
+                                format!("{} <b>VC JOIN FAILED:</b> {}", pe("ERROR"), escape_html(&e.to_string())),
+                            )
+                            .parse_mode(ParseMode::Html)
+                            .await;
+                        return Ok(());
+                    }
                     let card = format_now_playing_card(
                         &meta.title,
                         &meta.duration_label,

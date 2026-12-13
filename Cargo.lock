@@ -69,6 +69,7 @@ dependencies = [
  "dashmap",
  "dotenvy",
  "ferogram",
+ "ferogram-session",
  "futures",
  "http-body-util",
  "image",

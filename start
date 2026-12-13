@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="$HOME/.cargo/bin:/usr/local/cargo/bin:$PATH"
+
+# Auto-install Rust toolchain if the hosting container doesn't have cargo yet
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "[start] Rust toolchain not found — installing stable rustup into \$HOME/.cargo..."
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+  export PATH="$HOME/.cargo/bin:$PATH"
+fi
+
+# Build release binary if not already built
+if [ ! -x "./target/release/aoitgmusicbot" ]; then
+  echo "[start] Building aoitgmusicbot (release)..."
+  # Limit parallelism on 512MB/1GB hosting containers to avoid OOM
+  CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}" cargo build --release
+fi
+
+exec ./target/release/aoitgmusicbot

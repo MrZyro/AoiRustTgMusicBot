@@ -1,0 +1,234 @@
+//! Multi-Assistant Userbot Manager & Pyrogram v2 / Kurigram `STRING_SESSIONS` Decoder.
+//!
+//! Decodes existing Pyrogram v2 Base64 string sessions natively in pure Rust
+//! (`>BI?256sQ?` big-endian layout: `dc_id`, `api_id`, `test_mode`, `auth_key[256]`,
+//! `user_id`, `is_bot`) without any Python dependency.
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use dashmap::DashMap;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use thiserror::Error;
+use tracing::{info, warn};
+
+#[derive(Debug, Error)]
+pub enum SessionError {
+    #[error("invalid base64 in Pyrogram string session: {0}")]
+    InvalidBase64(#[from] base64::DecodeError),
+    #[error("unexpected Pyrogram session payload length: {0} bytes (expected 271 for v2 or 267 for v1)")]
+    InvalidLength(usize),
+}
+
+/// Decoded MTProto credentials extracted from a Pyrogram v2 / Kurigram string session.
+#[derive(Clone)]
+pub struct DecodedPyrogramSession {
+    pub dc_id: u8,
+    pub api_id: u32,
+    pub test_mode: bool,
+    pub auth_key: [u8; 256],
+    pub user_id: u64,
+    pub is_bot: bool,
+}
+
+impl fmt::Debug for DecodedPyrogramSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DecodedPyrogramSession")
+            .field("dc_id", &self.dc_id)
+            .field("api_id", &self.api_id)
+            .field("test_mode", &self.test_mode)
+            .field("auth_key", &"[REDACTED 256B]")
+            .field("user_id", &self.user_id)
+            .field("is_bot", &self.is_bot)
+            .finish()
+    }
+}
+
+/// Decode a Pyrogram v2 / Kurigram URL-safe Base64 string session into raw MTProto fields.
+pub fn decode_pyrogram_session(session_str: &str) -> Result<DecodedPyrogramSession, SessionError> {
+    let trimmed = session_str.trim().trim_end_matches('=');
+    let raw = URL_SAFE_NO_PAD.decode(trimmed)?;
+
+    // Pyrogram v2 layout: >BI?256sQ? = 1 + 4 + 1 + 256 + 8 + 1 = 271 bytes
+    if raw.len() == 271 {
+        let dc_id = raw[0];
+        let api_id = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]);
+        let test_mode = raw[5] != 0;
+        let mut auth_key = [0u8; 256];
+        auth_key.copy_from_slice(&raw[6..262]);
+        let user_id = u64::from_be_bytes([
+            raw[262], raw[263], raw[264], raw[265], raw[266], raw[267], raw[268], raw[269],
+        ]);
+        let is_bot = raw[270] != 0;
+        return Ok(DecodedPyrogramSession {
+            dc_id,
+            api_id,
+            test_mode,
+            auth_key,
+            user_id,
+            is_bot,
+        });
+    }
+
+    // Pyrogram v1 legacy layout: >BI?256sI? = 267 bytes
+    if raw.len() == 267 {
+        let dc_id = raw[0];
+        let api_id = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]);
+        let test_mode = raw[5] != 0;
+        let mut auth_key = [0u8; 256];
+        auth_key.copy_from_slice(&raw[6..262]);
+        let user_id = u32::from_be_bytes([raw[262], raw[263], raw[264], raw[265]]) as u64;
+        let is_bot = raw[266] != 0;
+        return Ok(DecodedPyrogramSession {
+            dc_id,
+            api_id,
+            test_mode,
+            auth_key,
+            user_id,
+            is_bot,
+        });
+    }
+
+    Err(SessionError::InvalidLength(raw.len()))
+}
+
+#[derive(Debug)]
+pub struct AssistantInstance {
+    pub index: usize,
+    pub session: Option<DecodedPyrogramSession>,
+    pub healthy: AtomicBool,
+    pub active_calls: AtomicUsize,
+}
+
+/// Manages multiple Telegram assistant userbots, sticky chat assignment, and automatic failover.
+#[derive(Clone)]
+pub struct AssistantManager {
+    assistants: Arc<Vec<Arc<AssistantInstance>>>,
+    chat_assignments: Arc<DashMap<i64, usize>>,
+    next_rr: Arc<AtomicUsize>,
+}
+
+impl AssistantManager {
+    pub fn from_sessions(sessions: &[String]) -> Self {
+        let mut list = Vec::with_capacity(sessions.len());
+        for (i, raw) in sessions.iter().enumerate() {
+            let idx = i + 1;
+            match decode_pyrogram_session(raw) {
+                Ok(decoded) => {
+                    info!(
+                        "Decoded Assistant #{idx}: DC {} | user_id={} | test_mode={}",
+                        decoded.dc_id, decoded.user_id, decoded.test_mode
+                    );
+                    list.push(Arc::new(AssistantInstance {
+                        index: idx,
+                        session: Some(decoded),
+                        healthy: AtomicBool::new(true),
+                        active_calls: AtomicUsize::new(0),
+                    }));
+                }
+                Err(e) => {
+                    warn!("Assistant #{idx} session could not be decoded as Pyrogram v1/v2 ({e}); registered as raw token slot");
+                    list.push(Arc::new(AssistantInstance {
+                        index: idx,
+                        session: None,
+                        healthy: AtomicBool::new(false),
+                        active_calls: AtomicUsize::new(0),
+                    }));
+                }
+            }
+        }
+
+        Self {
+            assistants: Arc::new(list),
+            chat_assignments: Arc::new(DashMap::new()),
+            next_rr: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        self.assistants.len()
+    }
+
+    pub fn healthy_count(&self) -> usize {
+        self.assistants
+            .iter()
+            .filter(|a| a.healthy.load(Ordering::Relaxed))
+            .count()
+    }
+
+    /// Assign or return the sticky healthy assistant for `chat_id`, failing over if unhealthy.
+    pub fn assign_for_chat(&self, chat_id: i64) -> Option<Arc<AssistantInstance>> {
+        if self.assistants.is_empty() {
+            return None;
+        }
+        if let Some(existing_idx) = self.chat_assignments.get(&chat_id) {
+            if let Some(inst) = self.assistants.get(*existing_idx) {
+                if inst.healthy.load(Ordering::Relaxed) {
+                    return Some(Arc::clone(inst));
+                }
+            }
+        }
+        // Round-robin over healthy assistants
+        let len = self.assistants.len();
+        for _ in 0..len {
+            let slot = self.next_rr.fetch_add(1, Ordering::Relaxed) % len;
+            let inst = &self.assistants[slot];
+            if inst.healthy.load(Ordering::Relaxed) {
+                self.chat_assignments.insert(chat_id, slot);
+                return Some(Arc::clone(inst));
+            }
+        }
+        None
+    }
+
+    pub fn mark_unhealthy(&self, index: usize) {
+        if let Some(inst) = self.assistants.iter().find(|a| a.index == index) {
+            inst.healthy.store(false, Ordering::Relaxed);
+        }
+    }
+
+    pub fn mark_healthy(&self, index: usize) {
+        if let Some(inst) = self.assistants.iter().find(|a| a.index == index) {
+            inst.healthy.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_fake_pyrogram_v2(dc_id: u8, api_id: u32, user_id: u64) -> String {
+        let mut buf = Vec::with_capacity(271);
+        buf.push(dc_id);
+        buf.extend_from_slice(&api_id.to_be_bytes());
+        buf.push(0u8); // test_mode = false
+        buf.extend_from_slice(&[0xABu8; 256]); // auth_key
+        buf.extend_from_slice(&user_id.to_be_bytes());
+        buf.push(0u8); // is_bot = false
+        URL_SAFE_NO_PAD.encode(&buf)
+    }
+
+    #[test]
+    fn decodes_pyrogram_v2_and_handles_failover() {
+        let s1 = make_fake_pyrogram_v2(5, 123456, 777001);
+        let s2 = make_fake_pyrogram_v2(2, 123456, 777002);
+
+        let dec = decode_pyrogram_session(&s1).unwrap();
+        assert_eq!(dec.dc_id, 5);
+        assert_eq!(dec.api_id, 123456);
+        assert_eq!(dec.user_id, 777001);
+        assert!(!format!("{dec:?}").contains("171"));
+
+        let mgr = AssistantManager::from_sessions(&[s1, s2]);
+        assert_eq!(mgr.healthy_count(), 2);
+        let a1 = mgr.assign_for_chat(-1001).unwrap();
+        assert_eq!(a1.index, 1);
+
+        // Simulate failure on assistant #1 -> automatic failover to #2
+        mgr.mark_unhealthy(1);
+        let a2 = mgr.assign_for_chat(-1001).unwrap();
+        assert_eq!(a2.index, 2);
+    }
+}

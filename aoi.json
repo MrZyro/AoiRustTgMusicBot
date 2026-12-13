@@ -1,0 +1,104 @@
+{
+  "name": "AoiMusic Bot (Rust)",
+  "description": "100% Rust Telegram Voice Chat Music, Video Streaming & Group Management Bot powered by Teloxide, Ferogram, TgCalls, Aoi Music API, and MongoDB.",
+  "branch": "main",
+  "start_command": "bash start",
+  "buildpacks": [
+    "ffmpeg",
+    "gcc"
+  ],
+  "apt_packages": [
+    "curl",
+    "pkg-config",
+    "libssl-dev",
+    "ca-certificates"
+  ],
+  "recommended_ram": 1024,
+  "env": {
+    "API_ID": {
+      "description": "Telegram API ID from https://my.telegram.org",
+      "placeholder": "12345678",
+      "required": true
+    },
+    "API_HASH": {
+      "description": "Telegram API Hash from https://my.telegram.org",
+      "placeholder": "your_api_hash",
+      "required": true,
+      "secret": true
+    },
+    "BOT_TOKEN": {
+      "description": "Telegram Bot Token from @BotFather",
+      "placeholder": "123456789:AA...",
+      "required": true,
+      "secret": true
+    },
+    "STRING_SESSIONS": {
+      "description": "Kurigram / Pyrogram v2 String Session(s) for Voice Chat assistant (comma-separated for multiple)",
+      "placeholder": "BQA...",
+      "required": true,
+      "secret": true
+    },
+    "MONGO_DB_URI": {
+      "description": "MongoDB Atlas connection string",
+      "placeholder": "mongodb+srv://user:pass@cluster.mongodb.net/?retryWrites=true&w=majority",
+      "required": true,
+      "secret": true
+    },
+    "OWNER_ID": {
+      "description": "Your Telegram numeric user ID",
+      "placeholder": "123456789",
+      "required": true
+    },
+    "LOGGER_ID": {
+      "description": "Private Log Group ID (bot & assistant must be admins with voice chat enabled)",
+      "placeholder": "-1001234567890",
+      "required": true
+    },
+    "MEDIA_API_URL": {
+      "description": "Aoi Music API base URL (https://www.aoinetwork.in or https://host-repository.vercel.app)",
+      "value": "https://www.aoinetwork.in",
+      "required": false
+    },
+    "MEDIA_API_KEY": {
+      "description": "Your Aoi Music API Key (get it from https://www.aoinetwork.in dashboard)",
+      "placeholder": "aoi_music_...",
+      "required": true,
+      "secret": true
+    },
+    "SUPPORT_CHANNEL": {
+      "description": "Updates channel URL",
+      "value": "https://t.me/Telegram",
+      "required": false
+    },
+    "SUPPORT_GROUP": {
+      "description": "Support group URL",
+      "value": "https://t.me/Telegram",
+      "required": false
+    },
+    "SPOTIFY_CLIENT_ID": {
+      "description": "Optional Spotify Client ID for faster Spotify link resolution",
+      "required": false
+    },
+    "SPOTIFY_CLIENT_SECRET": {
+      "description": "Optional Spotify Client Secret",
+      "required": false,
+      "secret": true
+    },
+    "DURATION_LIMIT": {
+      "description": "Max track duration in minutes",
+      "value": "5400",
+      "required": false
+    },
+    "AOI_HOSTING_API_KEY": {
+      "description": "Optional Aoi Hosting API key (aoi_live_...) from https://www.aoinetwork.in/docs for /update, /restart, /usage, /getlog",
+      "placeholder": "aoi_live_...",
+      "required": false,
+      "secret": true
+    },
+    "AOI_HOSTING_APP_NAME": {
+      "description": "Optional Aoi Hosting app name (must match the app name you set above)",
+      "placeholder": "aoimusicbot",
+      "required": false
+    }
+  }
+}

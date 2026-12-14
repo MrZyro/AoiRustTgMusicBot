@@ -12,6 +12,9 @@ pub struct I18n {
     pub helpers: HashMap<String, HashMap<String, String>>,
     /// Flattened reverse map: lowercase command alias -> canonical command key (e.g. "play" -> "PLAY_COMMAND")
     pub alias_to_key: HashMap<String, String>,
+    /// Localized alias -> canonical English command (e.g. Hindi vplay alias -> "vplay"),
+    /// so flags like video/force/channel survive localization.
+    pub alias_to_canonical: HashMap<String, String>,
 }
 
 impl I18n {
@@ -42,24 +45,47 @@ impl I18n {
             }
         }
 
-        // Load strings/cmds/*.yml
+        // Load strings/cmds/*.yml — English first (deterministic), so
+        // alias collisions resolve the same way on every restart.
         let cmds_dir = base.join("cmds");
         if cmds_dir.is_dir() {
-            for entry in fs::read_dir(&cmds_dir)? {
-                let path = entry?.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("yml") {
-                    if let Some(code) = path.file_stem().and_then(|s| s.to_str()) {
-                        let raw = fs::read_to_string(&path)?;
-                        if let Ok(map) = serde_yml::from_str::<HashMap<String, Vec<String>>>(&raw) {
-                            for (cmd_key, aliases) in &map {
-                                for alias in aliases {
-                                    i18n.alias_to_key
-                                        .entry(alias.to_ascii_lowercase())
-                                        .or_insert_with(|| cmd_key.clone());
+            let mut paths: Vec<_> = fs::read_dir(&cmds_dir)?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("yml"))
+                .collect();
+            paths.sort_by_key(|p| {
+                let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                (stem != "en", stem.to_string())
+            });
+            // English alias lists, for canonical mapping by index.
+            let mut en_map: HashMap<String, Vec<String>> = HashMap::new();
+            for path in &paths {
+                if let Some(code) = path.file_stem().and_then(|s| s.to_str()) {
+                    let raw = fs::read_to_string(path)?;
+                    if let Ok(map) = serde_yml::from_str::<HashMap<String, Vec<String>>>(&raw) {
+                        if code == "en" {
+                            en_map = map.clone();
+                        }
+                        for (cmd_key, aliases) in &map {
+                            for (idx, alias) in aliases.iter().enumerate() {
+                                let key = alias.to_ascii_lowercase();
+                                i18n.alias_to_key
+                                    .entry(key.clone())
+                                    .or_insert_with(|| cmd_key.clone());
+                                if let Some(en_aliases) = en_map.get(cmd_key) {
+                                    let canonical = en_aliases
+                                        .get(idx)
+                                        .or_else(|| en_aliases.first())
+                                        .cloned();
+                                    if let Some(canonical) = canonical {
+                                        i18n.alias_to_canonical
+                                            .entry(key)
+                                            .or_insert(canonical);
+                                    }
                                 }
                             }
-                            i18n.cmds.insert(code.to_string(), map);
                         }
+                        i18n.cmds.insert(code.to_string(), map);
                     }
                 }
             }
@@ -98,6 +124,12 @@ impl I18n {
             .or_else(|| self.langs.get("en").and_then(|m| m.get(key)))
             .cloned()
             .unwrap_or_else(|| key.to_string())
+    }
+
+    pub fn canonical_command(&self, cmd: &str) -> Option<&str> {
+        self.alias_to_canonical
+            .get(&cmd.to_ascii_lowercase())
+            .map(String::as_str)
     }
 
     pub fn resolve_command_key(&self, cmd: &str) -> Option<&str> {

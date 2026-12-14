@@ -17,7 +17,7 @@ impl SpotifyPlatform {
         Self {
             client_id,
             client_secret,
-            http: Client::new(),
+            http: Client::builder().timeout(std::time::Duration::from_secs(20)).connect_timeout(std::time::Duration::from_secs(10)).build().unwrap_or_else(|_| Client::new()),
         }
     }
 
@@ -26,14 +26,28 @@ impl SpotifyPlatform {
     }
 
     pub fn parse_entity(url: &str) -> Option<(String, String)> {
-        let re = Regex::new(r"open\.spotify\.com/(track|playlist|album|artist)/([A-Za-z0-9]+)").unwrap();
+        let re = Regex::new(r"open\.spotify\.com/(?:intl-[a-z]{2}/)?(track|playlist|album|artist)/([A-Za-z0-9]+)").unwrap();
         let caps = re.captures(url)?;
         Some((caps[1].to_string(), caps[2].to_string()))
     }
 
     pub async fn extract_search_query(&self, url: &str) -> Result<String> {
+        // Resolve spotify.link short URLs via redirect.
+        let resolved_url;
+        let url = if url.contains("spotify.link/") {
+            let resp = self.http.get(url).send().await?;
+            resolved_url = resp.url().to_string();
+            &resolved_url
+        } else {
+            url
+        };
         let (kind, id) = Self::parse_entity(url)
             .ok_or_else(|| anyhow!("unsupported Spotify URL: {url}"))?;
+        if kind != "track" {
+            return Err(anyhow!(
+                "Spotify {kind} links are not supported yet — send a single track link"
+            ));
+        }
         let embed_url = format!("https://open.spotify.com/embed/{kind}/{id}");
         let html = self.http.get(&embed_url).send().await?.text().await?;
         let doc = Html::parse_document(&html);

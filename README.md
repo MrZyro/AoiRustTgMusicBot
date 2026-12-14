@@ -11,8 +11,8 @@ cp .env.example .env
 # Run offline test suite
 cargo test
 
-# Build & run
-cargo build --release
+# Build & run (voice chat is a default feature)
+cargo build --release --features voice-native
 ./target/release/aoitgmusicbot
 ```
 
@@ -43,7 +43,7 @@ docker run --env-file .env -p 8000:8000 aoitgmusicbot-rust
 
 - `src/config/` — All 52 environment variables with secret-redacted `Debug`.
 - `src/core/database/` — Official `mongodb` driver matching `queen` DB and all 43 collections + `moka`/`DashMap` hot cache.
-- `src/core/media_api/` — Aoi Music API (`https://host-repository.vercel.app`) client with auth, signed `/stream/` permalinks, and fallback.
+- `src/core/media_api/` — Aoi Music API (`https://www.aoinetwork.in`) client with auth, signed `/stream/` permalinks, and fallback.
 - `src/core/music/` — Multi-group queue, loop, shuffle, seek, autoplay, and voteskip engine.
 - `src/core/userbot/` — Pure-Rust Pyrogram v2 `STRING_SESSIONS` binary decoder + multi-assistant failover manager.
 - `src/core/voice/` — Real FFmpeg PCM/video streaming pipeline + `tgcalls` feature-gated WebRTC transport.

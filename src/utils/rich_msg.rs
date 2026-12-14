@@ -146,6 +146,25 @@ pub fn rich_md(input: &str) -> String {
 }
 
 /// Direct Telegram Bot API 9.4+ client preserving `style` and `icon_custom_emoji_id`.
+/// Truncate to Telegram limits without leaving a half-open HTML tag.
+pub fn truncate_html(html: &str, limit: usize) -> String {
+    if html.chars().count() <= limit {
+        return html.to_string();
+    }
+    let mut out: String = html.chars().take(limit.saturating_sub(1)).collect();
+    if let (Some(lt), Some(gt)) = (out.rfind('<'), out.rfind('>')) {
+        if lt > gt {
+            out.truncate(lt);
+        }
+    } else if out.contains('<') && !out.contains('>') {
+        if let Some(lt) = out.rfind('<') {
+            out.truncate(lt);
+        }
+    }
+    out.push('…');
+    out
+}
+
 #[derive(Clone)]
 pub struct TgRichClient {
     http: reqwest::Client,
@@ -183,8 +202,8 @@ impl TgRichClient {
 
     async fn post_json(&self, method: &str, payload: &Value) -> Result<Value> {
         let url = format!("{}/{method}", self.api_base);
-        let resp = self.http.post(&url).json(payload).send().await?;
-        let val: Value = resp.json().await?;
+        let resp = self.http.post(&url).json(payload).send().await.map_err(|e| anyhow!("telegram request failed: {}", e.without_url()))?;
+        let val: Value = resp.json().await.map_err(|e| anyhow!("telegram response parse failed: {}", e.without_url()))?;
         if val.get("ok").and_then(Value::as_bool) == Some(true) {
             Ok(val.get("result").cloned().unwrap_or(Value::Null))
         } else {
@@ -206,7 +225,7 @@ impl TgRichClient {
     ) -> Result<i32> {
         let mut payload = json!({
             "chat_id": chat_id,
-            "text": html,
+            "text": truncate_html(html, 4096),
             "parse_mode": "HTML",
             "disable_web_page_preview": disable_web_page_preview,
         });
@@ -238,7 +257,7 @@ impl TgRichClient {
         let mut payload = json!({
             "chat_id": chat_id,
             "photo": photo_url,
-            "caption": caption_html,
+            "caption": truncate_html(caption_html, 1024),
             "parse_mode": "HTML",
         });
         if let Some(kb) = keyboard {
@@ -278,7 +297,7 @@ impl TgRichClient {
             .mime_str("image/png")?;
         let mut form = multipart::Form::new()
             .text("chat_id", chat_id.to_string())
-            .text("caption", caption_html.to_string())
+            .text("caption", truncate_html(caption_html, 1024))
             .text("parse_mode", "HTML")
             .part("photo", part);
 
@@ -290,8 +309,8 @@ impl TgRichClient {
         }
 
         let url = format!("{}/sendPhoto", self.api_base);
-        let resp = self.http.post(&url).multipart(form).send().await?;
-        let val: Value = resp.json().await?;
+        let resp = self.http.post(&url).multipart(form).send().await.map_err(|e| anyhow!("telegram request failed: {}", e.without_url()))?;
+        let val: Value = resp.json().await.map_err(|e| anyhow!("telegram response parse failed: {}", e.without_url()))?;
         if val.get("ok").and_then(Value::as_bool) == Some(true) {
             let msg_id = val
                 .pointer("/result/message_id")
@@ -329,14 +348,14 @@ impl TgRichClient {
                 json!({
                     "chat_id": chat_id,
                     "message_id": message_id,
-                    "caption": html,
+                    "caption": truncate_html(html, 1024),
                     "parse_mode": "HTML",
                 })
             } else {
                 json!({
                     "chat_id": chat_id,
                     "message_id": message_id,
-                    "text": html,
+                    "text": truncate_html(html, 4096),
                     "parse_mode": "HTML",
                     "disable_web_page_preview": true,
                 })
@@ -459,7 +478,7 @@ impl TgRichClient {
             return Ok(false);
         };
         let dl_url = format!("{}/{file_path}", self.file_base);
-        let bytes = self.http.get(&dl_url).send().await?.bytes().await?;
+        let bytes = self.http.get(&dl_url).send().await.map_err(|e| anyhow!("avatar download failed: {}", e.without_url()))?.bytes().await.map_err(|e| anyhow!("avatar download failed: {}", e.without_url()))?;
         if bytes.len() < 256 {
             return Ok(false);
         }

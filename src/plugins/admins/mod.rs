@@ -12,7 +12,7 @@ use std::sync::Arc;
 use teloxide::prelude::*;
 
 pub async fn handle_admin_music_command(
-    _bot: &Bot,
+    bot: &Bot,
     msg: &Message,
     state: &Arc<AppState>,
     cmd: &str,
@@ -32,10 +32,30 @@ pub async fn handle_admin_music_command(
         .unwrap_or_else(|| "Admin".into());
     let autoplay = state.db.is_autoplay(target_chat);
 
-    match cmd.trim_start_matches('c') {
+    // Permission gate — previously ANY member could pause/skip/stop and
+    // even /auth themselves into permanent playback control.
+    let uid = msg.from.as_ref().map(|u| u.id.0).unwrap_or(0);
+    let base_cmd = cmd.trim_start_matches('c');
+    let allowed = match base_cmd {
+        "voteskip" | "authusers" => true,
+        "auth" | "unauth" => state.can_moderate(bot, target_chat, uid).await,
+        _ => state.can_control_playback(bot, target_chat, uid).await,
+    };
+    if !allowed {
+        let _ = state
+            .tg_rich
+            .send_message(chat_id, "🚫 Only admins / auth users can control playback.", None, Some(msg.id.0), true)
+            .await;
+        return Ok(());
+    }
+
+    match base_cmd {
         "pause" => {
+            if let Err(e) = state.voice.pause_stream(target_chat).await {
+                let _ = state.tg_rich.send_message(chat_id, &format!("🚫 {}", escape_html(&e.to_string())), None, Some(msg.id.0), true).await;
+                return Ok(());
+            }
             state.queue.set_paused(target_chat, true);
-            let _ = state.voice.pause_stream(target_chat).await;
             let text = rich_md(&format_lang(
                 &state.i18n.get(&lang, "admin_2"),
                 &[&escape_html(&user_name)],
@@ -50,8 +70,11 @@ pub async fn handle_admin_music_command(
                 .await;
         }
         "resume" => {
+            if let Err(e) = state.voice.resume_stream(target_chat).await {
+                let _ = state.tg_rich.send_message(chat_id, &format!("🚫 {}", escape_html(&e.to_string())), None, Some(msg.id.0), true).await;
+                return Ok(());
+            }
             state.queue.set_paused(target_chat, false);
-            let _ = state.voice.resume_stream(target_chat).await;
             let text = rich_md(&format_lang(
                 &state.i18n.get(&lang, "admin_4"),
                 &[&escape_html(&user_name)],
@@ -67,9 +90,19 @@ pub async fn handle_admin_music_command(
         }
         "skip" => {
             let count = args.trim().parse::<usize>().unwrap_or(1).max(1);
-            let next = state.queue.skip_n(target_chat, count);
-            if let Some(track) = next {
-                let _ = state.voice.change_stream(target_chat, track.clone()).await;
+            let mut next = state.queue.skip_n(target_chat, count);
+            let mut started: Option<crate::core::music::QueuedTrack> = None;
+            while let Some(track) = next.take() {
+                match crate::plugins::play::start_playback(bot, state, target_chat, &track).await {
+                    Ok(()) => { started = Some(track); break; }
+                    Err(e) => {
+                        tracing::warn!("skip: track failed in {target_chat}: {e}");
+                        state.queue.remove_track(target_chat, &track.id);
+                        next = state.queue.current(target_chat);
+                    }
+                }
+            }
+            if let Some(track) = started {
                 let _ = state
                     .panels
                     .spawn_now_playing(&state.tg_rich, &state.queue, target_chat, &track, autoplay)
@@ -147,12 +180,18 @@ pub async fn handle_admin_music_command(
             let secs = args.trim().parse::<i64>().unwrap_or(10);
             let delta = if cmd.contains("back") { -secs.abs() } else { secs.abs() };
             let text = match state.queue.seek(target_chat, delta) {
-                Some(pos) => format!(
-                    "{} <b>sᴇᴇᴋᴇᴅ</b> ᴛᴏ <code>{}</code> — {}",
-                    pe("FORWARD_ARROW"),
-                    fmt_secs(pos),
-                    escape_html(&user_name)
-                ),
+                Some(pos) => {
+                    // Actually seek the stream (was only moving a counter).
+                    match state.voice.seek_stream(target_chat, pos).await {
+                        Ok(()) => format!(
+                            "{} <b>sᴇᴇᴋᴇᴅ</b> ᴛᴏ <code>{}</code> — {}",
+                            pe("FORWARD_ARROW"),
+                            fmt_secs(pos),
+                            escape_html(&user_name)
+                        ),
+                        Err(e) => format!("🚫 Seek failed: {}", escape_html(&e.to_string())),
+                    }
+                }
                 None => rich_md(&state.i18n.get(&lang, "admin_23")),
             };
             let _ = state
@@ -165,6 +204,10 @@ pub async fn handle_admin_music_command(
                 .await;
         }
         "vcmute" | "mute" => {
+            if let Err(e) = state.voice.mute_stream(target_chat, true).await {
+                let _ = state.tg_rich.send_message(chat_id, &format!("🚫 {}", escape_html(&e.to_string())), None, Some(msg.id.0), true).await;
+                return Ok(());
+            }
             state.queue.set_muted(target_chat, true);
             let text = rich_md(&format_lang(
                 &state.i18n.get(&lang, "admin_10"),
@@ -176,6 +219,10 @@ pub async fn handle_admin_music_command(
                 .await;
         }
         "vcunmute" | "unmute" => {
+            if let Err(e) = state.voice.mute_stream(target_chat, false).await {
+                let _ = state.tg_rich.send_message(chat_id, &format!("🚫 {}", escape_html(&e.to_string())), None, Some(msg.id.0), true).await;
+                return Ok(());
+            }
             state.queue.set_muted(target_chat, false);
             let text = rich_md(&format_lang(
                 &state.i18n.get(&lang, "admin_12"),
@@ -193,7 +240,7 @@ pub async fn handle_admin_music_command(
             if passed {
                 let next = state.queue.advance(target_chat);
                 if let Some(track) = next {
-                    let _ = state.voice.change_stream(target_chat, track.clone()).await;
+                    let _ = crate::plugins::play::start_playback(bot, state, target_chat, &track).await;
                     let _ = state
                         .panels
                         .spawn_now_playing(&state.tg_rich, &state.queue, target_chat, &track, autoplay)
@@ -231,12 +278,10 @@ pub async fn handle_admin_music_command(
                 .map(|u| u.id.0)
                 .or_else(|| args.trim().parse::<u64>().ok())
             {
-                state
-                    .db
-                    .auth_users_cache
-                    .entry(chat_id)
-                    .or_default()
-                    .insert(target_uid);
+                if let Err(e) = state.db.add_auth_user(chat_id, target_uid).await {
+                    let _ = state.tg_rich.send_message(chat_id, &format!("🚫 Could not save auth user: {}", escape_html(&e.to_string())), None, Some(msg.id.0), true).await;
+                    return Ok(());
+                }
                 let _ = state
                     .tg_rich
                     .send_message(
@@ -262,9 +307,7 @@ pub async fn handle_admin_music_command(
                 .map(|u| u.id.0)
                 .or_else(|| args.trim().parse::<u64>().ok())
             {
-                if let Some(mut set) = state.db.auth_users_cache.get_mut(&chat_id) {
-                    set.remove(&target_uid);
-                }
+                let _ = state.db.remove_auth_user(chat_id, target_uid).await;
                 let _ = state
                     .tg_rich
                     .send_message(
@@ -307,7 +350,7 @@ pub async fn handle_admin_music_command(
 /// `GetTimer`, `PanelMarkup`, `MainMarkup`, `Pages Back|...`, `Pages Forw|...`,
 /// `ADMIN ...`, `VSkip|...`, `add_playlist ...`.
 pub async fn handle_admin_callback(
-    _bot: &Bot,
+    bot: &Bot,
     q: &CallbackQuery,
     state: &Arc<AppState>,
     data: &str,
@@ -345,10 +388,7 @@ pub async fn handle_admin_callback(
     if let Some(rest) = data.strip_prefix("PanelMarkup ") {
         let mut parts = rest.split('|');
         let vidid = parts.next().unwrap_or("");
-        let chat_id = parts
-            .next()
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(msg_chat_id);
+        let chat_id = msg_chat_id;
         state
             .panels
             .show_menu(&state.tg_rich, &state.queue, chat_id, msg_id, vidid, 0)
@@ -360,10 +400,7 @@ pub async fn handle_admin_callback(
     if let Some(rest) = data.strip_prefix("MainMarkup ") {
         let mut parts = rest.split('|');
         let vidid = parts.next().unwrap_or("");
-        let chat_id = parts
-            .next()
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(msg_chat_id);
+        let chat_id = msg_chat_id;
         let autoplay = state.db.is_autoplay(chat_id);
         state
             .panels
@@ -379,7 +416,7 @@ pub async fn handle_admin_callback(
             let dir = parts[0];
             let cur_page = parts[1].parse::<u8>().unwrap_or(0);
             let vidid = parts[2];
-            let chat_id = parts[3].parse::<i64>().unwrap_or(msg_chat_id);
+            let chat_id = msg_chat_id;
             let next_page = if dir.eq_ignore_ascii_case("Back") {
                 (cur_page + 2) % 3
             } else {
@@ -415,8 +452,8 @@ pub async fn handle_admin_callback(
         return Ok(());
     }
 
-    if let Some(cid_str) = data.strip_prefix("VSkip|") {
-        let chat_id = cid_str.parse::<i64>().unwrap_or(msg_chat_id);
+    if let Some(_cid_str) = data.strip_prefix("VSkip|") {
+        let chat_id = msg_chat_id;
         let required = state.config.vote_skip_limit.max(1);
         let (count, passed) = state.queue.vote_skip(chat_id, q.from.id.0, required);
         let autoplay = state.db.is_autoplay(chat_id);
@@ -426,7 +463,7 @@ pub async fn handle_admin_callback(
                 .answer_callback(&q.id.0, Some("✅ Vote-skip passed!"), false)
                 .await;
             if let Some(next) = state.queue.advance(chat_id) {
-                let _ = state.voice.change_stream(chat_id, next.clone()).await;
+                let _ = crate::plugins::play::start_playback(bot, state, chat_id, &next).await;
                 let _ = state
                     .panels
                     .spawn_now_playing(&state.tg_rich, &state.queue, chat_id, &next, autoplay)
@@ -447,14 +484,19 @@ pub async fn handle_admin_callback(
         return Ok(());
     }
 
-    // `ADMIN <action>|<chat_id>`
+    // `ADMIN <action>|<chat_id>` — embedded chat id is NEVER trusted
+    // (cross-chat spoofing); the panel's own chat is authoritative.
     if let Some(rest) = data.strip_prefix("ADMIN ") {
         let mut parts = rest.split('|');
         let action = parts.next().unwrap_or("");
-        let chat_id = parts
-            .next()
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(msg_chat_id);
+        let chat_id = msg_chat_id;
+        if !state.can_control_playback(bot, chat_id, q.from.id.0).await {
+            let _ = state
+                .tg_rich
+                .answer_callback(&q.id.0, Some("🚫 Admins / auth users only"), true)
+                .await;
+            return Ok(());
+        }
         let autoplay = state.db.is_autoplay(chat_id);
 
         match action {
@@ -503,7 +545,7 @@ pub async fn handle_admin_callback(
             }
             "Replay" => {
                 if let Some(track) = state.queue.replay_current(chat_id) {
-                    let _ = state.voice.change_stream(chat_id, track.clone()).await;
+                    let _ = crate::plugins::play::start_playback(bot, state, chat_id, &track).await;
                     let _ = state
                         .tg_rich
                         .answer_callback(&q.id.0, Some("🔁 Replaying track"), false)
@@ -525,7 +567,7 @@ pub async fn handle_admin_callback(
                     .answer_callback(&q.id.0, Some("⏭ Skipped"), false)
                     .await;
                 if let Some(next) = state.queue.advance(chat_id) {
-                    let _ = state.voice.change_stream(chat_id, next.clone()).await;
+                    let _ = crate::plugins::play::start_playback(bot, state, chat_id, &next).await;
                     let _ = state
                         .panels
                         .spawn_now_playing(&state.tg_rich, &state.queue, chat_id, &next, autoplay)
@@ -549,6 +591,7 @@ pub async fn handle_admin_callback(
                     .await;
             }
             "Mute" => {
+                let _ = state.voice.mute_stream(chat_id, true).await;
                 state.queue.set_muted(chat_id, true);
                 let _ = state
                     .tg_rich
@@ -556,6 +599,7 @@ pub async fn handle_admin_callback(
                     .await;
             }
             "Unmute" => {
+                let _ = state.voice.mute_stream(chat_id, false).await;
                 state.queue.set_muted(chat_id, false);
                 let _ = state
                     .tg_rich
@@ -587,6 +631,7 @@ pub async fn handle_admin_callback(
             }
             "1" => {
                 let pos = state.queue.seek(chat_id, -10).unwrap_or(0);
+                let _ = state.voice.seek_stream(chat_id, pos).await;
                 let _ = state
                     .tg_rich
                     .answer_callback(&q.id.0, Some(&format!("⏪ -10s ({})", fmt_secs(pos))), false)
@@ -598,6 +643,7 @@ pub async fn handle_admin_callback(
             }
             "2" => {
                 let pos = state.queue.seek(chat_id, 10).unwrap_or(0);
+                let _ = state.voice.seek_stream(chat_id, pos).await;
                 let _ = state
                     .tg_rich
                     .answer_callback(&q.id.0, Some(&format!("⏩ +10s ({})", fmt_secs(pos))), false)
@@ -609,6 +655,7 @@ pub async fn handle_admin_callback(
             }
             "3" => {
                 let pos = state.queue.seek(chat_id, -30).unwrap_or(0);
+                let _ = state.voice.seek_stream(chat_id, pos).await;
                 let _ = state
                     .tg_rich
                     .answer_callback(&q.id.0, Some(&format!("⏪ -30s ({})", fmt_secs(pos))), false)
@@ -620,6 +667,7 @@ pub async fn handle_admin_callback(
             }
             "4" => {
                 let pos = state.queue.seek(chat_id, 30).unwrap_or(0);
+                let _ = state.voice.seek_stream(chat_id, pos).await;
                 let _ = state
                     .tg_rich
                     .answer_callback(&q.id.0, Some(&format!("⏩ +30s ({})", fmt_secs(pos))), false)

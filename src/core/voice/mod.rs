@@ -10,6 +10,7 @@
 use crate::core::media_api::AoiMusicApi;
 use crate::core::music::{QueueManager, QueuedTrack, StreamKind};
 use crate::core::userbot::AssistantManager;
+use crate::platforms::Platforms;
 use crate::utils::premium_emoji::{format_now_playing_card, pe, to_small_caps};
 use anyhow::{anyhow, Result};
 use dashmap::DashMap;
@@ -49,6 +50,9 @@ pub struct VoiceEngine {
     media_api: Arc<OnceLock<AoiMusicApi>>,
     queue: Arc<OnceLock<QueueManager>>,
     bot: Arc<OnceLock<Bot>>,
+    platforms: Arc<OnceLock<Platforms>>,
+    autoplay_fn: Arc<OnceLock<Arc<dyn Fn(i64) -> bool + Send + Sync>>>,
+    advancing: Arc<DashMap<i64, ()>>,
     #[cfg(feature = "voice-native")]
     tgcalls_by_assistant: Arc<DashMap<usize, Arc<tgcalls::Calls>>>,
 }
@@ -67,10 +71,30 @@ impl VoiceEngine {
         assistants: AssistantManager,
         media_api: AoiMusicApi,
         queue: QueueManager,
+        platforms: Platforms,
+        autoplay_fn: Arc<dyn Fn(i64) -> bool + Send + Sync>,
     ) {
         let _ = self.assistants.set(assistants);
         let _ = self.media_api.set(media_api);
         let _ = self.queue.set(queue);
+        let _ = self.platforms.set(platforms);
+        let _ = self.autoplay_fn.set(autoplay_fn);
+    }
+
+    /// Is a stream actually live in this chat right now?
+    pub fn active_count(&self) -> usize {
+        self.active_calls.len()
+    }
+
+    pub fn is_active(&self, chat_id: i64) -> bool {
+        self.active_calls.contains_key(&chat_id)
+    }
+
+    fn cleanup_local_file(track: &QueuedTrack) {
+        let path = Path::new(&track.stream_url);
+        if path.starts_with("downloads") && path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     pub fn attach_bot(&self, bot: Bot) {
@@ -142,7 +166,23 @@ impl VoiceEngine {
             while let Some((chat, event)) = events.next().await {
                 let chat_id = chat.get();
                 match event {
-                    tgcalls::Event::Group(tgcalls::GroupEvent::StreamEnded(..)) => {
+                    tgcalls::Event::Group(tgcalls::GroupEvent::StreamEnded(stream_type, _device)) => {
+                        // Video calls emit Audio AND Video end events; only
+                        // the primary stream should advance the queue, else
+                        // every video track skips the next song too.
+                        let is_video = engine
+                            .active_calls
+                            .get(&chat_id)
+                            .map(|c| c.is_video)
+                            .unwrap_or(false);
+                        let primary = if is_video {
+                            tgcalls::StreamType::Video
+                        } else {
+                            tgcalls::StreamType::Audio
+                        };
+                        if stream_type != primary {
+                            continue;
+                        }
                         if let Some(ts) = engine.last_started.get(&chat_id) {
                             if ts.elapsed() < Duration::from_secs(2) {
                                 continue;
@@ -169,12 +209,68 @@ impl VoiceEngine {
         });
     }
 
-    #[allow(dead_code)]
     async fn handle_track_finished(&self, chat_id: i64) {
-        let next = self.queue.get().and_then(|q| q.advance(chat_id));
-        if let Some(next_track) = next {
+        // Dedupe: duplicate StreamEnded events must not double-advance.
+        if self.advancing.insert(chat_id, ()).is_some() {
+            return;
+        }
+        let finished = self
+            .active_calls
+            .get(&chat_id)
+            .map(|c| c.current_track.clone());
+        let mut next = self.queue.get().and_then(|q| q.advance(chat_id));
+
+        // Autoplay: queue a similar track when the queue runs dry.
+        if next.is_none() {
+            let autoplay_on = self
+                .autoplay_fn
+                .get()
+                .map(|f| f(chat_id))
+                .unwrap_or(false);
+            if autoplay_on {
+                if let (Some(prev), Some(platforms), Some(queue)) =
+                    (finished.clone(), self.platforms.get(), self.queue.get())
+                {
+                    let query = format!("{} mix", prev.title);
+                    if let Ok(meta) = platforms.resolve_any(&query, false).await {
+                        if let Some(stream_url) = meta.stream_url.clone().filter(|u| !u.is_empty()) {
+                            let track = QueuedTrack {
+                                id: meta.id.clone(),
+                                title: meta.title.clone(),
+                                duration_secs: meta.duration_secs,
+                                duration_label: meta.duration_label.clone(),
+                                stream_url,
+                                source_url: Some(meta.source_url.clone()),
+                                thumbnail: meta.thumbnail.clone(),
+                                kind: StreamKind::Audio,
+                                requested_by: "Autoplay".to_string(),
+                                requested_by_id: 0,
+                                position_secs: 0,
+                            };
+                            if queue.enqueue(chat_id, track.clone(), false).is_ok() {
+                                next = Some(track);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Try next tracks until one actually streams; one broken track
+        // must not kill the whole queue/session.
+        let mut attempts = 0;
+        while let Some(next_track) = next.take() {
+            attempts += 1;
+            if attempts > 10 {
+                break;
+            }
             match self.change_stream(chat_id, next_track.clone()).await {
                 Ok(()) => {
+                    if let Some(prev) = &finished {
+                        if prev.stream_url != next_track.stream_url {
+                            Self::cleanup_local_file(prev);
+                        }
+                    }
                     if let Some(bot) = self.bot.get() {
                         let stream_type = match next_track.kind {
                             StreamKind::Video | StreamKind::TelegramVideo => "Video",
@@ -201,28 +297,33 @@ impl VoiceEngine {
                             .reply_markup(crate::plugins::play::playback_controls_markup(chat_id))
                             .await;
                     }
+                    self.advancing.remove(&chat_id);
+                    return;
                 }
                 Err(e) => {
-                    warn!("Auto-advance failed in chat {chat_id}: {e}");
-                    let _ = self.stop_stream(chat_id).await;
+                    warn!("Auto-advance track failed in chat {chat_id}: {e}; trying next");
+                    next = self.queue.get().and_then(|q| q.advance(chat_id));
                 }
             }
-        } else {
-            let _ = self.stop_stream(chat_id).await;
-            if let Some(bot) = self.bot.get() {
-                let _ = bot
-                    .send_message(
-                        ChatId(chat_id),
-                        format!(
-                            "{} <b>{}</b>\n<blockquote>◈ Queue finished. Left the voice chat.</blockquote>",
-                            pe("STOP"),
-                            to_small_caps("STREAM ENDED")
-                        ),
-                    )
-                    .parse_mode(ParseMode::Html)
-                    .await;
-            }
         }
+        if let Some(prev) = &finished {
+            Self::cleanup_local_file(prev);
+        }
+        let _ = self.stop_stream(chat_id).await;
+        if let Some(bot) = self.bot.get() {
+            let _ = bot
+                .send_message(
+                    ChatId(chat_id),
+                    format!(
+                        "{} <b>{}</b>\n<blockquote>◈ Queue finished. Left the voice chat.</blockquote>",
+                        pe("STOP"),
+                        to_small_caps("STREAM ENDED")
+                    ),
+                )
+                .parse_mode(ParseMode::Html)
+                .await;
+        }
+        self.advancing.remove(&chat_id);
     }
 
     /// Build FFmpeg arguments for streaming audio or video to Telegram group calls.
@@ -315,6 +416,28 @@ impl VoiceEngine {
         assistant_index: usize,
         mut track: QueuedTrack,
     ) -> Result<()> {
+        // assistant_index 0 / invalid used to be passed by /play and failed
+        // every single time (assistants are numbered from 1). Resolve a
+        // real, healthy assistant here so no caller can repeat that bug.
+        let assistant_index = if assistant_index == 0
+            || self
+                .assistants
+                .get()
+                .and_then(|m| m.get_instance(assistant_index))
+                .is_none()
+        {
+            self.assistants
+                .get()
+                .and_then(|m| m.assign_for_chat(chat_id))
+                .map(|a| a.index)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "no healthy assistant available — check STRING_SESSIONS (session may be revoked) and bot logs"
+                    )
+                })?
+        } else {
+            assistant_index
+        };
         let is_video = matches!(track.kind, StreamKind::Video | StreamKind::TelegramVideo);
         let stream_src = self.resolve_playable_source(chat_id, &mut track).await?;
         info!(
@@ -335,8 +458,20 @@ impl VoiceEngine {
             calls
                 .play(chat_id, source)
                 .await
-                .map_err(|e| anyhow!("tgcalls play failed: {e}"))?;
+                .map_err(|e| {
+                    anyhow!(
+                        "assistant could not join/start the voice chat: {e}.                          Make sure a voice chat is started in the group and the assistant is a member"
+                    )
+                })?;
             info!("TgCalls streaming live in chat {chat_id} via assistant #{assistant_index}");
+        }
+        #[cfg(not(feature = "voice-native"))]
+        {
+            // NEVER fake success: a no-voice build used to insert an
+            // "active call" and report Playing while nothing happened.
+            return Err(anyhow!(
+                "this binary was built WITHOUT voice support — rebuild with: cargo build --release --features voice-native"
+            ));
         }
 
         self.active_calls.insert(
@@ -374,6 +509,12 @@ impl VoiceEngine {
                     .await
                     .map_err(|e| anyhow!("tgcalls switch failed: {e}"))?;
             }
+            #[cfg(not(feature = "voice-native"))]
+            {
+                return Err(anyhow!(
+                    "built without voice support (--features voice-native)"
+                ));
+            }
             let _ = (&assistant_index, &stream_src);
 
             if let Some(mut call) = self.active_calls.get_mut(&chat_id) {
@@ -388,73 +529,93 @@ impl VoiceEngine {
                 .get()
                 .and_then(|m| m.assign_for_chat(chat_id))
                 .map(|a| a.index)
-                .unwrap_or(1);
+                .unwrap_or(0);
             self.join_call(chat_id, assistant_index, track).await
         }
     }
 
     pub async fn pause_stream(&self, chat_id: i64) -> Result<()> {
-        let assistant_index = {
-            let mut call = self
-                .active_calls
-                .get_mut(&chat_id)
-                .ok_or_else(|| anyhow!("no active voice chat in {chat_id}"))?;
-            call.status = CallStatus::Paused;
-            call.assistant_index
-        };
+        let assistant_index = self
+            .active_calls
+            .get(&chat_id)
+            .map(|c| c.assistant_index)
+            .ok_or_else(|| anyhow!("no active voice chat in {chat_id}"))?;
         #[cfg(feature = "voice-native")]
-        if let Ok(calls) = self.get_or_init_calls(assistant_index) {
-            let _ = calls.pause(chat_id).await;
+        {
+            let calls = self.get_or_init_calls(assistant_index)?;
+            calls
+                .pause(chat_id)
+                .await
+                .map_err(|e| anyhow!("pause failed: {e}"))?;
         }
-        let _ = assistant_index;
+        #[cfg(not(feature = "voice-native"))]
+        {
+            let _ = assistant_index;
+            return Err(anyhow!("built without voice support (--features voice-native)"));
+        }
+        if let Some(mut call) = self.active_calls.get_mut(&chat_id) {
+            call.status = CallStatus::Paused;
+        }
         Ok(())
     }
 
     pub async fn resume_stream(&self, chat_id: i64) -> Result<()> {
-        let assistant_index = {
-            let mut call = self
-                .active_calls
-                .get_mut(&chat_id)
-                .ok_or_else(|| anyhow!("no active voice chat in {chat_id}"))?;
-            call.status = CallStatus::Playing;
-            call.assistant_index
-        };
+        let assistant_index = self
+            .active_calls
+            .get(&chat_id)
+            .map(|c| c.assistant_index)
+            .ok_or_else(|| anyhow!("no active voice chat in {chat_id}"))?;
         #[cfg(feature = "voice-native")]
-        if let Ok(calls) = self.get_or_init_calls(assistant_index) {
-            let _ = calls.resume(chat_id).await;
+        {
+            let calls = self.get_or_init_calls(assistant_index)?;
+            calls
+                .resume(chat_id)
+                .await
+                .map_err(|e| anyhow!("resume failed: {e}"))?;
         }
-        let _ = assistant_index;
+        #[cfg(not(feature = "voice-native"))]
+        {
+            let _ = assistant_index;
+            return Err(anyhow!("built without voice support (--features voice-native)"));
+        }
+        if let Some(mut call) = self.active_calls.get_mut(&chat_id) {
+            call.status = CallStatus::Playing;
+        }
         Ok(())
     }
 
     pub async fn mute_stream(&self, chat_id: i64, muted: bool) -> Result<()> {
-        let assistant_index = {
-            let mut call = self
-                .active_calls
-                .get_mut(&chat_id)
-                .ok_or_else(|| anyhow!("no active voice chat in {chat_id}"))?;
-            call.muted = muted;
-            call.assistant_index
-        };
+        let assistant_index = self
+            .active_calls
+            .get(&chat_id)
+            .map(|c| c.assistant_index)
+            .ok_or_else(|| anyhow!("no active voice chat in {chat_id}"))?;
         #[cfg(feature = "voice-native")]
-        if let Ok(calls) = self.get_or_init_calls(assistant_index) {
+        {
+            let calls = self.get_or_init_calls(assistant_index)?;
             if muted {
-                let _ = calls.mute(chat_id).await;
+                calls.mute(chat_id).await.map_err(|e| anyhow!("mute failed: {e}"))?;
             } else {
-                let _ = calls.unmute(chat_id).await;
+                calls.unmute(chat_id).await.map_err(|e| anyhow!("unmute failed: {e}"))?;
             }
         }
-        let _ = assistant_index;
+        #[cfg(not(feature = "voice-native"))]
+        {
+            let _ = assistant_index;
+            return Err(anyhow!("built without voice support (--features voice-native)"));
+        }
+        if let Some(mut call) = self.active_calls.get_mut(&chat_id) {
+            call.muted = muted;
+        }
         Ok(())
     }
 
     pub async fn seek_stream(&self, chat_id: i64, target_secs: u64) -> Result<()> {
         let (assistant_index, stream_url, is_video) = {
-            let mut call = self
+            let call = self
                 .active_calls
-                .get_mut(&chat_id)
+                .get(&chat_id)
                 .ok_or_else(|| anyhow!("no active voice chat in {chat_id}"))?;
-            call.current_track.position_secs = target_secs;
             (
                 call.assistant_index,
                 call.current_track.stream_url.clone(),
@@ -462,16 +623,28 @@ impl VoiceEngine {
             )
         };
         #[cfg(feature = "voice-native")]
-        if let Ok(calls) = self.get_or_init_calls(assistant_index) {
+        {
+            let calls = self.get_or_init_calls(assistant_index)?;
             let offset = Duration::from_secs(target_secs);
             let source = if is_video {
                 tgcalls::Source::from(stream_url.as_str()).video(tgcalls::VideoQuality::HD_720)
             } else {
                 tgcalls::Source::from(stream_url.as_str()).audio_only()
             };
-            let _ = calls.seek(chat_id, source, offset).await;
+            calls
+                .seek(chat_id, source, offset)
+                .await
+                .map_err(|e| anyhow!("seek failed: {e}"))?;
+            self.last_started.insert(chat_id, Instant::now());
         }
-        let _ = (assistant_index, stream_url, is_video);
+        #[cfg(not(feature = "voice-native"))]
+        {
+            let _ = (assistant_index, stream_url, is_video);
+            return Err(anyhow!("built without voice support (--features voice-native)"));
+        }
+        if let Some(mut call) = self.active_calls.get_mut(&chat_id) {
+            call.current_track.position_secs = target_secs;
+        }
         Ok(())
     }
 
@@ -480,12 +653,12 @@ impl VoiceEngine {
             self.last_started.remove(&chat_id);
             #[cfg(feature = "voice-native")]
             if let Ok(calls) = self.get_or_init_calls(call.assistant_index) {
-                let _ = calls.leave(chat_id).await;
+                if let Err(e) = calls.leave(chat_id).await {
+                    warn!("leave voice chat {chat_id} failed: {e}");
+                }
             }
-            let _ = call.assistant_index;
+            Self::cleanup_local_file(&call.current_track);
             info!("VoiceEngine left voice chat {chat_id}");
-        } else {
-            warn!("stop_stream called for inactive chat {chat_id}");
         }
         Ok(())
     }

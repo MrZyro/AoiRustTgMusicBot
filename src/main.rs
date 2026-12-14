@@ -41,6 +41,9 @@ async fn main() -> Result<()> {
 
     let db = Database::connect(&config.mongo_db_uri, &config.mongo_db_name).await?;
     info!("Connected to MongoDB database `{}`", config.mongo_db_name);
+    // Hydrate sudo/gban/auth/autoplay/etc. caches — without this every
+    // restart silently wiped them even though they were saved in Mongo.
+    db.load_caches().await;
 
     let media_api = AoiMusicApi::new(config.media_api_url.clone(), config.media_api_key.clone());
     if media_api.check().await {
@@ -52,10 +55,18 @@ async fn main() -> Result<()> {
     let assistants = AssistantManager::from_sessions(&config.string_sessions);
     assistants.connect_all(config.api_id.max(0) as u32, &config.api_hash).await;
     info!(
-        "Assistant pool initialized: {} total, {} decoded/healthy",
+        "Assistant pool initialized: {} total, {} connected/authorized",
         assistants.count(),
         assistants.healthy_count()
     );
+    if assistants.healthy_count() == 0 {
+        tracing::error!(
+            "NO assistant is connected — /play will fail. Check STRING_SESSIONS / API_ID / API_HASH (session revoked?)"
+        );
+    }
+    if config.media_api_key.is_none() {
+        warn!("MEDIA_API_KEY is not set — song resolution will likely fail with 401. Set it from your aoinetwork.in dashboard.");
+    }
 
     let platforms = Platforms::new(
         media_api.clone(),
@@ -69,7 +80,14 @@ async fn main() -> Result<()> {
 
     let voice = VoiceEngine::new();
     let queue = QueueManager::new();
-    voice.attach_runtime(assistants.clone(), media_api.clone(), queue.clone());
+    let db_for_autoplay = db.clone();
+    voice.attach_runtime(
+        assistants.clone(),
+        media_api.clone(),
+        queue.clone(),
+        platforms.clone(),
+        Arc::new(move |cid| db_for_autoplay.is_autoplay(cid)),
+    );
 
     let tg_rich = TgRichClient::new(config.bot_token.clone());
     let panels = PanelManager::new();

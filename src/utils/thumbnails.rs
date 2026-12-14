@@ -13,8 +13,6 @@ use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView, ImageBuffer, Rgba, RgbaImage};
 use once_cell::sync::Lazy;
 use regex::Regex;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 const BASE_TEMPLATE_PATH: &str = "assets/now_playing_base.png";
@@ -425,14 +423,18 @@ pub async fn build_now_playing_card(
     elapsed: &str,
     song_thumb_url: Option<&str>,
 ) -> Result<PathBuf> {
-    let mut hasher = DefaultHasher::new();
-    title.hash(&mut hasher);
-    artist.hash(&mut hasher);
-    duration.hash(&mut hasher);
-    requester.hash(&mut hasher);
-    elapsed.hash(&mut hasher);
-    song_thumb_url.hash(&mut hasher);
-    let key = format!("{:016x}", hasher.finish());
+    // Stable FNV-1a key (DefaultHasher is randomly keyed per instance, so
+    // the cache almost never hit and a new PNG was rendered every track).
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for part in [title, artist, duration, requester, elapsed, song_thumb_url.unwrap_or("")] {
+        for b in part.as_bytes() {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let key = format!("{hash:016x}");
     let out_path = PathBuf::from(format!("cache/card_{key}.png"));
     if out_path.exists() {
         return Ok(out_path);
@@ -440,7 +442,23 @@ pub async fn build_now_playing_card(
 
     // Download remote song artwork if provided
     let song_thumb: Option<DynamicImage> = if let Some(url) = song_thumb_url {
-        if url.starts_with("http://") || url.starts_with("https://") {
+        // https only, no private/local hosts, no local-file reads.
+        let host_ok = reqwest::Url::parse(url)
+            .map(|u| {
+                u.scheme() == "https"
+                    && u.host_str().is_some_and(|h| {
+                        let h = h.to_ascii_lowercase();
+                        h != "localhost"
+                            && !h.starts_with("127.")
+                            && !h.starts_with("10.")
+                            && !h.starts_with("192.168.")
+                            && !h.starts_with("169.254.")
+                            && !h.ends_with(".local")
+                            && !h.contains(':')
+                    })
+            })
+            .unwrap_or(false);
+        if host_ok {
             let client = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(8))
                 .build()
@@ -449,7 +467,13 @@ pub async fn build_now_playing_card(
                 if let Ok(resp) = c.get(url).send().await {
                     if resp.status().is_success() {
                         if let Ok(bytes) = resp.bytes().await {
-                            image::load_from_memory(&bytes).ok()
+                            if bytes.len() > 5 * 1024 * 1024 {
+                                None
+                            } else {
+                                image::load_from_memory(&bytes)
+                                    .ok()
+                                    .filter(|img| img.width() <= 4096 && img.height() <= 4096)
+                            }
                         } else {
                             None
                         }
@@ -462,8 +486,6 @@ pub async fn build_now_playing_card(
             } else {
                 None
             }
-        } else if Path::new(url).exists() {
-            image::open(url).ok()
         } else {
             None
         }

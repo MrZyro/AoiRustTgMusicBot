@@ -1,4 +1,4 @@
-//! Native Rust client for the AoiMusic Media API (`https://host-repository.vercel.app`).
+//! Native Rust client for the AoiMusic Media API (`https://www.aoinetwork.in`).
 //!
 //! 100% behavioral parity with `AoiMusic/core/media_api.py`:
 //! - `GET /health`
@@ -68,17 +68,36 @@ pub struct LinkResponse {
     pub stream_url: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AoiMusicApi {
     base_url: String,
     api_key: Option<String>,
     client: Client,
 }
 
+impl std::fmt::Debug for AoiMusicApi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AoiMusicApi")
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "***"))
+            .finish()
+    }
+}
+
 impl AoiMusicApi {
+    /// True only when `url` has the exact same scheme+host as the API base
+    /// (string-prefix checks leak the key to `base.evil.com`).
+    fn same_host_as_base(&self, url: &str) -> bool {
+        match (reqwest::Url::parse(&self.base_url), reqwest::Url::parse(url)) {
+            (Ok(b), Ok(u)) => b.scheme() == u.scheme() && b.host_str() == u.host_str(),
+            _ => false,
+        }
+    }
+
     pub fn new(base_url: impl Into<String>, api_key: Option<String>) -> Self {
         let client = Client::builder()
             .timeout(Duration::from_secs(300))
+            .connect_timeout(Duration::from_secs(10))
             .pool_max_idle_per_host(16)
             .build()
             .expect("reqwest client builder");
@@ -110,6 +129,24 @@ impl AoiMusicApi {
     }
 
     fn parse_api_error(status: StatusCode, payload: Option<Value>) -> AoiMusicApiError {
+        if let Some(msg) = payload
+            .as_ref()
+            .and_then(|v| v.get("error"))
+            .and_then(|v| v.as_str())
+        {
+            return AoiMusicApiError::Api {
+                status: status.as_u16(),
+                code: payload
+                    .as_ref()
+                    .and_then(|v| v.get("code"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("error")
+                    .to_string(),
+                message: msg.to_string(),
+                error_id: None,
+                payload,
+            };
+        }
         let err = payload.as_ref().and_then(|v| v.get("error")).and_then(|v| v.as_object());
         if let Some(obj) = err {
             AoiMusicApiError::Api {
@@ -149,7 +186,11 @@ impl AoiMusicApi {
         body: Option<Value>,
     ) -> Result<Value, AoiMusicApiError> {
         let url = format!("{}{}", self.base_url, path);
-        let mut req = self.client.request(method, &url).headers(self.build_headers());
+        let mut req = self
+            .client
+            .request(method, &url)
+            .headers(self.build_headers())
+            .timeout(Duration::from_secs(45));
         if let Some(q) = query {
             req = req.query(q);
         }
@@ -158,11 +199,25 @@ impl AoiMusicApi {
         }
         let resp = req.send().await?;
         let status = resp.status();
-        let payload: Option<Value> = resp.json().await.ok();
+        let text = resp.text().await.unwrap_or_default();
+        let payload: Option<Value> = serde_json::from_str(&text).ok();
         if status.is_client_error() || status.is_server_error() {
             return Err(Self::parse_api_error(status, payload));
         }
-        Ok(payload.unwrap_or_else(|| json!({})))
+        match payload {
+            Some(v) => Ok(v),
+            None if text.trim().is_empty() => Ok(json!({})),
+            None => Err(AoiMusicApiError::Api {
+                status: status.as_u16(),
+                code: "NON_JSON_RESPONSE".into(),
+                message: format!(
+                    "MEDIA_API_URL returned non-JSON (wrong host?): {}",
+                    text.chars().take(120).collect::<String>()
+                ),
+                error_id: None,
+                payload: None,
+            }),
+        }
     }
 
     pub async fn health(&self) -> Result<Value, AoiMusicApiError> {
@@ -170,21 +225,19 @@ impl AoiMusicApi {
     }
 
     pub async fn check(&self) -> bool {
-        if let Ok(data) = self.health().await {
-            if data.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-                return true;
-            }
-        }
-        // www.aoinetwork.in Next.js host check (returns 200 on /)
-        let root_url = format!("{}/", self.base_url);
-        match self.client.get(&root_url).send().await {
-            Ok(resp) if resp.status().is_success() => true,
-            Ok(resp) => {
-                warn!("AoiMusic API check returned HTTP {}", resp.status().as_u16());
-                false
+        // Real API check only — the website homepage returning 200 used to
+        // report "healthy" while every API route/key was broken.
+        match self.health().await {
+            Ok(data) => {
+                let ok = data.get("ok").and_then(|v| v.as_bool()).unwrap_or(false)
+                    || data.get("status").and_then(|v| v.as_str()) == Some("ok");
+                if !ok {
+                    warn!("AoiMusic API /health did not report ok: {data}");
+                }
+                ok
             }
             Err(e) => {
-                warn!("AoiMusic API unreachable: {e}");
+                warn!("AoiMusic API health check failed (check MEDIA_API_URL/MEDIA_API_KEY): {e}");
                 false
             }
         }
@@ -279,8 +332,11 @@ impl AoiMusicApi {
     ) -> Result<LinkResponse, AoiMusicApiError> {
         let safe = Self::guard_url(url)?;
         if let Some(vid) = extract_yt_id_for_api(safe) {
-            if let Ok(res) = self.aoi_network_media(&vid, kind).await {
-                return Ok(res);
+            match self.aoi_network_media(&vid, kind).await {
+                Ok(res) => return Ok(res),
+                Err(e) => {
+                    warn!("AoiMusic /api/{kind}/{vid} failed ({e}); trying /v1/link fallback");
+                }
             }
         }
         let mut params = vec![
@@ -301,12 +357,15 @@ impl AoiMusicApi {
             kind: None,
             stream_url: None,
         });
-        if let (Some(ref key), Some(ref mut su)) = (&self.api_key, &mut res.stream_url) {
-            if su.contains("/stream/") && !su.contains("key=") {
+        if let (Some(key), Some(su)) = (&self.api_key, &mut res.stream_url) {
+            let has_key = su
+                .split(['?', '&'])
+                .any(|part| part.starts_with("key="));
+            if su.contains("/stream/") && !has_key && self.same_host_as_base(su) {
                 let sep = if su.contains('?') { '&' } else { '?' };
                 su.push(sep);
                 su.push_str("key=");
-                su.push_str(key);
+                su.push_str(&urlencoding::encode(key));
             }
         }
         Ok(res)
@@ -379,18 +438,46 @@ impl AoiMusicApi {
             return Err(Self::parse_api_error(status, payload));
         }
 
+        let ctype = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ctype.starts_with("text/html") || ctype.starts_with("application/json") {
+            return Err(AoiMusicApiError::Api {
+                status: 502,
+                code: "NON_MEDIA_RESPONSE".into(),
+                message: format!("download returned {ctype}, not media"),
+                error_id: None,
+                payload: None,
+            });
+        }
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let mut file = tokio::fs::File::create(path).await?;
+        let tmp = path.with_extension("part");
+        let mut file = tokio::fs::File::create(&tmp).await?;
         let mut stream = resp.bytes_stream();
         let mut written = 0usize;
         while let Some(chunk) = stream.next().await {
             let bytes = chunk?;
-            file.write_all(&bytes).await?;
             written += bytes.len();
+            if written > 512 * 1024 * 1024 {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(AoiMusicApiError::Api {
+                    status: 502,
+                    code: "MEDIA_TOO_LARGE".into(),
+                    message: "download exceeded 512MB cap".into(),
+                    error_id: None,
+                    payload: None,
+                });
+            }
+            file.write_all(&bytes).await?;
         }
         file.flush().await?;
+        drop(file);
+        tokio::fs::rename(&tmp, path).await?;
         info!("AoiMusic API wrote {written} bytes to {}", path.display());
         Ok(path.to_path_buf())
     }
@@ -404,9 +491,44 @@ impl AoiMusicApi {
         file_stem: &str,
         is_video: bool,
     ) -> Result<PathBuf, AoiMusicApiError> {
-        let existing = Path::new(url);
-        if existing.exists() && existing.is_file() {
-            return Ok(existing.to_path_buf());
+        // Local files only from our own downloads dir (reply-to-media flow);
+        // never hand arbitrary filesystem paths to ffmpeg.
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            let existing = Path::new(url);
+            let canon = existing.canonicalize().map_err(|_| AoiMusicApiError::Api {
+                status: 400,
+                code: "BAD_STREAM_URL".into(),
+                message: format!("unsupported stream URL: {url}"),
+                error_id: None,
+                payload: None,
+            })?;
+            let downloads = Path::new("downloads")
+                .canonicalize()
+                .unwrap_or_else(|_| PathBuf::from("downloads"));
+            if canon.starts_with(&downloads) && canon.is_file() {
+                return Ok(canon);
+            }
+            return Err(AoiMusicApiError::Api {
+                status: 400,
+                code: "BAD_STREAM_URL".into(),
+                message: "local stream path outside downloads/ rejected".into(),
+                error_id: None,
+                payload: None,
+            });
+        }
+        // Cache check BEFORE the network request (signed URLs expire).
+        let safe_stem_early: String = file_stem
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect();
+        for ext in ["mp3", "m4a", "mp4", "webm", "ogg", "aac"] {
+            let candidate = dest_dir.join(format!("{safe_stem_early}.{ext}"));
+            if let Ok(meta) = tokio::fs::metadata(&candidate).await {
+                if meta.len() > 2048 {
+                    info!("Reusing cached media file {}", candidate.display());
+                    return Ok(candidate);
+                }
+            }
         }
 
         let mut req = self
@@ -416,7 +538,7 @@ impl AoiMusicApi {
                 header::USER_AGENT,
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             );
-        if url.starts_with(&self.base_url) {
+        if self.same_host_as_base(url) {
             if let Some(ref key) = self.api_key {
                 if let Ok(val) = header::HeaderValue::from_str(key) {
                     req = req.header("x-api-key", val);
@@ -438,7 +560,9 @@ impl AoiMusicApi {
             return Err(Self::parse_api_error(status, payload));
         }
 
-        if content_type.starts_with("text/html") || content_type.starts_with("application/json") {
+        if content_type.starts_with("text/")
+            || content_type.starts_with("application/json")
+        {
             let body_preview = resp.text().await.unwrap_or_default();
             let snippet: String = body_preview.chars().take(180).collect();
             return Err(AoiMusicApiError::Api {
@@ -485,8 +609,19 @@ impl AoiMusicApi {
         let mut written = 0usize;
         while let Some(chunk) = stream.next().await {
             let bytes = chunk?;
-            file.write_all(&bytes).await?;
             written += bytes.len();
+            if written > 512 * 1024 * 1024 {
+                drop(file);
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(AoiMusicApiError::Api {
+                    status: 502,
+                    code: "MEDIA_TOO_LARGE".into(),
+                    message: "stream exceeded 512MB cap".into(),
+                    error_id: None,
+                    payload: None,
+                });
+            }
+            file.write_all(&bytes).await?;
         }
         file.flush().await?;
         drop(file);
@@ -512,6 +647,9 @@ impl AoiMusicApi {
 
     /// Fetch raw image bytes (e.g., cover thumbnail) with a short timeout.
     pub async fn fetch_bytes(&self, url: &str) -> Option<Vec<u8>> {
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            return None;
+        }
         let resp = self
             .client
             .get(url)
@@ -522,7 +660,11 @@ impl AoiMusicApi {
         if !resp.status().is_success() {
             return None;
         }
-        resp.bytes().await.ok().map(|b| b.to_vec())
+        let bytes = resp.bytes().await.ok()?;
+        if bytes.len() > 5 * 1024 * 1024 {
+            return None;
+        }
+        Some(bytes.to_vec())
     }
 }
 
@@ -548,7 +690,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "title": "Test Song",
                 "type": "audio",
-                "stream_url": "https://host-repository.vercel.app/stream/abc123?convert=mp3"
+                "stream_url": format!("{}/stream/abc123?convert=mp3", server.uri())
             })))
             .mount(&server)
             .await;
@@ -556,9 +698,11 @@ mod tests {
         let api = AoiMusicApi::new(server.uri(), Some("test_key_123".to_string()));
         let res = api.link("https://youtu.be/abc123", "audio", None).await.unwrap();
         assert_eq!(res.title.as_deref(), Some("Test Song"));
+        // Key is appended only for same-host stream URLs (no key leakage
+        // to third-party hosts returned by the API).
         assert_eq!(
             res.stream_url.as_deref(),
-            Some("https://host-repository.vercel.app/stream/abc123?convert=mp3&key=test_key_123")
+            Some(format!("{}/stream/abc123?convert=mp3&key=test_key_123", server.uri()).as_str())
         );
     }
 }

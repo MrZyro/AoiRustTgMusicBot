@@ -23,7 +23,9 @@
     "libssl-dev",
     "ca-certificates",
     "libc6-dev",
-    "binutils"
+    "binutils",
+    "g++",
+    "zlib1g-dev"
   ],
   "recommended_ram": 1024,
   "env": {
@@ -98,7 +100,7 @@
     },
     "DURATION_LIMIT": {
       "description": "Max track duration in minutes",
-      "value": "5400",
+      "value": "90",
       "required": false
     },
     "AOI_HOSTING_API_KEY": {

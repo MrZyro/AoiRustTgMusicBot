@@ -4,6 +4,8 @@
 use crate::core::voice::VoiceEngine;
 use crate::utils::sysinfo::{collect_snapshot, format_uptime};
 use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::{json, Value};
@@ -33,10 +35,24 @@ async fn health_handler(State(state): State<Arc<WebState>>) -> Json<Value> {
         "runtime": "rust",
         "uptime": format_uptime(state.started_at.elapsed().as_secs()),
         "active_voice_chats": state.voice.active_voice_chats().len(),
+        "voice_native": cfg!(feature = "voice-native"),
     }))
 }
 
-async fn metrics_handler(State(state): State<Arc<WebState>>) -> Json<Value> {
+async fn metrics_handler(
+    State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    // Metrics leak host stats: require METRICS_TOKEN (header x-metrics-token).
+    // Without the env var set, the endpoint is disabled.
+    let expected = std::env::var("METRICS_TOKEN").unwrap_or_default();
+    let provided = headers
+        .get("x-metrics-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if expected.is_empty() || provided != expected {
+        return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "metrics disabled or bad token" }))).into_response();
+    }
     let snap = collect_snapshot(state.started_at);
     Json(json!({
         "uptime_secs": snap.uptime_secs,
@@ -48,6 +64,7 @@ async fn metrics_handler(State(state): State<Arc<WebState>>) -> Json<Value> {
         "active_voice_chats": state.voice.active_voice_chats().len(),
         "active_video_chats": state.voice.active_video_chats().len(),
     }))
+    .into_response()
 }
 
 pub async fn serve(port: u16, state: Arc<WebState>, shutdown: CancellationToken) -> anyhow::Result<()> {

@@ -34,18 +34,23 @@ fn extract_target_user(msg: &Message, args: &str) -> Option<UserId> {
 
 pub fn parse_duration_secs(token: &str) -> Option<i64> {
     let t = token.trim().to_ascii_lowercase();
-    if t.len() < 2 {
+    // Char-safe split (byte split_at panicked on multibyte input like "1é").
+    let unit = t.chars().last()?;
+    let num = t.strip_suffix(unit)?;
+    let val: i64 = num.parse().ok()?;
+    if val <= 0 {
         return None;
     }
-    let (num, unit) = t.split_at(t.len() - 1);
-    let val: i64 = num.parse().ok()?;
-    match unit {
-        "m" => Some(val * 60),
-        "h" => Some(val * 3600),
-        "d" => Some(val * 86400),
-        "w" => Some(val * 604800),
-        _ => None,
-    }
+    let mult: i64 = match unit {
+        'm' => 60,
+        'h' => 3600,
+        'd' => 86400,
+        'w' => 604800,
+        _ => return None,
+    };
+    // Clamp to Telegram's temp-ban window: <30s or >366d becomes PERMANENT.
+    let secs = val.checked_mul(mult)?;
+    Some(secs.clamp(60, 366 * 86400))
 }
 
 pub async fn handle_manage_command(
@@ -56,6 +61,34 @@ pub async fn handle_manage_command(
     args: &str,
 ) -> ResponseResult<bool> {
     let chat_id = msg.chat.id.0;
+    // Permission gate: moderation/admin commands require chat admin (or
+    // owner/sudo). Previously any member could /ban or /fullpromote self.
+    let public_cmd = matches!(
+        cmd,
+        "rules" | "get" | "afk" | "id" | "info" | "locktypes" | "locks" | "warns" | "kickme"
+    );
+    if !public_cmd {
+        let uid = msg.from.as_ref().map(|u| u.id.0).unwrap_or(0);
+        if !state.can_moderate(bot, chat_id, uid).await {
+            // Unknown commands fall through silently; known manage commands
+            // get a clear denial.
+            let known = matches!(
+                cmd,
+                "ban" | "sban" | "tban" | "unban" | "kick" | "mute" | "tmute" | "tempmute"
+                    | "unmute" | "warn" | "dwarn" | "resetwarn" | "resetwarns" | "lock"
+                    | "unlock" | "promote" | "fullpromote" | "lowpromote" | "demote" | "pin"
+                    | "unpin" | "invitelink" | "setrules" | "clearrules" | "save" | "filter"
+                    | "del" | "approve" | "unapprove"
+            );
+            if known {
+                let _ = bot
+                    .send_message(msg.chat.id, "🚫 Only group admins can use this command.")
+                    .await;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+    }
     match cmd {
         // ── Bans & Kicks ──
         "ban" | "sban" | "tban" => {
@@ -66,27 +99,39 @@ pub async fn handle_manage_command(
                         req = req.until_date(Utc::now() + Duration::seconds(secs));
                     }
                 }
-                let _ = req.await;
-                if cmd != "sban" {
-                    bot.send_message(
-                        msg.chat.id,
-                        format!("{} Banned user <code>{}</code>.", pe("CHECK_CIRCLE"), uid.0),
-                    )
-                    .parse_mode(ParseMode::Html)
-                    .await?;
+                match req.await {
+                    Ok(_) => {
+                        if cmd != "sban" {
+                            bot.send_message(
+                                msg.chat.id,
+                                format!("{} Banned user <code>{}</code>.", pe("CHECK_CIRCLE"), uid.0),
+                            )
+                            .parse_mode(ParseMode::Html)
+                            .await?;
+                        }
+                    }
+                    Err(e) => {
+                        if cmd != "sban" {
+                            bot.send_message(msg.chat.id, format!("🚫 Ban failed: {}", escape_html(&e.to_string())))
+                                .parse_mode(ParseMode::Html).await?;
+                        }
+                    }
                 }
             }
             return Ok(true);
         }
         "unban" => {
             if let Some(uid) = extract_target_user(msg, args) {
-                let _ = bot.unban_chat_member(msg.chat.id, uid).await;
-                bot.send_message(
-                    msg.chat.id,
-                    format!("{} Unbanned user <code>{}</code>.", pe("CHECK_CIRCLE"), uid.0),
-                )
-                .parse_mode(ParseMode::Html)
-                .await?;
+                match bot.unban_chat_member(msg.chat.id, uid).await {
+                    Ok(_) => {
+                        bot.send_message(msg.chat.id, format!("{} Unbanned user <code>{}</code>.", pe("CHECK_CIRCLE"), uid.0))
+                            .parse_mode(ParseMode::Html).await?;
+                    }
+                    Err(e) => {
+                        bot.send_message(msg.chat.id, format!("🚫 Unban failed: {}", escape_html(&e.to_string())))
+                            .parse_mode(ParseMode::Html).await?;
+                    }
+                }
             }
             return Ok(true);
         }
@@ -97,14 +142,19 @@ pub async fn handle_manage_command(
                 extract_target_user(msg, args)
             };
             if let Some(uid) = target {
-                let _ = bot.ban_chat_member(msg.chat.id, uid).await;
-                let _ = bot.unban_chat_member(msg.chat.id, uid).await;
-                bot.send_message(
-                    msg.chat.id,
-                    format!("{} Kicked user <code>{}</code>.", pe("CHECK_CIRCLE"), uid.0),
-                )
-                .parse_mode(ParseMode::Html)
-                .await?;
+                // Only unban after a successful ban — otherwise /kick on an
+                // already-banned user would silently UNBAN them.
+                match bot.ban_chat_member(msg.chat.id, uid).await {
+                    Ok(_) => {
+                        let _ = bot.unban_chat_member(msg.chat.id, uid).await;
+                        bot.send_message(msg.chat.id, format!("{} Kicked user <code>{}</code>.", pe("CHECK_CIRCLE"), uid.0))
+                            .parse_mode(ParseMode::Html).await?;
+                    }
+                    Err(e) => {
+                        bot.send_message(msg.chat.id, format!("🚫 Kick failed: {}", escape_html(&e.to_string())))
+                            .parse_mode(ParseMode::Html).await?;
+                    }
+                }
             }
             return Ok(true);
         }
@@ -117,27 +167,38 @@ pub async fn handle_manage_command(
                         req = req.until_date(Utc::now() + Duration::seconds(secs));
                     }
                 }
-                let _ = req.await;
-                bot.send_message(
-                    msg.chat.id,
-                    format!("{} Muted user <code>{}</code>.", pe("VOLUME_MUTE"), uid.0),
-                )
-                .parse_mode(ParseMode::Html)
-                .await?;
+                match req.await {
+                    Ok(_) => {
+                        bot.send_message(msg.chat.id, format!("{} Muted user <code>{}</code>.", pe("VOLUME_MUTE"), uid.0))
+                            .parse_mode(ParseMode::Html).await?;
+                    }
+                    Err(e) => {
+                        bot.send_message(msg.chat.id, format!("🚫 Mute failed: {}", escape_html(&e.to_string())))
+                            .parse_mode(ParseMode::Html).await?;
+                    }
+                }
             }
             return Ok(true);
         }
         "unmute" => {
             if let Some(uid) = extract_target_user(msg, args) {
-                let _ = bot
-                    .restrict_chat_member(msg.chat.id, uid, ChatPermissions::all())
-                    .await;
-                bot.send_message(
-                    msg.chat.id,
-                    format!("{} Unmuted user <code>{}</code>.", pe("VOLUME_UP"), uid.0),
-                )
-                .parse_mode(ParseMode::Html)
-                .await?;
+                // Restore the group's default permissions, not ALL permissions.
+                let perms = bot
+                    .get_chat(msg.chat.id)
+                    .await
+                    .ok()
+                    .and_then(|c| c.permissions())
+                    .unwrap_or_else(ChatPermissions::all);
+                match bot.restrict_chat_member(msg.chat.id, uid, perms).await {
+                    Ok(_) => {
+                        bot.send_message(msg.chat.id, format!("{} Unmuted user <code>{}</code>.", pe("VOLUME_UP"), uid.0))
+                            .parse_mode(ParseMode::Html).await?;
+                    }
+                    Err(e) => {
+                        bot.send_message(msg.chat.id, format!("🚫 Unmute failed: {}", escape_html(&e.to_string())))
+                            .parse_mode(ParseMode::Html).await?;
+                    }
+                }
             }
             return Ok(true);
         }
@@ -149,16 +210,39 @@ pub async fn handle_manage_command(
                 } else {
                     args.trim().to_string()
                 };
-                let count = state.db.add_warn(chat_id, uid.0, reason.clone()).await.unwrap_or(1);
+                if cmd == "dwarn" {
+                    if let Some(reply) = msg.reply_to_message() {
+                        let _ = bot.delete_message(msg.chat.id, reply.id).await;
+                    }
+                }
+                let count = match state.db.add_warn(chat_id, uid.0, reason.clone()).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        bot.send_message(msg.chat.id, format!("🚫 Warn failed: {}", escape_html(&e.to_string())))
+                            .parse_mode(ParseMode::Html).await?;
+                        return Ok(true);
+                    }
+                };
                 if count >= 3 {
-                    let _ = bot.ban_chat_member(msg.chat.id, uid).await;
-                    let _ = state.db.reset_warns(chat_id, uid.0).await;
-                    bot.send_message(
-                        msg.chat.id,
-                        format!("{} User <code>{}</code> reached 3/3 warnings and was banned.", pe("CLOSE"), uid.0),
-                    )
-                    .parse_mode(ParseMode::Html)
-                    .await?;
+                    match bot.ban_chat_member(msg.chat.id, uid).await {
+                        Ok(_) => {
+                            let _ = state.db.reset_warns(chat_id, uid.0).await;
+                            bot.send_message(
+                                msg.chat.id,
+                                format!("{} User <code>{}</code> reached 3/3 warnings and was banned.", pe("CLOSE"), uid.0),
+                            )
+                            .parse_mode(ParseMode::Html)
+                            .await?;
+                        }
+                        Err(e) => {
+                            bot.send_message(
+                                msg.chat.id,
+                                format!("⚠️ User <code>{}</code> reached 3/3 warnings but ban failed: {}", uid.0, escape_html(&e.to_string())),
+                            )
+                            .parse_mode(ParseMode::Html)
+                            .await?;
+                        }
+                    }
                 } else {
                     bot.send_message(
                         msg.chat.id,
@@ -248,7 +332,7 @@ pub async fn handle_manage_command(
         "promote" | "fullpromote" | "lowpromote" => {
             if let Some(uid) = extract_target_user(msg, args) {
                 let full = cmd == "fullpromote";
-                let _ = bot
+                let res = bot
                     .promote_chat_member(msg.chat.id, uid)
                     .can_delete_messages(true)
                     .can_manage_video_chats(true)
@@ -257,18 +341,22 @@ pub async fn handle_manage_command(
                     .can_restrict_members(cmd != "lowpromote")
                     .can_promote_members(full)
                     .await;
-                bot.send_message(
-                    msg.chat.id,
-                    format!("{} Promoted <code>{}</code> ({cmd}).", pe("CHECK_CIRCLE"), uid.0),
-                )
-                .parse_mode(ParseMode::Html)
-                .await?;
+                match res {
+                    Ok(_) => {
+                        bot.send_message(msg.chat.id, format!("{} Promoted <code>{}</code> ({cmd}).", pe("CHECK_CIRCLE"), uid.0))
+                            .parse_mode(ParseMode::Html).await?;
+                    }
+                    Err(e) => {
+                        bot.send_message(msg.chat.id, format!("🚫 Promote failed: {}", escape_html(&e.to_string())))
+                            .parse_mode(ParseMode::Html).await?;
+                    }
+                }
             }
             return Ok(true);
         }
         "demote" => {
             if let Some(uid) = extract_target_user(msg, args) {
-                let _ = bot
+                let res = bot
                     .promote_chat_member(msg.chat.id, uid)
                     .can_delete_messages(false)
                     .can_manage_video_chats(false)
@@ -277,34 +365,60 @@ pub async fn handle_manage_command(
                     .can_restrict_members(false)
                     .can_promote_members(false)
                     .await;
-                bot.send_message(
-                    msg.chat.id,
-                    format!("{} Demoted <code>{}</code>.", pe("CHECK_CIRCLE"), uid.0),
-                )
-                .parse_mode(ParseMode::Html)
-                .await?;
+                match res {
+                    Ok(_) => {
+                        bot.send_message(msg.chat.id, format!("{} Demoted <code>{}</code>.", pe("CHECK_CIRCLE"), uid.0))
+                            .parse_mode(ParseMode::Html).await?;
+                    }
+                    Err(e) => {
+                        bot.send_message(msg.chat.id, format!("🚫 Demote failed: {}", escape_html(&e.to_string())))
+                            .parse_mode(ParseMode::Html).await?;
+                    }
+                }
             }
             return Ok(true);
         }
         "pin" => {
             if let Some(reply) = msg.reply_to_message() {
-                let _ = bot.pin_chat_message(msg.chat.id, reply.id).await;
-                bot.send_message(msg.chat.id, format!("{} Pinned message.", pe("CHECK_CIRCLE")))
-                    .parse_mode(ParseMode::Html)
-                    .await?;
+                match bot.pin_chat_message(msg.chat.id, reply.id).await {
+                    Ok(_) => {
+                        bot.send_message(msg.chat.id, format!("{} Pinned message.", pe("CHECK_CIRCLE")))
+                            .parse_mode(ParseMode::Html).await?;
+                    }
+                    Err(e) => {
+                        bot.send_message(msg.chat.id, format!("🚫 Pin failed: {}", escape_html(&e.to_string())))
+                            .parse_mode(ParseMode::Html).await?;
+                    }
+                }
+            } else {
+                bot.send_message(msg.chat.id, "Reply to a message with /pin.").await?;
             }
             return Ok(true);
         }
         "unpin" => {
-            let _ = bot.unpin_chat_message(msg.chat.id).await;
-            bot.send_message(msg.chat.id, format!("{} Unpinned message.", pe("CHECK_CIRCLE")))
-                .parse_mode(ParseMode::Html)
-                .await?;
+            match bot.unpin_chat_message(msg.chat.id).await {
+                Ok(_) => {
+                    bot.send_message(msg.chat.id, format!("{} Unpinned message.", pe("CHECK_CIRCLE")))
+                        .parse_mode(ParseMode::Html).await?;
+                }
+                Err(e) => {
+                    bot.send_message(msg.chat.id, format!("🚫 Unpin failed: {}", escape_html(&e.to_string())))
+                        .parse_mode(ParseMode::Html).await?;
+                }
+            }
             return Ok(true);
         }
         "invitelink" => {
-            if let Ok(link) = bot.export_chat_invite_link(msg.chat.id).await {
-                bot.send_message(msg.chat.id, format!("Invite Link: {link}")).await?;
+            // create_chat_invite_link does NOT revoke the primary link
+            // (export_chat_invite_link does).
+            match bot.create_chat_invite_link(msg.chat.id).await {
+                Ok(link) => {
+                    bot.send_message(msg.chat.id, format!("Invite Link: {}", link.invite_link)).await?;
+                }
+                Err(e) => {
+                    bot.send_message(msg.chat.id, format!("🚫 Could not create invite link: {}", escape_html(&e.to_string())))
+                        .parse_mode(ParseMode::Html).await?;
+                }
             }
             return Ok(true);
         }
@@ -330,6 +444,9 @@ pub async fn handle_manage_command(
         }
         "clearrules" => {
             state.db.rules_cache.remove(&chat_id);
+            if let Some(col) = state.db.collection(crate::core::database::collections::MGMT_RULES) {
+                let _ = col.delete_one(mongodb::bson::doc! { "chat_id": chat_id }).await;
+            }
             bot.send_message(msg.chat.id, format!("{} Rules cleared.", pe("CHECK_CIRCLE")))
                 .parse_mode(ParseMode::Html)
                 .await?;
@@ -339,7 +456,7 @@ pub async fn handle_manage_command(
             let mut split = args.splitn(2, ' ');
             if let (Some(name), Some(content)) = (split.next(), split.next()) {
                 let _ = state.db.save_note(chat_id, name, content.to_string()).await;
-                bot.send_message(msg.chat.id, format!("{} Saved note <code>#{name}</code>.", pe("CHECK_CIRCLE")))
+                bot.send_message(msg.chat.id, format!("{} Saved note <code>#{}</code>.", pe("CHECK_CIRCLE"), escape_html(name)))
                     .parse_mode(ParseMode::Html)
                     .await?;
             }
@@ -352,7 +469,7 @@ pub async fn handle_manage_command(
                     .parse_mode(ParseMode::Html)
                     .await?;
             } else {
-                bot.send_message(msg.chat.id, format!("Note <code>#{key}</code> not found."))
+                bot.send_message(msg.chat.id, format!("Note <code>#{}</code> not found.", escape_html(&key)))
                     .parse_mode(ParseMode::Html)
                     .await?;
             }
@@ -362,7 +479,7 @@ pub async fn handle_manage_command(
             let mut split = args.splitn(2, ' ');
             if let (Some(trigger), Some(reply)) = (split.next(), split.next()) {
                 let _ = state.db.save_filter(chat_id, trigger, reply.to_string()).await;
-                bot.send_message(msg.chat.id, format!("{} Saved filter <code>{trigger}</code>.", pe("CHECK_CIRCLE")))
+                bot.send_message(msg.chat.id, format!("{} Saved filter <code>{}</code>.", pe("CHECK_CIRCLE"), escape_html(trigger)))
                     .parse_mode(ParseMode::Html)
                     .await?;
             }

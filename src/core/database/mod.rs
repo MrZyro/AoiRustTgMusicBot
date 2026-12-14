@@ -2,8 +2,9 @@
 //! AoiTgMusicBot's existing `queen` database and all 43 collections.
 
 use anyhow::Result;
+use futures::TryStreamExt;
 use dashmap::DashMap;
-use mongodb::bson::{doc, Document};
+use mongodb::bson::{doc, Bson, Document};
 use mongodb::options::{ClientOptions, UpdateOptions};
 use mongodb::{Client, Collection, Database as MongoDb};
 use std::collections::HashSet;
@@ -96,6 +97,7 @@ pub struct Database {
     pub gbanned_cache: std::sync::Arc<DashMap<u64, ()>>,
     pub blocked_cache: std::sync::Arc<DashMap<u64, ()>>,
     pub blacklisted_chats_cache: std::sync::Arc<DashMap<i64, ()>>,
+    pub private_chats_cache: std::sync::Arc<DashMap<i64, ()>>,
     pub maintenance_mode: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub warns_cache: std::sync::Arc<DashMap<(i64, u64), Vec<String>>>,
     pub locks_cache: std::sync::Arc<DashMap<i64, HashSet<String>>>,
@@ -148,6 +150,7 @@ impl Database {
             gbanned_cache: Default::default(),
             blocked_cache: Default::default(),
             blacklisted_chats_cache: Default::default(),
+            private_chats_cache: Default::default(),
             maintenance_mode: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             warns_cache: Default::default(),
             locks_cache: Default::default(),
@@ -200,6 +203,46 @@ impl Database {
         Ok(())
     }
 
+    pub async fn block_user(&self, user_id: u64) -> Result<()> {
+        self.blocked_cache.insert(user_id, ());
+        if let Some(col) = self.collection(collections::BLOCKED_USERS) {
+            let opts = UpdateOptions::builder().upsert(true).build();
+            col.update_one(
+                doc! { "user_id": user_id as i64 },
+                doc! { "$set": { "user_id": user_id as i64 } },
+            )
+            .with_options(opts)
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn unblock_user(&self, user_id: u64) -> Result<()> {
+        self.blocked_cache.remove(&user_id);
+        if let Some(col) = self.collection(collections::BLOCKED_USERS) {
+            col.delete_one(doc! { "user_id": user_id as i64 }).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn served_chat_ids(&self) -> Vec<i64> {
+        use futures::StreamExt;
+        let mut out = Vec::new();
+        if let Some(col) = self.collection(collections::CHATS) {
+            if let Ok(mut cursor) = col.find(doc! {}).await {
+                while let Some(Ok(doc)) = cursor.next().await {
+                    if let Ok(id) = doc.get_i64("chat_id") {
+                        out.push(id);
+                        if out.len() >= 1000 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub async fn count_collection(&self, name: &str) -> u64 {
         if let Some(col) = self.collection(name) {
             col.estimated_document_count().await.unwrap_or(0)
@@ -248,6 +291,7 @@ impl Database {
 
     pub fn set_audio_quality(&self, chat_id: i64, quality: &str) {
         self.audio_quality_cache.insert(chat_id, quality.to_string());
+        self.persist(collections::ONOFFPER, doc! { "chat_id": chat_id }, doc! { "chat_id": chat_id, "audio_quality": quality });
     }
 
     pub fn get_video_quality(&self, chat_id: i64) -> String {
@@ -259,6 +303,7 @@ impl Database {
 
     pub fn set_video_quality(&self, chat_id: i64, quality: &str) {
         self.video_quality_cache.insert(chat_id, quality.to_string());
+        self.persist(collections::ONOFFPER, doc! { "chat_id": chat_id }, doc! { "chat_id": chat_id, "video_quality": quality });
     }
 
     pub fn is_direct_playmode(&self, chat_id: i64) -> bool {
@@ -270,10 +315,9 @@ impl Database {
 
     pub fn toggle_playmode(&self, chat_id: i64) -> bool {
         let next = !self.is_direct_playmode(chat_id);
-        self.playmode_cache.insert(
-            chat_id,
-            if next { "Direct".into() } else { "Inline".into() },
-        );
+        let mode = if next { "Direct" } else { "Inline" };
+        self.playmode_cache.insert(chat_id, mode.into());
+        self.persist(collections::PLAYMODE, doc! { "chat_id": chat_id }, doc! { "chat_id": chat_id, "mode": mode });
         next
     }
 
@@ -286,10 +330,9 @@ impl Database {
 
     pub fn toggle_playtype(&self, chat_id: i64) -> bool {
         let next = !self.is_playtype_everyone(chat_id);
-        self.playtype_cache.insert(
-            chat_id,
-            if next { "Everyone".into() } else { "Admin".into() },
-        );
+        let mode = if next { "Everyone" } else { "Admin" };
+        self.playtype_cache.insert(chat_id, mode.into());
+        self.persist(collections::PLAYTYPE, doc! { "chat_id": chat_id }, doc! { "chat_id": chat_id, "mode": mode });
         next
     }
 
@@ -303,6 +346,7 @@ impl Database {
     pub fn toggle_nonadmin_chat(&self, chat_id: i64) -> bool {
         let next = !self.is_nonadmin_chat(chat_id);
         self.nonadmin_cache.insert(chat_id, next);
+        self.persist(collections::ADMIN_AUTH, doc! { "chat_id": chat_id }, doc! { "chat_id": chat_id, "nonadmin": next });
         next
     }
 
@@ -316,6 +360,7 @@ impl Database {
     pub fn toggle_cleanmode(&self, chat_id: i64) -> bool {
         let next = !self.is_cleanmode(chat_id);
         self.cleanmode_cache.insert(chat_id, next);
+        self.persist(collections::CLEANMODE, doc! { "chat_id": chat_id }, doc! { "chat_id": chat_id, "enabled": next });
         next
     }
 
@@ -329,6 +374,7 @@ impl Database {
     pub fn toggle_commanddelete(&self, chat_id: i64) -> bool {
         let next = !self.is_commanddelete(chat_id);
         self.commanddelete_cache.insert(chat_id, next);
+        self.persist(collections::COMMANDS, doc! { "chat_id": chat_id }, doc! { "chat_id": chat_id, "enabled": next });
         next
     }
 
@@ -342,6 +388,7 @@ impl Database {
     pub fn toggle_instant_play(&self, chat_id: i64, default: bool) -> bool {
         let next = !self.is_instant_play(chat_id, default);
         self.instant_play_cache.insert(chat_id, next);
+        self.persist(collections::INSTANTPLAY, doc! { "chat_id": chat_id }, doc! { "chat_id": chat_id, "enabled": next });
         next
     }
 
@@ -354,7 +401,7 @@ impl Database {
 
     pub fn toggle_autoplay(&self, chat_id: i64) -> bool {
         let next = !self.is_autoplay(chat_id);
-        self.autoplay_cache.insert(chat_id, next);
+        self.set_autoplay(chat_id, next);
         next
     }
 
@@ -363,7 +410,13 @@ impl Database {
         if entry.iter().any(|(id, _)| id == &vidid) {
             return false;
         }
-        entry.push((vidid, title));
+        entry.push((vidid.clone(), title.clone()));
+        drop(entry);
+        self.persist(
+            collections::PLAYLIST,
+            doc! { "user_id": user_id as i64, "vidid": &vidid },
+            doc! { "user_id": user_id as i64, "vidid": vidid, "title": title },
+        );
         true
     }
 
@@ -532,6 +585,316 @@ impl Database {
             .await?;
         }
         Ok(())
+    }
+
+
+    /// Fire-and-forget Mongo upsert for sync toggle-style setters.
+    fn persist(&self, collection: &'static str, filter: Document, set: Document) {
+        if self.db.is_none() {
+            return;
+        }
+        let db = self.clone();
+        tokio::spawn(async move {
+            if let Some(col) = db.collection(collection) {
+                let opts = UpdateOptions::builder().upsert(true).build();
+                if let Err(e) = col
+                    .update_one(filter, doc! { "$set": set })
+                    .with_options(opts)
+                    .await
+                {
+                    tracing::warn!("persist {collection} failed: {e}");
+                }
+            }
+        });
+    }
+
+    pub fn set_autoplay(&self, chat_id: i64, enabled: bool) {
+        self.autoplay_cache.insert(chat_id, enabled);
+        self.persist(
+            collections::AUTOPLAY,
+            doc! { "chat_id": chat_id },
+            doc! { "chat_id": chat_id, "autoplay": enabled },
+        );
+    }
+
+    pub fn is_auth_user(&self, chat_id: i64, user_id: u64) -> bool {
+        self.auth_users_cache
+            .get(&chat_id)
+            .map(|s| s.contains(&user_id))
+            .unwrap_or(false)
+    }
+
+    pub async fn add_auth_user(&self, chat_id: i64, user_id: u64) -> Result<()> {
+        self.auth_users_cache.entry(chat_id).or_default().insert(user_id);
+        if let Some(col) = self.collection(collections::AUTH_USER) {
+            let opts = UpdateOptions::builder().upsert(true).build();
+            col.update_one(
+                doc! { "chat_id": chat_id },
+                doc! { "$addToSet": { "users": user_id as i64 } },
+            )
+            .with_options(opts)
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn remove_auth_user(&self, chat_id: i64, user_id: u64) -> Result<()> {
+        if let Some(mut set) = self.auth_users_cache.get_mut(&chat_id) {
+            set.remove(&user_id);
+        }
+        if let Some(col) = self.collection(collections::AUTH_USER) {
+            col.update_one(
+                doc! { "chat_id": chat_id },
+                doc! { "$pull": { "users": user_id as i64 } },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub fn is_blacklisted_chat(&self, chat_id: i64) -> bool {
+        self.blacklisted_chats_cache.contains_key(&chat_id)
+    }
+
+    pub async fn blacklist_chat(&self, chat_id: i64) -> Result<()> {
+        self.blacklisted_chats_cache.insert(chat_id, ());
+        if let Some(col) = self.collection(collections::BLACKLIST_CHAT) {
+            let opts = UpdateOptions::builder().upsert(true).build();
+            col.update_one(
+                doc! { "chat_id": chat_id },
+                doc! { "$set": { "chat_id": chat_id } },
+            )
+            .with_options(opts)
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn unblacklist_chat(&self, chat_id: i64) -> Result<()> {
+        self.blacklisted_chats_cache.remove(&chat_id);
+        if let Some(col) = self.collection(collections::BLACKLIST_CHAT) {
+            col.delete_one(doc! { "chat_id": chat_id }).await?;
+        }
+        Ok(())
+    }
+
+    pub fn private_chats_cache_contains(&self, chat_id: i64) -> bool {
+        self.private_chats_cache.contains_key(&chat_id)
+    }
+
+    pub async fn authorize_chat(&self, chat_id: i64) -> Result<()> {
+        self.private_chats_cache.insert(chat_id, ());
+        if let Some(col) = self.collection(collections::PRIVATE_CHATS) {
+            let opts = UpdateOptions::builder().upsert(true).build();
+            col.update_one(doc! { "chat_id": chat_id }, doc! { "$set": { "chat_id": chat_id } })
+                .with_options(opts).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn unauthorize_chat(&self, chat_id: i64) -> Result<()> {
+        self.private_chats_cache.remove(&chat_id);
+        if let Some(col) = self.collection(collections::PRIVATE_CHATS) {
+            col.delete_one(doc! { "chat_id": chat_id }).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn remove_cmode(&self, chat_id: i64) -> Result<()> {
+        self.cplay_cache.remove(&chat_id);
+        if let Some(col) = self.collection(collections::CPLAYMODE) {
+            col.delete_one(doc! { "chat_id": chat_id }).await?;
+        }
+        Ok(())
+    }
+
+    /// Hydrate in-memory caches from MongoDB at startup. Without this,
+    /// sudoers/gbans/auth users/autoplay/channel-play/warns/locks/rules/
+    /// notes/filters all silently reset on every restart.
+    pub async fn load_caches(&self) {
+        fn as_i64(v: Option<&Bson>) -> Option<i64> {
+            match v {
+                Some(Bson::Int64(n)) => Some(*n),
+                Some(Bson::Int32(n)) => Some(*n as i64),
+                Some(Bson::Double(n)) => Some(*n as i64),
+                _ => None,
+            }
+        }
+        async fn docs(db: &Database, name: &str) -> Vec<Document> {
+            let Some(col) = db.collection(name) else { return Vec::new() };
+            let Ok(mut cursor) = col.find(doc! {}).await else { return Vec::new() };
+            let mut out = Vec::new();
+            while let Ok(Some(d)) = cursor.try_next().await {
+                out.push(d);
+                if out.len() >= 100_000 { break; }
+            }
+            out
+        }
+
+        for d in docs(self, collections::SUDOERS).await {
+            if let Ok(arr) = d.get_array("sudoers") {
+                for v in arr {
+                    if let Some(id) = as_i64(Some(v)) {
+                        if id > 0 { self.sudoers_cache.insert(id as u64, ()); }
+                    }
+                }
+            }
+        }
+        for d in docs(self, collections::GBAN).await {
+            if let Some(id) = as_i64(d.get("user_id")) {
+                if id > 0 { self.gbanned_cache.insert(id as u64, ()); }
+            }
+        }
+        for d in docs(self, collections::BLOCKED_USERS).await {
+            if let Some(id) = as_i64(d.get("user_id")) {
+                if id > 0 { self.blocked_cache.insert(id as u64, ()); }
+            }
+        }
+        for d in docs(self, collections::BLACKLIST_CHAT).await {
+            if let Some(id) = as_i64(d.get("chat_id")) {
+                self.blacklisted_chats_cache.insert(id, ());
+            }
+        }
+        for d in docs(self, collections::PRIVATE_CHATS).await {
+            if let Some(id) = as_i64(d.get("chat_id")) {
+                self.private_chats_cache.insert(id, ());
+            }
+        }
+        for d in docs(self, collections::AUTH_USER).await {
+            if let Some(chat_id) = as_i64(d.get("chat_id")) {
+                let mut set = HashSet::new();
+                if let Ok(arr) = d.get_array("users") {
+                    for v in arr {
+                        if let Some(id) = as_i64(Some(v)) {
+                            if id > 0 { set.insert(id as u64); }
+                        }
+                    }
+                }
+                if let Some(id) = as_i64(d.get("user_id")) {
+                    if id > 0 { set.insert(id as u64); }
+                }
+                if !set.is_empty() { self.auth_users_cache.insert(chat_id, set); }
+            }
+        }
+        for d in docs(self, collections::AUTOPLAY).await {
+            if let Some(chat_id) = as_i64(d.get("chat_id")) {
+                let on = d.get_bool("autoplay").unwrap_or_else(|_| d.get_bool("enabled").unwrap_or(false));
+                self.autoplay_cache.insert(chat_id, on);
+            }
+        }
+        for d in docs(self, collections::CPLAYMODE).await {
+            if let (Some(chat_id), Some(mode)) = (as_i64(d.get("chat_id")), as_i64(d.get("mode"))) {
+                self.cplay_cache.insert(chat_id, mode);
+            }
+        }
+        for d in docs(self, collections::LANGUAGE).await {
+            if let (Some(chat_id), Ok(lang)) = (as_i64(d.get("chat_id")), d.get_str("lang")) {
+                self.lang_cache.insert(chat_id, lang.to_string());
+            }
+        }
+        // Generic per-chat settings written by persist()
+        for d in docs(self, collections::PLAYMODE).await {
+            if let (Some(c), Ok(v)) = (as_i64(d.get("chat_id")), d.get_str("mode")) {
+                self.playmode_cache.insert(c, v.to_string());
+            }
+        }
+        for d in docs(self, collections::PLAYTYPE).await {
+            if let (Some(c), Ok(v)) = (as_i64(d.get("chat_id")), d.get_str("mode")) {
+                self.playtype_cache.insert(c, v.to_string());
+            }
+        }
+        for d in docs(self, collections::ADMIN_AUTH).await {
+            if let Some(c) = as_i64(d.get("chat_id")) {
+                self.nonadmin_cache.insert(c, d.get_bool("nonadmin").unwrap_or(false));
+            }
+        }
+        for d in docs(self, collections::CLEANMODE).await {
+            if let Some(c) = as_i64(d.get("chat_id")) {
+                self.cleanmode_cache.insert(c, d.get_bool("enabled").unwrap_or(false));
+            }
+        }
+        for d in docs(self, collections::COMMANDS).await {
+            if let Some(c) = as_i64(d.get("chat_id")) {
+                self.commanddelete_cache.insert(c, d.get_bool("enabled").unwrap_or(false));
+            }
+        }
+        for d in docs(self, collections::INSTANTPLAY).await {
+            if let Some(c) = as_i64(d.get("chat_id")) {
+                self.instant_play_cache.insert(c, d.get_bool("enabled").unwrap_or(true));
+            }
+        }
+        for d in docs(self, collections::ONOFFPER).await {
+            if let Some(c) = as_i64(d.get("chat_id")) {
+                if let Ok(q) = d.get_str("audio_quality") {
+                    self.audio_quality_cache.insert(c, q.to_string());
+                }
+                if let Ok(q) = d.get_str("video_quality") {
+                    self.video_quality_cache.insert(c, q.to_string());
+                }
+            }
+        }
+        for d in docs(self, collections::MGMT_WARNS).await {
+            if let (Some(c), Some(u)) = (as_i64(d.get("chat_id")), as_i64(d.get("user_id"))) {
+                if u > 0 {
+                    let reasons: Vec<String> = d
+                        .get_array("reasons")
+                        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                        .unwrap_or_default();
+                    if !reasons.is_empty() {
+                        self.warns_cache.insert((c, u as u64), reasons);
+                    }
+                }
+            }
+        }
+        for d in docs(self, collections::MGMT_LOCKS).await {
+            if let Some(c) = as_i64(d.get("chat_id")) {
+                let mut set = HashSet::new();
+                for (k, v) in d.iter() {
+                    if k != "chat_id" && k != "_id" && v.as_bool() == Some(true) {
+                        set.insert(k.clone());
+                    }
+                }
+                if !set.is_empty() { self.locks_cache.insert(c, set); }
+            }
+        }
+        for d in docs(self, collections::MGMT_RULES).await {
+            if let (Some(c), Ok(r)) = (as_i64(d.get("chat_id")), d.get_str("rules")) {
+                self.rules_cache.insert(c, r.to_string());
+            }
+        }
+        for d in docs(self, collections::MGMT_NOTES).await {
+            if let (Some(c), Ok(n), Ok(content)) =
+                (as_i64(d.get("chat_id")), d.get_str("name"), d.get_str("content"))
+            {
+                self.notes_cache.insert((c, n.to_ascii_lowercase()), content.to_string());
+            }
+        }
+        for d in docs(self, collections::MGMT_FILTERS).await {
+            if let (Some(c), Ok(t), Ok(r)) =
+                (as_i64(d.get("chat_id")), d.get_str("trigger"), d.get_str("reply"))
+            {
+                self.filters_cache.insert((c, t.to_ascii_lowercase()), r.to_string());
+            }
+        }
+        for d in docs(self, collections::PLAYLIST).await {
+            if let (Some(u), Ok(vid), Ok(title)) =
+                (as_i64(d.get("user_id")), d.get_str("vidid"), d.get_str("title"))
+            {
+                if u > 0 {
+                    self.playlists_cache
+                        .entry(u as u64)
+                        .or_default()
+                        .push((vid.to_string(), title.to_string()));
+                }
+            }
+        }
+        tracing::info!(
+            "DB caches loaded: {} sudoers, {} gbanned, {} auth chats, {} autoplay chats",
+            self.sudoers_cache.len(),
+            self.gbanned_cache.len(),
+            self.auth_users_cache.len(),
+            self.autoplay_cache.len()
+        );
     }
 
     pub async fn save_filter(&self, chat_id: i64, trigger: &str, reply: String) -> Result<()> {

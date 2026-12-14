@@ -183,18 +183,22 @@ impl AppConfig {
             .map_err(|_| ConfigError::InvalidInt("API_ID", api_id_raw))?;
 
         let api_hash = get_str("API_HASH");
-        if api_hash.is_empty() {
-            return Err(ConfigError::Missing("API_HASH"));
+        if api_hash.is_empty() || api_hash.to_ascii_lowercase().contains("your_") {
+            return Err(ConfigError::Missing("API_HASH (real value from my.telegram.org, not the .env.example placeholder)"));
         }
 
         let bot_token = get_opt("BOT_TOKEN")
             .or_else(|| get_opt("TOKEN"))
             .ok_or(ConfigError::Missing("BOT_TOKEN"))?;
 
+        if bot_token.to_ascii_lowercase().contains("your_") || !bot_token.contains(':') {
+            return Err(ConfigError::Missing("BOT_TOKEN (real token from @BotFather, format 123456:ABC...)"));
+        }
+
         let (mongo_db_uri, mongo_db_name) = if let Some(uri) =
             get_opt("MONGO_DB_URI").or_else(|| get_opt("MONGO_URI"))
         {
-            let db_name = get_opt("DB_NAME").unwrap_or_else(|| "queen".to_string());
+            let db_name = get_opt("DB_NAME").or_else(|| get_opt("MONGO_DB_NAME")).unwrap_or_else(|| "queen".to_string());
             (uri, db_name)
         } else if let Some(temp_uri) = get_opt("TEMP_MONGO_DB_URI") {
             let bot_id = bot_token.split(':').next().unwrap_or("");
@@ -212,11 +216,17 @@ impl AppConfig {
         let owner_ids = parse_u64_list(&get_str("OWNER_ID"));
 
         // Preserve STRING_SESSIONS (comma-separated) + fallback STRING_SESSION..STRING_SESSION5 + STRING1..2
+        let is_placeholder = |v: &str| {
+            let l = v.to_ascii_lowercase();
+            l.contains("your_") || l.contains("placeholder") || v.len() < 50
+        };
         let mut string_sessions: Vec<String> = get_str("STRING_SESSIONS")
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
+            .filter(|s| !s.is_empty() && !is_placeholder(s))
             .collect();
+        string_sessions.sort();
+        string_sessions.dedup();
         if string_sessions.is_empty() {
             for key in [
                 "STRING_SESSION",
@@ -229,13 +239,21 @@ impl AppConfig {
                 "STRING2",
             ] {
                 if let Some(s) = get_opt(key) {
-                    string_sessions.push(s);
+                    if !is_placeholder(&s) && !string_sessions.contains(&s) {
+                        string_sessions.push(s);
+                    }
                 }
             }
         }
 
-        let duration_limit_min = get_u64("DURATION_LIMIT", 5400);
-        let song_download_duration_min = get_u64("SONG_DOWNLOAD_DURATION_LIMIT", 5400);
+        // DURATION_LIMIT is MINUTES. Old templates shipped 5400 (seconds for
+        // 90 min), which silently became a 90-HOUR limit; normalize that.
+        let normalize_mins = |v: u64| -> u64 {
+            if v >= 1000 { (v / 60).max(1) } else if v == 0 { 90 } else { v }
+        };
+        let duration_limit_min = normalize_mins(get_u64("DURATION_LIMIT", 90));
+        let song_download_duration_min =
+            normalize_mins(get_u64("SONG_DOWNLOAD_DURATION_LIMIT", 90));
 
         let support_channel = get_opt("SUPPORT_CHANNEL")
             .unwrap_or_else(|| "https://t.me/Telegram".to_string());
@@ -245,15 +263,35 @@ impl AppConfig {
             .unwrap_or_else(|| "https://github.com/TEAMAOI/AoiTgMuiscBot".to_string());
         let upstream_repo = get_opt("UPSTREAM_REPO").unwrap_or_else(|| github_repo.clone());
 
-        for (name, url) in [
-            ("SUPPORT_CHANNEL", &support_channel),
-            ("SUPPORT_GROUP", &support_group),
-            ("GITHUB_REPO", &github_repo),
-            ("UPSTREAM_REPO", &upstream_repo),
-        ] {
-            if !url.starts_with("http://") && !url.starts_with("https://") {
-                return Err(ConfigError::InvalidUrl(name, url.clone()));
+        // Cosmetic links must never kill startup: accept @name, t.me/name and
+        // owner/repo slugs (the `start` script uses GITHUB_REPO as a slug).
+        let normalize_link = |url: &str, github: bool| -> String {
+            let u = url.trim();
+            if u.starts_with("http://") || u.starts_with("https://") {
+                u.to_string()
+            } else if let Some(name) = u.strip_prefix('@') {
+                format!("https://t.me/{name}")
+            } else if github && u.matches('/').count() == 1 && !u.contains('.') {
+                format!("https://github.com/{u}")
+            } else if u.starts_with("t.me/") || u.starts_with("github.com/") {
+                format!("https://{u}")
+            } else {
+                u.to_string()
             }
+        };
+        let support_channel = normalize_link(&support_channel, false);
+        let support_group = normalize_link(&support_group, false);
+        let github_repo = normalize_link(&github_repo, true);
+        let upstream_repo = normalize_link(&upstream_repo, true);
+
+        if string_sessions.is_empty() {
+            tracing::warn!("STRING_SESSIONS is empty/invalid — assistant CANNOT join voice chats. Set a Pyrogram v2 string session.");
+        }
+        if owner_ids.is_empty() {
+            tracing::warn!("OWNER_ID is empty — owner/sudo commands will be unavailable.");
+        }
+        if logger_id == 0 {
+            tracing::warn!("LOGGER_ID is not set (0) — log group messages disabled.");
         }
 
         Ok(Self {
@@ -265,14 +303,14 @@ impl AppConfig {
             logger_id,
             owner_ids,
             string_sessions,
-            assistant_workers: get_usize("ASSISTANT_WORKERS", 4),
-            assistant_max_transmissions: get_usize("ASSISTANT_MAX_TRANSMISSIONS", 2),
+            assistant_workers: get_usize("ASSISTANT_WORKERS", 4).max(1),
+            assistant_max_transmissions: get_usize("ASSISTANT_MAX_TRANSMISSIONS", 2).max(1),
             duration_limit_min,
-            duration_limit_secs: duration_limit_min * 60,
+            duration_limit_secs: duration_limit_min.saturating_mul(60),
             song_download_duration_min,
-            song_download_duration_secs: song_download_duration_min * 60,
+            song_download_duration_secs: song_download_duration_min.saturating_mul(60),
             cleanmode_delete_mins: get_u64("CLEANMODE_MINS", 5),
-            video_stream_limit: get_usize("VIDEO_STREAM_LIMIT", 999),
+            video_stream_limit: get_usize("VIDEO_STREAM_LIMIT", 5),
             server_playlist_limit: get_usize("SERVER_PLAYLIST_LIMIT", 235),
             playlist_fetch_limit: get_usize("PLAYLIST_FETCH_LIMIT", 255),
             tg_audio_filesize_limit: get_u64("TG_AUDIO_FILESIZE_LIMIT", 1_073_741_824),
@@ -280,14 +318,14 @@ impl AppConfig {
             youtube_download_edit_sleep: get_u64("YOUTUBE_EDIT_SLEEP", 3),
             telegram_download_edit_sleep: get_u64("TELEGRAM_EDIT_SLEEP", 5),
             instant_play: get_bool("INSTANT_PLAY", true),
-            vote_skip_limit: get_usize("VOTE_SKIP_LIMIT", 3),
+            vote_skip_limit: get_usize("VOTE_SKIP_LIMIT", 3).max(1),
             proxy_url: get_opt("PROXY_URL"),
             yt_cookies: get_opt("YT_COOKIES"),
             media_api_url: get_opt("MEDIA_API_URL")
-                .unwrap_or_else(|| "https://host-repository.vercel.app".to_string())
+                .unwrap_or_else(|| "https://www.aoinetwork.in".to_string())
                 .trim_end_matches('/')
                 .to_string(),
-            media_api_key: get_opt("MEDIA_API_KEY"),
+            media_api_key: get_opt("MEDIA_API_KEY").filter(|k| !k.to_ascii_lowercase().contains("your_") && k != "aoi_music_..."),
             live_api_url: get_opt("LIVE_API_URL"),
             live_api_key: get_opt("LIVE_API_KEY"),
             vc_lyrics: get_bool("VC_LYRICS", true),
@@ -319,7 +357,7 @@ impl AppConfig {
             upstream_branch: get_opt("UPSTREAM_BRANCH").unwrap_or_else(|| "main".to_string()),
             git_token: get_opt("GIT_TOKEN"),
             aoi_hosting_url: get_opt("AOI_HOSTING_URL")
-                .unwrap_or_else(|| "https://host-repository.vercel.app".to_string())
+                .unwrap_or_else(|| "https://www.aoinetwork.in".to_string())
                 .trim_end_matches('/')
                 .to_string(),
             aoi_hosting_api_key: get_opt("AOI_HOSTING_API_KEY"),
@@ -416,15 +454,17 @@ mod tests {
         map.insert("MONGO_DB_URI", "mongodb://localhost:27017");
         map.insert("OWNER_ID", "111, 222 333");
         map.insert("LOGGER_ID", "-1001234567890");
-        map.insert("STRING_SESSIONS", "sessA, sessB");
+        map.insert("STRING_SESSIONS", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA, BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB");
         map.insert("MEDIA_API_KEY", "aoi_music_secret");
 
         let cfg = AppConfig::from_lookup(|k| map.get(k).map(|v| (*v).to_string())).unwrap();
         assert_eq!(cfg.api_id, 123456);
         assert_eq!(cfg.mongo_db_name, "queen");
         assert_eq!(cfg.owner_ids, vec![111, 222, 333]);
-        assert_eq!(cfg.string_sessions, vec!["sessA", "sessB"]);
-        assert_eq!(cfg.media_api_url, "https://host-repository.vercel.app");
+        assert_eq!(cfg.string_sessions.len(), 2);
+        assert_eq!(cfg.duration_limit_min, 90);
+        assert_eq!(cfg.duration_limit_secs, 5400);
+        assert_eq!(cfg.media_api_url, "https://www.aoinetwork.in");
 
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("super_secret_hash"));

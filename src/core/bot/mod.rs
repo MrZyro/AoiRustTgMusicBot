@@ -17,6 +17,12 @@ const PREFIXES: &[char] = &['/', '!', '%', ',', '@', '#'];
 
 /// Parse a message starting with any AoiTgMusicBot prefix into `(lowercase_cmd, args)`.
 pub fn parse_command(text: &str) -> Option<(String, String)> {
+    parse_command_full(text).map(|(cmd, args, _mention)| (cmd, args))
+}
+
+/// Same as `parse_command`, plus the `@BotName` mention if present, so
+/// `/play@OtherBot` does not trigger this bot in shared groups.
+pub fn parse_command_full(text: &str) -> Option<(String, String, Option<String>)> {
     let trimmed = text.trim();
     let first = trimmed.chars().next()?;
     if !PREFIXES.contains(&first) {
@@ -28,13 +34,11 @@ pub fn parse_command(text: &str) -> Option<(String, String)> {
     if raw_cmd.is_empty() {
         return None;
     }
-    let cmd = raw_cmd
-        .split('@')
-        .next()
-        .unwrap_or(raw_cmd)
-        .to_ascii_lowercase();
+    let mut split = raw_cmd.splitn(2, '@');
+    let cmd = split.next().unwrap_or(raw_cmd).to_ascii_lowercase();
+    let mention = split.next().map(|m| m.to_ascii_lowercase());
     let args = parts.next().unwrap_or("").trim().to_string();
-    Some((cmd, args))
+    Some((cmd, args, mention))
 }
 
 pub async fn run_bot(state: Arc<AppState>) -> anyhow::Result<()> {
@@ -52,6 +56,38 @@ pub async fn run_bot(state: Arc<AppState>) -> anyhow::Result<()> {
         };
     }
     info!("Bot authenticated as @{username} (id={bot_id})");
+
+    if state.config.set_cmds {
+        use teloxide::types::BotCommand;
+        let cmds = [
+            ("play", "Play a song in voice chat"),
+            ("vplay", "Play video in voice chat"),
+            ("playforce", "Force play (replace current)"),
+            ("pause", "Pause playback"),
+            ("resume", "Resume playback"),
+            ("skip", "Skip current track"),
+            ("stop", "Stop and clear queue"),
+            ("queue", "Show queue"),
+            ("shuffle", "Shuffle queue"),
+            ("loop", "Loop mode"),
+            ("seek", "Seek forward (seconds)"),
+            ("autoplay", "Autoplay on/off"),
+            ("channelplay", "Link a channel for cplay"),
+            ("cplay", "Play in linked channel"),
+            ("song", "Download a song"),
+            ("lyrics", "Get lyrics"),
+            ("ping", "Bot ping / stats"),
+            ("help", "Help menu"),
+            ("settings", "Group settings"),
+            ("start", "Start the bot"),
+        ]
+        .iter()
+        .map(|(c, d)| BotCommand::new(*c, *d))
+        .collect::<Vec<_>>();
+        if let Err(e) = bot.set_my_commands(cmds).await {
+            tracing::warn!("set_my_commands failed: {e}");
+        }
+    }
 
     // Pre-cache bot avatar for the right neon circle on Now Playing thumbnails
     let tg_rich_bg = state.tg_rich.clone();
@@ -77,19 +113,52 @@ pub async fn run_bot(state: Arc<AppState>) -> anyhow::Result<()> {
 }
 
 async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> ResponseResult<()> {
+    let sender_id = msg.from.as_ref().map(|u| u.id.0).unwrap_or(0);
+    let privileged = state.is_owner_or_sudo(sender_id);
     if let Some(u) = msg.from.as_ref() {
         if state.db.is_gbanned(u.id.0) && !state.config.is_owner(u.id.0) {
+            return Ok(());
+        }
+        if state.db.blocked_cache.contains_key(&u.id.0) && !privileged {
             return Ok(());
         }
         // Clear AFK when user sends a message
         state.db.afk_cache.remove(&u.id.0);
     }
+    // Maintenance / blacklisted chat / private-bot mode were toggles that
+    // nothing enforced. Owner/sudo always bypass.
+    if !privileged {
+        if state.db.maintenance_mode.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        if state.db.is_blacklisted_chat(msg.chat.id.0) {
+            return Ok(());
+        }
+        if state.config.private_bot_mode
+            && (msg.chat.is_group() || msg.chat.is_supergroup())
+            && !state.db.private_chats_cache_contains(msg.chat.id.0)
+        {
+            return Ok(());
+        }
+    }
 
-    let Some(text) = msg.text() else {
+    // Commands can also be in a media caption (e.g. /play on an audio file).
+    let Some(text) = msg.text().or_else(|| msg.caption()) else {
         return Ok(());
     };
 
-    if let Some((cmd, args)) = parse_command(text) {
+    if let Some((raw_cmd, args, mention)) = parse_command_full(text) {
+        if let Some(mention) = mention {
+            if mention != state.bot_username().to_ascii_lowercase() {
+                return Ok(()); // command addressed to another bot
+            }
+        }
+        // Localized alias -> canonical English command (keeps vplay/force/cplay flags)
+        let cmd = state
+            .i18n
+            .canonical_command(&raw_cmd)
+            .map(|c| c.to_string())
+            .unwrap_or(raw_cmd);
         let resolved_key = state
             .i18n
             .resolve_command_key(&cmd)
@@ -110,7 +179,7 @@ async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Respons
             return Ok(());
         }
         if matches!(cmd.as_str(), "autoplay" | "cautoplay") {
-            play::handle_autoplay(&bot, &msg, &state, &args).await?;
+            play::handle_autoplay(&bot, &msg, &state, &cmd, &args).await?;
             return Ok(());
         }
         if cmd == "playmode" || resolved_key == "PLAYMODE_COMMAND" {
@@ -169,11 +238,40 @@ async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Respons
 }
 
 async fn handle_callback(bot: Bot, q: CallbackQuery, state: Arc<AppState>) -> ResponseResult<()> {
+    if state.db.is_gbanned(q.from.id.0) && !state.config.is_owner(q.from.id.0) {
+        let _ = state
+            .tg_rich
+            .answer_callback(&q.id.0, Some("🚫 You are globally banned."), true)
+            .await;
+        return Ok(());
+    }
+    if state.db.maintenance_mode.load(std::sync::atomic::Ordering::Relaxed)
+        && !state.is_owner_or_sudo(q.from.id.0)
+    {
+        let _ = state
+            .tg_rich
+            .answer_callback(&q.id.0, Some("🛠 Maintenance mode is on."), true)
+            .await;
+        return Ok(());
+    }
     if let Some(ref data) = q.data {
         if data == "close" {
             if let Some(msg) = q.regular_message() {
                 let chat_id = msg.chat.id.0;
                 let msg_id = msg.id.0;
+                let is_np = state
+                    .panels
+                    .active
+                    .get(&chat_id)
+                    .map(|p| p.message_id == msg_id)
+                    .unwrap_or(false);
+                if is_np && !state.can_control_playback(&bot, chat_id, q.from.id.0).await {
+                    let _ = state
+                        .tg_rich
+                        .answer_callback(&q.id.0, Some("🚫 Admins / auth users only"), true)
+                        .await;
+                    return Ok(());
+                }
                 if state
                     .panels
                     .active
@@ -204,6 +302,10 @@ async fn handle_inline_query(
     q: InlineQuery,
     state: Arc<AppState>,
 ) -> ResponseResult<()> {
+    if state.db.is_gbanned(q.from.id.0) && !state.config.is_owner(q.from.id.0) {
+        let _ = bot.answer_inline_query(q.id, Vec::<InlineQueryResult>::new()).await;
+        return Ok(());
+    }
     let query = q.query.trim();
     if query.is_empty() {
         let _ = bot

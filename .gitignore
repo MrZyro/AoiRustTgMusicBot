@@ -5,3 +5,7 @@
 downloads/
 cache/
 .DS_Store
+
+.aoi-binary-stamp
+/aoitgmusicbot
+/aoitgmusicbot.tmp

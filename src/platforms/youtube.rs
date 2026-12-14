@@ -25,7 +25,7 @@ impl YouTubePlatform {
         let http = Client::builder()
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .build()
-            .unwrap_or_else(|_| Client::new());
+            .unwrap_or_else(|_| Client::builder().timeout(std::time::Duration::from_secs(20)).connect_timeout(std::time::Duration::from_secs(10)).build().unwrap_or_else(|_| Client::new()));
         Self {
             api,
             http,
@@ -40,8 +40,9 @@ impl YouTubePlatform {
     }
 
     pub fn extract_video_id(input: &str) -> Option<String> {
+        // watch?v= anywhere in the query (list=...&v=ID also works)
         let re = Regex::new(
-            r"(?:youtube\.com/(?:watch\?v=|shorts/|embed/|live/)|youtu\.be/)([A-Za-z0-9_-]{11})",
+            r"(?:youtube\.com/(?:watch\?[^#]*\bv=|shorts/|embed/|live/|v/)|youtu\.be/)([A-Za-z0-9_-]{11})",
         )
         .unwrap();
         re.captures(input)
@@ -81,6 +82,7 @@ impl YouTubePlatform {
             .header("Accept-Language", "en-US,en;q=0.9")
             .send()
             .await?
+            .error_for_status()?
             .text()
             .await?;
 
@@ -116,6 +118,9 @@ impl YouTubePlatform {
     pub async fn search_and_resolve(&self, query_or_url: &str, video: bool) -> Result<TrackMetadata> {
         let kind = if video { "video" } else { "audio" };
 
+        if query_or_url.contains("youtube.com/playlist") {
+            return Err(anyhow!("YouTube playlist links are not supported yet — send a single video link or song name"));
+        }
         // 1. If URL with known video ID, resolve directly via Aoi Music API (`/api/{audio|video}/{id}`)
         if let Some(vid) = Self::extract_video_id(query_or_url) {
             return self.resolve_by_video_id(&vid, video, None, 0).await;
@@ -158,16 +163,20 @@ impl YouTubePlatform {
                     .map(String::from)
                     .unwrap_or_else(|| format!("https://www.youtube.com/watch?v={vid}"));
                 let stream_url = self.api.stream_url(&url, kind, None).await.ok().flatten();
+                if vid == "unknown" || stream_url.as_deref().map(|u| u.is_empty()).unwrap_or(true) {
+                    warn!("AoiMusic /v1/search gave no playable stream for `{query_or_url}`");
+                } else {
                 return Ok(TrackMetadata {
                     id: vid.clone(),
                     title,
                     duration_secs: dur,
                     duration_label: seconds_to_time(dur),
-                    thumbnail: Some(format!("https://i.ytimg.com/vi/{vid}/hq720.jpg")),
+                    thumbnail: Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")),
                     source_url: url,
                     stream_url,
                     platform: "youtube",
                 });
+                }
             }
         }
 
@@ -204,7 +213,7 @@ impl YouTubePlatform {
                     title,
                     duration_secs: known_dur,
                     duration_label: seconds_to_time(known_dur),
-                    thumbnail: Some(format!("https://i.ytimg.com/vi/{vid}/hq720.jpg")),
+                    thumbnail: Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")),
                     source_url: canonical,
                     stream_url: link.stream_url,
                     platform: "youtube",
@@ -269,7 +278,10 @@ impl YouTubePlatform {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let out = cmd.output().await.map_err(|e| {
+        let out = tokio::time::timeout(std::time::Duration::from_secs(60), cmd.output())
+            .await
+            .map_err(|_| anyhow!("yt-dlp timed out after 60s"))?
+            .map_err(|e| {
             warn!("yt-dlp fallback unavailable: {e}");
             anyhow!("YouTube resolution failed via Aoi Music API and yt-dlp binary is not installed")
         })?;
@@ -287,8 +299,17 @@ impl YouTubePlatform {
             .unwrap_or(&v);
         let id = entry["id"].as_str().unwrap_or("yt").to_string();
         let title = entry["title"].as_str().unwrap_or("Unknown").to_string();
-        let dur = entry["duration"].as_u64().unwrap_or(0);
-        let stream_url = entry["url"].as_str().map(String::from);
+        let dur = entry["duration"]
+            .as_u64()
+            .or_else(|| entry["duration"].as_f64().map(|d| d as u64))
+            .unwrap_or(0);
+        let stream_url = entry["url"]
+            .as_str()
+            .filter(|u| !u.is_empty())
+            .map(String::from);
+        if stream_url.is_none() {
+            return Err(anyhow!("yt-dlp returned no stream URL"));
+        }
         let source_url = entry["webpage_url"]
             .as_str()
             .map(String::from)
@@ -299,7 +320,7 @@ impl YouTubePlatform {
             title,
             duration_secs: dur,
             duration_label: seconds_to_time(dur),
-            thumbnail: Some(format!("https://i.ytimg.com/vi/{id}/hq720.jpg")),
+            thumbnail: Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")),
             source_url,
             stream_url,
             platform: "youtube",

@@ -9,7 +9,7 @@ use crate::utils::rich_msg::{format_lang, pbtn, rich_md, BtnStyle, RichBtn, Rich
 use crate::utils::sysinfo::{collect_snapshot, format_uptime};
 use std::sync::Arc;
 use teloxide::prelude::*;
-use teloxide::types::ChatKind;
+use teloxide::types::{ChatKind, InputFile};
 
 const HELP_COLS: usize = 3;
 const HELP_ROWS_PER_PAGE: usize = 4;
@@ -465,7 +465,7 @@ fn settings_caption(state: &AppState, lang: &str, chat_title: &str, chat_id: i64
 }
 
 pub async fn handle_bot_and_tools_command(
-    _bot: &Bot,
+    bot: &Bot,
     msg: &Message,
     state: &Arc<AppState>,
     cmd: &str,
@@ -699,7 +699,12 @@ pub async fn handle_bot_and_tools_command(
         }
 
         ("queue", _) | ("cqueue", _) | ("player", _) | (_, "QUEUE_COMMAND") => {
-            let tracks = state.queue.list(chat_id);
+            let target_chat = if cmd == "cqueue" {
+                state.db.get_cmode(chat_id).unwrap_or(chat_id)
+            } else {
+                chat_id
+            };
+            let tracks = state.queue.list(target_chat);
             if tracks.is_empty() {
                 let text = rich_md(&state.i18n.get(&lang, "queue_2"));
                 let _ = state
@@ -742,11 +747,8 @@ pub async fn handle_bot_and_tools_command(
                     .send_message(chat_id, &text, None, Some(msg.id.0), true)
                     .await;
             } else {
-                let text = format!(
-                    "{} <b>ʟʏʀɪᴄs</b>\n\nSearching lyrics for <code>{}</code>...",
-                    pe("MUSIC_NOTE"),
-                    escape_html(args.trim())
-                );
+                let query = args.trim().to_string();
+                let text = fetch_lyrics(&query).await;
                 let _ = state
                     .tg_rich
                     .send_message(chat_id, &text, None, Some(msg.id.0), true)
@@ -763,15 +765,53 @@ pub async fn handle_bot_and_tools_command(
                     .send_message(chat_id, &text, None, Some(msg.id.0), true)
                     .await;
             } else {
-                let text = format!(
+                let query = args.trim().to_string();
+                let status = format!(
                     "{} <b>sᴏɴɢ ᴅᴏᴡɴʟᴏᴀᴅ</b>\n\nFetching <code>{}</code>...",
                     pe("DOWNLOAD"),
-                    escape_html(args.trim())
+                    escape_html(&query)
                 );
                 let _ = state
                     .tg_rich
-                    .send_message(chat_id, &text, None, Some(msg.id.0), true)
+                    .send_message(chat_id, &status, None, Some(msg.id.0), true)
                     .await;
+                let result: anyhow::Result<()> = async {
+                    let meta = state.platforms.resolve_any(&query, false).await?;
+                    if meta.duration_secs > state.config.song_download_duration_secs {
+                        anyhow::bail!("song is longer than the download limit");
+                    }
+                    let stream = meta
+                        .stream_url
+                        .clone()
+                        .filter(|u| !u.is_empty())
+                        .ok_or_else(|| anyhow::anyhow!("no stream URL for this song"))?;
+                    let path = state
+                        .media_api
+                        .download_stream_to(&stream, std::path::Path::new("downloads"), &meta.id, false)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let send = bot
+                        .send_audio(msg.chat.id, InputFile::file(&path))
+                        .title(meta.title.clone())
+                        .duration(meta.duration_secs.min(u32::MAX as u64) as u32)
+                        .await;
+                    let _ = tokio::fs::remove_file(&path).await;
+                    send?;
+                    Ok(())
+                }
+                .await;
+                if let Err(e) = result {
+                    let _ = state
+                        .tg_rich
+                        .send_message(
+                            chat_id,
+                            &format!("🚫 Song download failed: {}", escape_html(&e.to_string())),
+                            None,
+                            Some(msg.id.0),
+                            true,
+                        )
+                        .await;
+                }
             }
             Ok(true)
         }
@@ -797,6 +837,14 @@ pub async fn handle_bot_and_tools_command(
         }
 
         ("speedtest", _) | (_, "SPEEDTEST_COMMAND") => {
+            let uid = msg.from.as_ref().map(|u| u.id.0).unwrap_or(0);
+            if !state.is_owner_or_sudo(uid) {
+                let _ = state
+                    .tg_rich
+                    .send_message(chat_id, "🚫 /speedtest is for owner/sudo only.", None, Some(msg.id.0), true)
+                    .await;
+                return Ok(true);
+            }
             let sys = collect_snapshot(state.started_at);
             let text = format!(
                 "{} <b>sᴘᴇᴇᴅᴛᴇsᴛ</b>\n\n\
@@ -827,9 +875,47 @@ pub async fn handle_bot_and_tools_command(
     }
 }
 
+/// Fetch plain lyrics from LRCLIB (free, no key). Returns ready HTML.
+async fn fetch_lyrics(query: &str) -> String {
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return "🚫 Lyrics service unavailable.".into(),
+    };
+    let resp = client
+        .get("https://lrclib.net/api/search")
+        .query(&[("q", query)])
+        .header("User-Agent", "AoiTgMusicBot (https://www.aoinetwork.in)")
+        .send()
+        .await;
+    let items: Vec<serde_json::Value> = match resp {
+        Ok(r) if r.status().is_success() => r.json().await.unwrap_or_default(),
+        _ => return "🚫 Lyrics not found / service unavailable.".into(),
+    };
+    for item in &items {
+        if let Some(lyrics) = item.get("plainLyrics").and_then(|v| v.as_str()) {
+            if !lyrics.trim().is_empty() {
+                let title = item.get("trackName").and_then(|v| v.as_str()).unwrap_or(query);
+                let artist = item.get("artistName").and_then(|v| v.as_str()).unwrap_or("");
+                let body: String = lyrics.chars().take(3500).collect();
+                return format!(
+                    "{} <b>ʟʏʀɪᴄs</b>\n<b>{}</b> — {}\n\n{}",
+                    pe("MUSIC_NOTE"),
+                    escape_html(title),
+                    escape_html(artist),
+                    escape_html(&body)
+                );
+            }
+        }
+    }
+    format!("🚫 No lyrics found for <code>{}</code>.", escape_html(query))
+}
+
 /// Handle all Help, Settings, Language, Stats, and Queue callbacks matching `AoiTgMusicBot-main` 1:1.
 pub async fn handle_tools_callback(
-    _bot: &Bot,
+    bot: &Bot,
     q: &CallbackQuery,
     state: &Arc<AppState>,
     data: &str,
@@ -959,6 +1045,26 @@ pub async fn handle_tools_callback(
             .edit_message(chat_id, msg_id, &text, Some(&kb), None)
             .await;
         let _ = state.tg_rich.answer_callback(&q.id.0, None, false).await;
+        return Ok(true);
+    }
+
+    // Settings-changing callbacks require admin (private chat = own settings).
+    let settings_change = data.starts_with("languages:")
+        || matches!(
+            data,
+            "AUTH" | "MODECHANGE" | "CHANNELMODECHANGE" | "PLAYTYPECHANGE" | "CLEANMODE"
+                | "INSTANTPLAYCHANGE"
+        )
+        || matches!(
+            data,
+            "LOW" | "MEDIUM" | "HIGH" | "STUDIO" | "SD_360p" | "SD_480p" | "HD_720p"
+                | "FHD_1080p" | "QHD_2K" | "UHD_4K"
+        );
+    if settings_change && !is_private && !state.can_moderate(bot, chat_id, uid).await {
+        let _ = state
+            .tg_rich
+            .answer_callback(&q.id.0, Some("🚫 Only group admins can change settings"), true)
+            .await;
         return Ok(true);
     }
 
@@ -1280,7 +1386,12 @@ pub async fn handle_tools_callback(
     // ── Queue callbacks (GetQueued, qdel, queue_back_timer) ──
     if let Some(rest) = data.strip_prefix("GetQueued ") {
         let cplay = rest.split('|').next().unwrap_or("g");
-        let tracks = state.queue.list(chat_id);
+        let target_chat = if cplay == "c" {
+            state.db.get_cmode(chat_id).unwrap_or(chat_id)
+        } else {
+            chat_id
+        };
+        let tracks = state.queue.list(target_chat);
         if tracks.is_empty() {
             let _ = state
                 .tg_rich
@@ -1323,9 +1434,26 @@ pub async fn handle_tools_callback(
 
     if let Some(rest) = data.strip_prefix("qdel ") {
         let mut parts = rest.split('|');
-        let idx = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+        let idx = parts.next().and_then(|s| s.parse::<usize>().ok());
         let cplay = parts.next().unwrap_or("g");
-        if let Some(removed) = state.queue.remove_at(chat_id, idx) {
+        let target_chat = if cplay == "c" {
+            state.db.get_cmode(chat_id).unwrap_or(chat_id)
+        } else {
+            chat_id
+        };
+        if !state.can_control_playback(bot, chat_id, uid).await {
+            let _ = state
+                .tg_rich
+                .answer_callback(&q.id.0, Some("🚫 Admins / auth users only"), true)
+                .await;
+            return Ok(true);
+        }
+        // idx 0 = currently playing; never remove it from queue alone.
+        let removed = match idx {
+            Some(i) if i > 0 => state.queue.remove_at(target_chat, i),
+            _ => None,
+        };
+        if let Some(removed) = removed {
             let _ = state
                 .tg_rich
                 .answer_callback(&q.id.0, Some(&format!("Removed: {}", removed.title)), false)
@@ -1337,7 +1465,7 @@ pub async fn handle_tools_callback(
                 .await;
         }
         let kb = inline::queue_back_markup(&state.i18n, &lang, cplay);
-        let tracks = state.queue.list(chat_id);
+        let tracks = state.queue.list(target_chat);
         let mut lines = vec![format!(
             "{} <b>ǫᴜᴇᴜᴇᴅ ᴛʀᴀᴄᴋs ({})</b>\n",
             pe("QUEUE_LIST"),

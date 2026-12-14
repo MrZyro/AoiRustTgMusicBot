@@ -79,10 +79,18 @@ impl Platforms {
             return self.youtube.search_and_resolve(&query, video).await;
         }
         if self.soundcloud.is_valid(q) {
-            return self.soundcloud.resolve(q).await;
+            let meta = self.soundcloud.resolve(q).await?;
+            return self.youtube.search_and_resolve(&meta.title, video).await;
         }
         if self.radio.is_station_or_stream(q) {
             return self.radio.resolve(q);
+        }
+        if (q.starts_with("http://") || q.starts_with("https://"))
+            && !self.youtube.is_valid(q)
+        {
+            return Err(anyhow::anyhow!(
+                "unsupported link — send a YouTube/Spotify/JioSaavn/SoundCloud link or a song name"
+            ));
         }
         self.youtube.search_and_resolve(q, video).await
     }

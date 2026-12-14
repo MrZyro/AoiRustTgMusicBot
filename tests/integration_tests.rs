@@ -35,13 +35,14 @@ async fn end_to_end_offline_music_pipeline() {
     };
 
     assert_eq!(qm.enqueue(-100999, track.clone(), false).unwrap(), 0);
-    voice.join_call(-100999, 1, track).await.unwrap();
-    assert_eq!(voice.active_voice_chats().len(), 1);
-
-    voice.pause_stream(-100999).await.unwrap();
-    voice.resume_stream(-100999).await.unwrap();
-    voice.mute_stream(-100999, true).await.unwrap();
-    voice.seek_stream(-100999, 45).await.unwrap();
+    // No assistant attached in tests: join MUST fail loudly instead of
+    // faking an active call (this fake success hid the "assistant never
+    // joins VC" bug).
+    assert!(voice.join_call(-100999, 1, track.clone()).await.is_err());
+    assert!(voice.active_voice_chats().is_empty());
+    // Assistant index 0 (the old /play bug) must also not fake success.
+    assert!(voice.join_call(-100999, 0, track).await.is_err());
+    assert!(voice.pause_stream(-100999).await.is_err());
 
     qm.set_loop(-100999, LoopMode::Single(1));
     assert_eq!(qm.advance(-100999).unwrap().id, "dQw4w9WgXcQ");
@@ -49,8 +50,18 @@ async fn end_to_end_offline_music_pipeline() {
     let card = format_now_playing_card("Test Track", "03:32", "Tester", "Audio", None);
     assert!(card.contains("6066500426377732551"));
 
-    voice.stop_stream(-100999).await.unwrap();
+    let _ = voice.stop_stream(-100999).await;
     assert!(voice.active_voice_chats().is_empty());
+
+    // Force-play replaces current instead of replaying it next.
+    let mut t2 = qm.current(-100999).unwrap();
+    t2.id = "force1".into();
+    assert_eq!(qm.enqueue(-100999, t2, true).unwrap(), 0);
+    assert_eq!(qm.list(-100999).len(), 1);
+    assert_eq!(qm.current(-100999).unwrap().id, "force1");
+    // Rollback after failed join removes the head track.
+    assert!(qm.remove_track(-100999, "force1"));
+    assert!(qm.list(-100999).is_empty());
 }
 
 #[tokio::test]

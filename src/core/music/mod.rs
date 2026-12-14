@@ -75,17 +75,33 @@ impl QueueManager {
 
     pub fn enqueue(&self, chat_id: i64, track: QueuedTrack, force_front: bool) -> Result<usize, &'static str> {
         let mut entry = self.chats.entry(chat_id).or_default();
-        if entry.tracks.len() >= MAX_QUEUE_PER_CHAT {
-            return Err("queue limit reached for this chat");
-        }
         if force_front {
+            // Force-play REPLACES the current track. Previously the old
+            // track stayed at position 1 and replayed right after.
+            entry.tracks.pop_front();
             entry.tracks.push_front(track);
             entry.vote_skips.clear();
+            entry.paused = false;
             Ok(0)
         } else {
+            if entry.tracks.len() >= MAX_QUEUE_PER_CHAT {
+                return Err("queue limit reached for this chat");
+            }
             entry.tracks.push_back(track);
             Ok(entry.tracks.len() - 1)
         }
+    }
+
+    /// Remove the first track with this id (rollback after a failed join,
+    /// so a dead track does not poison the queue head forever).
+    pub fn remove_track(&self, chat_id: i64, track_id: &str) -> bool {
+        if let Some(mut entry) = self.chats.get_mut(&chat_id) {
+            if let Some(pos) = entry.tracks.iter().position(|t| t.id == track_id) {
+                entry.tracks.remove(pos);
+                return true;
+            }
+        }
+        false
     }
 
     pub fn current(&self, chat_id: i64) -> Option<QueuedTrack> {
@@ -136,6 +152,7 @@ impl QueueManager {
     pub fn skip_n(&self, chat_id: i64, count: usize) -> Option<QueuedTrack> {
         let mut entry = self.chats.get_mut(&chat_id)?;
         entry.vote_skips.clear();
+        entry.paused = false;
         for _ in 0..count.max(1) {
             entry.tracks.pop_front();
         }
@@ -214,6 +231,9 @@ impl QueueManager {
 
     pub fn tick_position(&self, chat_id: i64, delta_secs: u64) -> Option<QueuedTrack> {
         let mut q = self.chats.get_mut(&chat_id)?;
+        if q.paused {
+            return q.tracks.front().cloned();
+        }
         let track = q.tracks.front_mut()?;
         if track.duration_secs > 0 {
             track.position_secs = (track.position_secs + delta_secs).min(track.duration_secs);
@@ -236,10 +256,15 @@ impl QueueManager {
     }
 
     pub fn vote_skip(&self, chat_id: i64, user_id: u64, required: usize) -> (usize, bool) {
-        let mut entry = self.chats.entry(chat_id).or_default();
+        let Some(mut entry) = self.chats.get_mut(&chat_id) else {
+            return (0, false);
+        };
+        if entry.tracks.is_empty() {
+            return (0, false);
+        }
         entry.vote_skips.insert(user_id);
         let count = entry.vote_skips.len();
-        (count, count >= required)
+        (count, count >= required.max(1))
     }
 
     pub fn clear(&self, chat_id: i64) {

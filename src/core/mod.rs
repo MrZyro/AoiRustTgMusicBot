@@ -66,3 +66,60 @@ impl AppState {
             .unwrap_or_else(|_| "<b>AoiMusic</b>".to_string())
     }
 }
+
+impl AppState {
+    pub fn is_owner_or_sudo(&self, user_id: u64) -> bool {
+        self.config.is_owner(user_id) || self.db.sudoers_cache.contains_key(&user_id)
+    }
+
+    /// Is `user_id` an admin/owner of `chat_id` according to Telegram?
+    pub async fn is_chat_admin(
+        &self,
+        bot: &teloxide::Bot,
+        chat_id: i64,
+        user_id: u64,
+    ) -> bool {
+        use teloxide::prelude::*;
+        use teloxide::types::{ChatId, ChatMemberStatus, UserId};
+        if user_id == 0 {
+            return false;
+        }
+        match bot.get_chat_member(ChatId(chat_id), UserId(user_id)).await {
+            Ok(member) => matches!(
+                member.status(),
+                ChatMemberStatus::Owner | ChatMemberStatus::Administrator
+            ),
+            Err(_) => false,
+        }
+    }
+
+    /// Who may pause/skip/stop/seek/mute: owner, sudo, chat admin, auth
+    /// user, or anyone when the chat enabled non-admin mode.
+    pub async fn can_control_playback(
+        &self,
+        bot: &teloxide::Bot,
+        chat_id: i64,
+        user_id: u64,
+    ) -> bool {
+        if self.is_owner_or_sudo(user_id)
+            || self.db.is_auth_user(chat_id, user_id)
+            || self.db.is_nonadmin_chat(chat_id)
+        {
+            return true;
+        }
+        self.is_chat_admin(bot, chat_id, user_id).await
+    }
+
+    /// Who may moderate (ban/promote/settings): owner, sudo, chat admin.
+    pub async fn can_moderate(
+        &self,
+        bot: &teloxide::Bot,
+        chat_id: i64,
+        user_id: u64,
+    ) -> bool {
+        if self.is_owner_or_sudo(user_id) {
+            return true;
+        }
+        self.is_chat_admin(bot, chat_id, user_id).await
+    }
+}

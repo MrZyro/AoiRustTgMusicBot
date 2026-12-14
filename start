@@ -5,10 +5,13 @@ mkdir -p "$HOME/.local/bin" "$HOME/.local/aoi-libs"
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/cargo/bin:$PATH"
 
 # 0. Fast-path: Run prebuilt binary immediately if present or downloadable from GitHub Releases (2-second boot!)
-if [ -x "./aoitgmusicbot" ]; then
+# Reuse a cached binary only if it was built for this source tree.
+# (An old no-voice binary left in the folder must never shadow new code.)
+SRC_STAMP="$(cat Cargo.toml src/main.rs 2>/dev/null | cksum | awk '{print $1"-"$2}')"
+if [ -x "./aoitgmusicbot" ] && [ "$(cat .aoi-binary-stamp 2>/dev/null || true)" = "$SRC_STAMP" ]; then
   exec ./aoitgmusicbot
 fi
-if [ -x "./target/release/aoitgmusicbot" ]; then
+if [ -x "./target/release/aoitgmusicbot" ] && [ "$(cat .aoi-binary-stamp 2>/dev/null || true)" = "$SRC_STAMP" ]; then
   exec ./target/release/aoitgmusicbot
 fi
 
@@ -26,9 +29,9 @@ if [ -z "$REPO_SLUG" ]; then
     REPO_SLUG="$RAW_REPO"
   fi
 fi
-if [ -z "$REPO_SLUG" ]; then
-  REPO_SLUG="MrZyro/AoiRustTgMusicBot"
-fi
+# No hardcoded fallback repo: downloading+executing a stranger's binary with
+# your bot token / string sessions in env is a supply-chain hole. Set
+# GITHUB_REPO=owner/repo (your own fork) to enable prebuilt downloads.
 
 SLOT_TOK_VAR="GITHUB_TOKEN_${MALL_SLOT:-}"
 GH_TOKEN="${!SLOT_TOK_VAR:-${GITHUB_TOKEN:-}}"
@@ -38,6 +41,7 @@ if [ -n "${PREBUILT_BINARY_URL:-}" ] && command -v curl >/dev/null 2>&1; then
   if curl -fL --silent --show-error --max-time 45 "$PREBUILT_BINARY_URL" -o ./aoitgmusicbot.tmp && [ -s ./aoitgmusicbot.tmp ]; then
     chmod +x ./aoitgmusicbot.tmp
     mv ./aoitgmusicbot.tmp ./aoitgmusicbot
+    echo "$SRC_STAMP" > .aoi-binary-stamp
     echo "[start] Prebuilt binary ready — starting immediately!"
     exec ./aoitgmusicbot
   fi
@@ -46,8 +50,21 @@ elif [ -n "$REPO_SLUG" ] && command -v curl >/dev/null 2>&1; then
   DIRECT_URL="https://github.com/${REPO_SLUG}/releases/latest/download/aoitgmusicbot-linux-x86_64"
   echo "[start] Checking prebuilt release for ${REPO_SLUG}..."
   if curl -fL --silent --max-time 30 "$DIRECT_URL" -o ./aoitgmusicbot.tmp && [ -s ./aoitgmusicbot.tmp ]; then
+    # Verify SHA256 when the release publishes one; mismatch = discard.
+    if curl -fsL --silent --max-time 15 "${DIRECT_URL}.sha256" -o ./aoitgmusicbot.sha256 2>/dev/null && [ -s ./aoitgmusicbot.sha256 ]; then
+      EXPECTED="$(awk '{print $1}' ./aoitgmusicbot.sha256)"
+      ACTUAL="$(sha256sum ./aoitgmusicbot.tmp 2>/dev/null | awk '{print $1}')"
+      if [ -n "$EXPECTED" ] && [ -n "$ACTUAL" ] && [ "$EXPECTED" != "$ACTUAL" ]; then
+        echo "[start] ⚠️ Prebuilt binary checksum MISMATCH — discarding download."
+        rm -f ./aoitgmusicbot.tmp ./aoitgmusicbot.sha256
+      fi
+    fi
+    rm -f ./aoitgmusicbot.sha256
+  fi
+  if [ -s ./aoitgmusicbot.tmp ]; then
     chmod +x ./aoitgmusicbot.tmp
     mv ./aoitgmusicbot.tmp ./aoitgmusicbot
+    echo "$SRC_STAMP" > .aoi-binary-stamp
     echo "[start] Prebuilt binary downloaded — starting immediately!"
     exec ./aoitgmusicbot
   fi
@@ -67,6 +84,7 @@ elif [ -n "$REPO_SLUG" ] && command -v curl >/dev/null 2>&1; then
         "$ASSET_URL" -o ./aoitgmusicbot.tmp && [ -s ./aoitgmusicbot.tmp ]; then
         chmod +x ./aoitgmusicbot.tmp
         mv ./aoitgmusicbot.tmp ./aoitgmusicbot
+        echo "$SRC_STAMP" > .aoi-binary-stamp
         echo "[start] Prebuilt private release downloaded — starting immediately!"
         exec ./aoitgmusicbot
       fi
@@ -184,6 +202,7 @@ fi
 
 # 6. Build release binary (2 parallel jobs balances speed & 1 GB RAM limit)
 echo "[start] Building aoitgmusicbot (release)..."
-CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo build --release
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo build --release --features voice-native
 
+echo "$SRC_STAMP" > .aoi-binary-stamp
 exec ./target/release/aoitgmusicbot

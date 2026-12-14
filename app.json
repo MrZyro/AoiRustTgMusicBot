@@ -2,7 +2,14 @@
   "name": "AoiMusic (Rust)",
   "description": "100% Rust Telegram Voice Chat Music, Video Streaming & Group Management Bot powered by Teloxide, Ferogram, TgCalls, and MongoDB.",
   "logo": "https://te.legra.ph/file/7d9c0fec898bbee09ba95.jpg",
-  "keywords": ["rust", "telegram", "music-bot", "teloxide", "tgcalls", "mongodb"],
+  "keywords": [
+    "rust",
+    "telegram",
+    "music-bot",
+    "teloxide",
+    "tgcalls",
+    "mongodb"
+  ],
   "env": {
     "API_ID": {
       "description": "Get this value from https://my.telegram.org",
@@ -30,6 +37,15 @@
     },
     "LOGGER_ID": {
       "description": "Log Group ID (bot and assistant must be admins)",
+      "required": true
+    },
+    "MEDIA_API_URL": {
+      "description": "Aoi Music API base URL",
+      "value": "https://www.aoinetwork.in",
+      "required": false
+    },
+    "MEDIA_API_KEY": {
+      "description": "Aoi Music API key (aoi_music_...) from aoinetwork.in dashboard",
       "required": true
     }
   },

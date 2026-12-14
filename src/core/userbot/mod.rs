@@ -8,7 +8,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use dashmap::DashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 use std::sync::Arc;
 use thiserror::Error;
 use tracing::{info, warn};
@@ -97,8 +98,13 @@ pub fn decode_pyrogram_session(session_str: &str) -> Result<DecodedPyrogramSessi
 pub struct AssistantInstance {
     pub index: usize,
     pub session: Option<DecodedPyrogramSession>,
+    /// True ONLY after MTProto connect + authorization check succeed.
+    /// (Previously true right after decoding, so a dead/revoked session
+    /// looked healthy and every /play failed silently in the VC join.)
     pub healthy: AtomicBool,
     pub active_calls: AtomicUsize,
+    /// Real Telegram user id, confirmed via get_me() after connecting.
+    pub user_id: AtomicU64,
 }
 
 /// Manages multiple Telegram assistant userbots, sticky chat assignment, and automatic failover.
@@ -109,6 +115,8 @@ pub struct AssistantManager {
     next_rr: Arc<AtomicUsize>,
     #[cfg(feature = "mtproto")]
     clients: Arc<DashMap<usize, ferogram::Client>>,
+    #[cfg(feature = "mtproto")]
+    shutdowns: Arc<DashMap<usize, ferogram::ShutdownToken>>,
 }
 
 impl AssistantManager {
@@ -122,11 +130,17 @@ impl AssistantManager {
                         "Decoded Assistant #{idx}: DC {} | user_id={} | test_mode={}",
                         decoded.dc_id, decoded.user_id, decoded.test_mode
                     );
+                    let uid = decoded.user_id;
+                    let is_bot = decoded.is_bot;
+                    if is_bot {
+                        warn!("Assistant #{idx} session belongs to a BOT account — bots cannot stream in voice chats, use a user account session");
+                    }
                     list.push(Arc::new(AssistantInstance {
                         index: idx,
                         session: Some(decoded),
-                        healthy: AtomicBool::new(true),
+                        healthy: AtomicBool::new(false),
                         active_calls: AtomicUsize::new(0),
+                        user_id: AtomicU64::new(uid),
                     }));
                 }
                 Err(e) => {
@@ -136,6 +150,7 @@ impl AssistantManager {
                         session: None,
                         healthy: AtomicBool::new(false),
                         active_calls: AtomicUsize::new(0),
+                        user_id: AtomicU64::new(0),
                     }));
                 }
             }
@@ -147,6 +162,8 @@ impl AssistantManager {
             next_rr: Arc::new(AtomicUsize::new(0)),
             #[cfg(feature = "mtproto")]
             clients: Arc::new(DashMap::new()),
+            #[cfg(feature = "mtproto")]
+            shutdowns: Arc::new(DashMap::new()),
         }
     }
 
@@ -184,23 +201,53 @@ impl AssistantManager {
             };
             let _ = ferogram::SessionBackend::save(backend.as_ref(), &persisted);
 
+            if decoded.is_bot {
+                inst.healthy.store(false, Ordering::SeqCst);
+                continue;
+            }
             let effective_api_id = if api_id > 0 { api_id } else { decoded.api_id };
-            match ferogram::Client::builder()
+            // Hard timeouts: one dead session must not hang startup forever.
+            let connect_fut = ferogram::Client::builder()
                 .api_id(effective_api_id as i32)
                 .api_hash(api_hash)
                 .session_backend(backend)
-                .connect()
-                .await
-            {
-                Ok((client, _shutdown)) => {
-                    info!(
-                        "Assistant #{} connected to Telegram MTProto (DC {}, user_id={})",
-                        inst.index, decoded.dc_id, decoded.user_id
-                    );
-                    self.clients.insert(inst.index, client);
+                .connect();
+            match tokio::time::timeout(Duration::from_secs(30), connect_fut).await {
+                Ok(Ok((client, shutdown))) => {
+                    // Connecting a socket is NOT authorization. A revoked /
+                    // expired string session connects fine and then fails
+                    // every VC join — verify with get_me() before marking
+                    // this assistant healthy.
+                    match tokio::time::timeout(Duration::from_secs(15), client.get_me()).await {
+                        Ok(Ok(me)) => {
+                            let real_id = me.id.max(0) as u64;
+                            if real_id != 0 {
+                                inst.user_id.store(real_id, Ordering::SeqCst);
+                            }
+                            info!(
+                                "Assistant #{} authorized on Telegram MTProto (DC {}, user_id={})",
+                                inst.index, decoded.dc_id, inst.user_id.load(Ordering::Relaxed)
+                            );
+                            self.shutdowns.insert(inst.index, shutdown);
+                            self.clients.insert(inst.index, client);
+                            inst.healthy.store(true, Ordering::SeqCst);
+                        }
+                        Ok(Err(e)) => {
+                            warn!("Assistant #{} session NOT authorized ({e}) — string session is revoked/expired, generate a new one", inst.index);
+                            inst.healthy.store(false, Ordering::SeqCst);
+                        }
+                        Err(_) => {
+                            warn!("Assistant #{} authorization check timed out", inst.index);
+                            inst.healthy.store(false, Ordering::SeqCst);
+                        }
+                    }
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     warn!("Assistant #{} MTProto connect failed: {e}", inst.index);
+                    inst.healthy.store(false, Ordering::SeqCst);
+                }
+                Err(_) => {
+                    warn!("Assistant #{} MTProto connect timed out after 30s", inst.index);
                     inst.healthy.store(false, Ordering::SeqCst);
                 }
             }
@@ -218,6 +265,10 @@ impl AssistantManager {
     }
 
     pub fn count(&self) -> usize {
+        self.assistants.len()
+    }
+
+    pub fn total_count(&self) -> usize {
         self.assistants.len()
     }
 
@@ -251,6 +302,71 @@ impl AssistantManager {
             }
         }
         None
+    }
+
+    /// Is this assistant actually connected to MTProto right now?
+    pub fn is_connected(&self, index: usize) -> bool {
+        #[cfg(feature = "mtproto")]
+        {
+            self.clients.contains_key(&index)
+        }
+        #[cfg(not(feature = "mtproto"))]
+        {
+            let _ = index;
+            false
+        }
+    }
+
+    /// Telegram user id of an assistant (0 if unknown).
+    pub fn assistant_user_id(&self, index: usize) -> u64 {
+        self.assistants
+            .iter()
+            .find(|a| a.index == index)
+            .map(|a| a.user_id.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    pub fn get_instance(&self, index: usize) -> Option<Arc<AssistantInstance>> {
+        self.assistants.iter().find(|a| a.index == index).cloned()
+    }
+
+    /// Make the assistant join a group via an invite link exported by the bot.
+    /// This step was completely missing: the assistant was never added to the
+    /// group, so the voice-chat join always failed for new groups.
+    pub async fn join_group_via_invite(
+        &self,
+        index: usize,
+        invite_link: &str,
+    ) -> anyhow::Result<()> {
+        #[cfg(feature = "mtproto")]
+        {
+            let client = self.get_client(index).ok_or_else(|| {
+                anyhow::anyhow!("Assistant #{index} is not connected to Telegram MTProto")
+            })?;
+            match tokio::time::timeout(Duration::from_secs(30), client.join_link(invite_link)).await {
+                Ok(Ok(Some(_))) => Ok(()),
+                Ok(Ok(None)) => Err(anyhow::anyhow!(
+                    "assistant join needs a WebView/approval flow (join-request group?) — add the assistant manually"
+                )),
+                Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    // Already a member is success for our purposes.
+                    if msg.contains("USER_ALREADY_PARTICIPANT") || msg.contains("already") {
+                        Ok(())
+                    } else {
+                        Err(anyhow::anyhow!("assistant could not join group: {msg}"))
+                    }
+                }
+                Err(_) => Err(anyhow::anyhow!("assistant group join timed out")),
+            }
+        }
+        #[cfg(not(feature = "mtproto"))]
+        {
+            let _ = (index, invite_link);
+            Err(anyhow::anyhow!(
+                "built without voice support (--features voice-native); assistant cannot join"
+            ))
+        }
     }
 
     pub fn mark_unhealthy(&self, index: usize) {
@@ -293,6 +409,11 @@ mod tests {
         assert!(!format!("{dec:?}").contains("171"));
 
         let mgr = AssistantManager::from_sessions(&[s1, s2]);
+        // Decoded != connected: nothing is healthy until connect_all verifies.
+        assert_eq!(mgr.healthy_count(), 0);
+        assert!(mgr.assign_for_chat(-1001).is_none());
+        mgr.mark_healthy(1);
+        mgr.mark_healthy(2);
         assert_eq!(mgr.healthy_count(), 2);
         let a1 = mgr.assign_for_chat(-1001).unwrap();
         assert_eq!(a1.index, 1);

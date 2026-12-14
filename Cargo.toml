@@ -7,7 +7,9 @@ license = "MIT"
 readme = "README.md"
 
 [features]
-default = []
+default = ["voice-native"]
+# Voice chat is ON by default: a build without it can never join a VC.
+# Use --no-default-features only for offline unit-test builds.
 # Enables native Ferogram MTProto userbot transport
 mtproto = ["dep:ferogram", "dep:ferogram-session"]
 # Enables native Telegram WebRTC group-call streaming via TgCalls / NTgCalls

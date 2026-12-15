@@ -211,6 +211,9 @@ impl AssistantManager {
                 .api_id(effective_api_id as i32)
                 .api_hash(api_hash)
                 .session_backend(backend)
+                // Drain task (below) consumes instantly, so the default
+                // 2048-slot update queue is wasted RAM per assistant.
+                .update_queue_capacity(256)
                 .connect();
             match tokio::time::timeout(Duration::from_secs(30), connect_fut).await {
                 Ok(Ok((client, shutdown))) => {
@@ -229,6 +232,31 @@ impl AssistantManager {
                                 inst.index, decoded.dc_id, inst.user_id.load(Ordering::Relaxed)
                             );
                             self.shutdowns.insert(inst.index, shutdown);
+                            // BACKPRESSURE fix: ferogram queues every MTProto
+                            // update (all messages/typing/VC events in every
+                            // group the assistant sits in) into a bounded
+                            // channel. With no consumer it fills up and then
+                            // drops + warns on every update forever
+                            // ("update channel is full; dropping update").
+                            // No feature consumes assistant updates yet (bot
+                            // commands come via teloxide, voice events via
+                            // tgcalls), so drain and discard. This task is
+                            // the ONE allowed stream_updates() consumer per
+                            // client — a future real handler must replace
+                            // this loop, not add a second consumer. The
+                            // stream ends (None) on disconnect, so no
+                            // separate cancellation is needed.
+                            let drain_client = client.clone();
+                            let drain_index = inst.index;
+                            tokio::spawn(async move {
+                                let mut stream = drain_client.stream_updates();
+                                while stream.next().await.is_some() {
+                                    // Discard: see comment above.
+                                }
+                                info!(
+                                    "Assistant #{drain_index} update drain ended (disconnected)"
+                                );
+                            });
                             self.clients.insert(inst.index, client);
                             inst.healthy.store(true, Ordering::SeqCst);
                         }

@@ -36,15 +36,33 @@ pub async fn handle_admin_music_command(
     // even /auth themselves into permanent playback control.
     let uid = msg.from.as_ref().map(|u| u.id.0).unwrap_or(0);
     let base_cmd = cmd.trim_start_matches('c');
-    let allowed = match base_cmd {
-        "voteskip" | "authusers" => true,
-        "auth" | "unauth" => state.can_moderate(bot, target_chat, uid).await,
-        _ => state.can_control_playback(bot, target_chat, uid).await,
+    // /activevoice etc. are sudo-only in Python even though they live in
+    // this handler; /reboot needs a chat admin (Python: can_manage_video_chats).
+    // Exact cmd match: there is no /creboot.
+    let sudo_only = matches!(
+        cmd,
+        "activevoice" | "activevc" | "activevideo" | "activevd" | "ac"
+    );
+    let allowed = match cmd {
+        "activevoice" | "activevc" | "activevideo" | "activevd" | "ac" => {
+            state.is_owner_or_sudo(uid)
+        }
+        "reboot" => state.can_moderate(bot, chat_id, uid).await,
+        _ => match base_cmd {
+            "voteskip" | "authusers" => true,
+            "auth" | "unauth" => state.can_moderate(bot, target_chat, uid).await,
+            _ => state.can_control_playback(bot, target_chat, uid).await,
+        },
     };
     if !allowed {
+        let text = if sudo_only {
+            "🚫 Ye command sirf sudo/owner ke liye hai."
+        } else {
+            "🚫 Only admins / auth users can control playback."
+        };
         let _ = state
             .tg_rich
-            .send_message(chat_id, "🚫 Only admins / auth users can control playback.", None, Some(msg.id.0), true)
+            .send_message(chat_id, text, None, Some(msg.id.0), true)
             .await;
         return Ok(());
     }
@@ -363,6 +381,81 @@ pub async fn handle_admin_music_command(
                     "{} <b>ᴀᴜᴛʜ ᴜsᴇʀs</b>\n\n{}",
                     pe("SHIELD_ADMIN"),
                     users.join("\n")
+                )
+            };
+            let _ = state
+                .tg_rich
+                .send_message(chat_id, &text, None, Some(msg.id.0), true)
+                .await;
+        }
+        // Chat-level reboot (Python sudo/heroku.py): stop this chat's
+        // stream, clear its queue and make the assistant leave, so the
+        // next /play rejoins fresh. Does NOT restart the process.
+        // Linked channel (channelplay) is rebooted too, like Python.
+        "reboot" if cmd == "reboot" => {
+            let mut targets = vec![chat_id];
+            if let Some(linked) = state.db.get_cmode(chat_id) {
+                if linked != chat_id {
+                    targets.push(linked);
+                }
+            }
+            for target in &targets {
+                state.queue.clear(*target);
+                let _ = state.voice.stop_stream(*target).await;
+                if let Some((_, old)) = state.panels.active.remove(target) {
+                    let _ = state.tg_rich.delete_message(*target, old.message_id).await;
+                }
+            }
+            let text = format!(
+                "{} <b>ʀᴇʙᴏᴏᴛᴇᴅ</b> — stream stopped, queue cleared, assistant left the voice chat. Next /play will rejoin fresh. — {}",
+                pe("CHECK_CIRCLE"),
+                escape_html(&user_name)
+            );
+            let _ = state
+                .tg_rich
+                .send_message(chat_id, &text, None, Some(msg.id.0), true)
+                .await;
+        }
+        "activevoice" | "activevc" | "activevideo" | "activevd" | "ac" => {
+            let video_only = matches!(cmd, "activevideo" | "activevd" | "ac");
+            let mut calls = if video_only {
+                state.voice.active_video_chats()
+            } else {
+                state.voice.active_voice_chats()
+            };
+            calls.sort_by_key(|c| c.chat_id);
+            let title = if video_only {
+                "ᴀᴄᴛɪᴠᴇ ᴠɪᴅᴇᴏ ᴄʜᴀᴛs"
+            } else {
+                "ᴀᴄᴛɪᴠᴇ ᴠᴏɪᴄᴇ ᴄʜᴀᴛs"
+            };
+            let text = if calls.is_empty() {
+                format!("{} <b>{title}</b>\n\nNo active {} chats right now.", pe("SHIELD_ADMIN"), if video_only { "video" } else { "voice" })
+            } else {
+                let total = calls.len();
+                let lines: Vec<String> = calls
+                    .iter()
+                    .take(50)
+                    .map(|c| {
+                        format!(
+                            "• <code>{}</code> — {} (assistant #{}, {:?}{})",
+                            c.chat_id,
+                            escape_html(&c.current_track.title),
+                            c.assistant_index,
+                            c.status,
+                            if c.is_video { ", video" } else { "" }
+                        )
+                    })
+                    .collect();
+                let more = if total > 50 {
+                    format!("\n…aur {} more.", total - 50)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{} <b>{title}</b> ({total})\n\n{}{more}",
+                    pe("SHIELD_ADMIN"),
+                    lines.join("\n")
                 )
             };
             let _ = state

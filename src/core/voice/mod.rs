@@ -16,6 +16,7 @@ use anyhow::{anyhow, Result};
 use dashmap::DashMap;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 #[allow(unused_imports)]
 use std::time::{Duration, Instant};
@@ -52,6 +53,12 @@ pub struct VoiceEngine {
     bot: Arc<OnceLock<Bot>>,
     platforms: Arc<OnceLock<Platforms>>,
     autoplay_fn: Arc<OnceLock<Arc<dyn Fn(i64) -> bool + Send + Sync>>>,
+    /// Global /autoend toggle. `autoend_fn` (wired from main with the DB
+    /// setting, so it survives restarts) wins when attached; the atomic is
+    /// what the /autoend command flips for immediate effect.
+    autoend_fn: Arc<OnceLock<Arc<dyn Fn() -> bool + Send + Sync>>>,
+    autoend_flag: Arc<AtomicBool>,
+    autoending: Arc<DashMap<i64, ()>>,
     advancing: Arc<DashMap<i64, ()>>,
     #[cfg(feature = "voice-native")]
     tgcalls_by_assistant: Arc<DashMap<usize, Arc<tgcalls::Calls>>>,
@@ -99,6 +106,94 @@ impl VoiceEngine {
 
     pub fn attach_bot(&self, bot: Bot) {
         let _ = self.bot.set(bot);
+    }
+
+    /// Wire the persisted global autoend setting (DB `autoend`, chat 0).
+    /// Coordinator/main: `voice.attach_autoend_fn(Arc::new(move || db.setting_bool(0, "autoend", false)))`
+    /// with a cloned Database handle. Without this, /autoend still works
+    /// for the running process via `set_autoend`, just not across restarts.
+    pub fn attach_autoend_fn(&self, f: Arc<dyn Fn() -> bool + Send + Sync>) {
+        let _ = self.autoend_fn.set(f);
+    }
+
+    pub fn set_autoend(&self, on: bool) {
+        self.autoend_flag.store(on, Ordering::Relaxed);
+    }
+
+    pub fn is_autoend(&self) -> bool {
+        match self.autoend_fn.get() {
+            Some(f) => f(),
+            None => self.autoend_flag.load(Ordering::Relaxed),
+        }
+    }
+
+    /// VC participant count via tgcalls, `None` when unknown (no voice
+    /// build, assistant not connected, query failed/timed out, or an
+    /// empty list — the assistant itself should always be in it, so 0
+    /// means "not loaded yet", not "alone"). Callers must fail open on
+    /// `None`: never kill a stream on unknown listener state.
+    pub async fn participant_count(&self, chat_id: i64) -> Option<usize> {
+        #[cfg(feature = "voice-native")]
+        {
+            let assistant_index = self.active_calls.get(&chat_id)?.assistant_index;
+            let calls = self.get_or_init_calls(assistant_index).ok()?;
+            let participants = tokio::time::timeout(
+                Duration::from_secs(5),
+                calls.get_participants(chat_id),
+            )
+            .await
+            .ok()?
+            .ok()?;
+            if participants.is_empty() {
+                None
+            } else {
+                Some(participants.len())
+            }
+        }
+        #[cfg(not(feature = "voice-native"))]
+        {
+            let _ = chat_id;
+            None
+        }
+    }
+
+    /// Autoend enforcement: if /autoend is ON and the assistant is the
+    /// only participant left in the VC, clear the queue and leave —
+    /// even if more tracks are queued. Returns true when it ended the
+    /// session. Called on track finish and on participant-left events.
+    pub async fn maybe_autoend(&self, chat_id: i64) -> bool {
+        if !self.is_autoend() || !self.active_calls.contains_key(&chat_id) {
+            return false;
+        }
+        // Dedupe: track-finish + participant-left can race here.
+        if self.autoending.insert(chat_id, ()).is_some() {
+            return false;
+        }
+        let alone = matches!(self.participant_count(chat_id).await, Some(1));
+        if !alone {
+            self.autoending.remove(&chat_id);
+            return false;
+        }
+        info!("Autoend: assistant alone in VC {chat_id}, leaving");
+        if let Some(q) = self.queue.get() {
+            q.clear(chat_id);
+        }
+        let _ = self.stop_stream(chat_id).await;
+        if let Some(bot) = self.bot.get() {
+            let _ = bot
+                .send_message(
+                    ChatId(chat_id),
+                    format!(
+                        "{} <b>{}</b>\n<blockquote>◈ Auto-end: no listeners left in the voice chat, so I left.</blockquote>",
+                        pe("STOP"),
+                        to_small_caps("STREAM ENDED")
+                    ),
+                )
+                .parse_mode(ParseMode::Html)
+                .await;
+        }
+        self.autoending.remove(&chat_id);
+        true
     }
 
     async fn resolve_playable_source(&self, chat_id: i64, track: &mut QueuedTrack) -> Result<String> {
@@ -194,6 +289,19 @@ impl VoiceEngine {
                         info!("StreamEnded in chat {chat_id} (assistant #{assistant_index})");
                         engine.handle_track_finished(chat_id).await;
                     }
+                    tgcalls::Event::Group(tgcalls::GroupEvent::ParticipantUpdate {
+                        action: tgcalls::ParticipantAction::Left,
+                        is_self: false,
+                        ..
+                    }) => {
+                        // Autoend: last listener may have just left.
+                        // Spawned so a slow participant query never blocks
+                        // this assistant's other voice events.
+                        let engine = engine.clone();
+                        tokio::spawn(async move {
+                            engine.maybe_autoend(chat_id).await;
+                        });
+                    }
                     tgcalls::Event::Group(
                         tgcalls::GroupEvent::Left | tgcalls::GroupEvent::Ended,
                     ) => {
@@ -218,6 +326,16 @@ impl VoiceEngine {
             .active_calls
             .get(&chat_id)
             .map(|c| c.current_track.clone());
+        // Autoend: queue may still have tracks, but if nobody is
+        // listening anymore the assistant leaves instead of advancing.
+        // (Queue-empty already leaves below regardless of autoend.)
+        if self.maybe_autoend(chat_id).await {
+            if let Some(prev) = &finished {
+                Self::cleanup_local_file(prev);
+            }
+            self.advancing.remove(&chat_id);
+            return;
+        }
         let mut next = self.queue.get().and_then(|q| q.advance(chat_id));
 
         // Autoplay: queue a similar track when the queue runs dry.

@@ -81,6 +81,10 @@ async fn main() -> Result<()> {
     let voice = VoiceEngine::new();
     let queue = QueueManager::new();
     let db_for_autoplay = db.clone();
+    let db_for_autoend = db.clone();
+    voice.attach_autoend_fn(std::sync::Arc::new(move || {
+        db_for_autoend.setting_bool(0, "autoend", false)
+    }));
     voice.attach_runtime(
         assistants.clone(),
         media_api.clone(),

@@ -1,5 +1,6 @@
 pub mod i18n;
 pub mod inline;
+pub mod logbuf;
 pub mod permissions;
 pub mod premium_emoji;
 pub mod rich_msg;

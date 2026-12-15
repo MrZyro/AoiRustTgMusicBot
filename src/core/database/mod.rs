@@ -107,6 +107,12 @@ pub struct Database {
     pub filters_cache: std::sync::Arc<DashMap<(i64, String), String>>,
     pub approved_cache: std::sync::Arc<DashMap<i64, HashSet<u64>>>,
     pub blacklist_words_cache: std::sync::Arc<DashMap<i64, HashSet<String>>>,
+    /// Generic per-chat (chat_id=0 = global) string settings, persisted to
+    /// the existing `mgmt_settings` collection as {chat_id, key, value}.
+    pub settings_cache: std::sync::Arc<DashMap<(i64, String), String>>,
+    /// Runtime config vars set via /set_var (persisted in mgmt_settings
+    /// under chat_id=0, key="var:<NAME>").
+    pub vars_cache: std::sync::Arc<DashMap<String, String>>,
 }
 
 impl Database {
@@ -160,6 +166,8 @@ impl Database {
             filters_cache: Default::default(),
             approved_cache: Default::default(),
             blacklist_words_cache: Default::default(),
+            settings_cache: Default::default(),
+            vars_cache: Default::default(),
         }
     }
 
@@ -888,6 +896,36 @@ impl Database {
                 }
             }
         }
+
+        for d in docs(self, collections::MGMT_SETTINGS).await {
+            if let (Some(c), Ok(k), Ok(v)) = (as_i64(d.get("chat_id")), d.get_str("key"), d.get_str("value")) {
+                self.settings_cache.insert((c, k.to_string()), v.to_string());
+                if c == 0 {
+                    if let Some(name) = k.strip_prefix("var:") {
+                        self.vars_cache.insert(name.to_string(), v.to_string());
+                    }
+                }
+            }
+        }
+        for d in docs(self, collections::MGMT_APPROVE).await {
+            if let (Some(c), Some(u)) = (as_i64(d.get("chat_id")), as_i64(d.get("user_id"))) {
+                if u > 0 && d.get_bool("approved").unwrap_or(true) {
+                    self.approved_cache.entry(c).or_default().insert(u as u64);
+                }
+            }
+        }
+        for d in docs(self, collections::MGMT_BLACKLISTS).await {
+            if let Some(c) = as_i64(d.get("chat_id")) {
+                if let Ok(arr) = d.get_array("words") {
+                    let set: HashSet<String> = arr.iter().filter_map(|v| v.as_str().map(|s| s.to_ascii_lowercase())).collect();
+                    if !set.is_empty() { self.blacklist_words_cache.insert(c, set); }
+                }
+            }
+        }
+        // Maintenance flag persists across restarts (global setting).
+        if self.setting_bool(0, "maintenance", false) {
+            self.maintenance_mode.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         tracing::info!(
             "DB caches loaded: {} sudoers, {} gbanned, {} auth chats, {} autoplay chats",
             self.sudoers_cache.len(),
@@ -895,6 +933,202 @@ impl Database {
             self.auth_users_cache.len(),
             self.autoplay_cache.len()
         );
+    }
+
+
+    // ── Generic per-chat settings KV (mgmt_settings) ─────────────────────
+    pub fn get_setting(&self, chat_id: i64, key: &str) -> Option<String> {
+        self.settings_cache.get(&(chat_id, key.to_string())).map(|v| v.clone())
+    }
+    pub fn setting_bool(&self, chat_id: i64, key: &str, default: bool) -> bool {
+        match self.get_setting(chat_id, key).as_deref() {
+            Some("1") | Some("true") | Some("on") | Some("yes") => true,
+            Some("0") | Some("false") | Some("off") | Some("no") => false,
+            _ => default,
+        }
+    }
+    pub fn setting_i64(&self, chat_id: i64, key: &str, default: i64) -> i64 {
+        self.get_setting(chat_id, key).and_then(|v| v.parse().ok()).unwrap_or(default)
+    }
+    pub fn set_setting(&self, chat_id: i64, key: &str, value: &str) {
+        self.settings_cache.insert((chat_id, key.to_string()), value.to_string());
+        self.persist(collections::MGMT_SETTINGS,
+            doc! { "chat_id": chat_id, "key": key },
+            doc! { "chat_id": chat_id, "key": key, "value": value });
+    }
+    pub fn del_setting(&self, chat_id: i64, key: &str) {
+        self.settings_cache.remove(&(chat_id, key.to_string()));
+        if self.db.is_some() {
+            let db = self.clone(); let key = key.to_string();
+            tokio::spawn(async move {
+                if let Some(col) = db.collection(collections::MGMT_SETTINGS) {
+                    let _ = col.delete_one(doc! { "chat_id": chat_id, "key": key }).await;
+                }
+            });
+        }
+    }
+    pub fn chat_settings(&self, chat_id: i64) -> Vec<(String, String)> {
+        self.settings_cache.iter().filter(|e| e.key().0 == chat_id)
+            .map(|e| (e.key().1.clone(), e.value().clone())).collect()
+    }
+    pub fn get_var(&self, name: &str) -> Option<String> {
+        self.vars_cache.get(&name.to_ascii_uppercase()).map(|v| v.clone())
+    }
+    pub fn set_var(&self, name: &str, value: &str) {
+        let name = name.to_ascii_uppercase();
+        self.vars_cache.insert(name.clone(), value.to_string());
+        self.set_setting(0, &format!("var:{name}"), value);
+    }
+    pub fn del_var(&self, name: &str) -> bool {
+        let name = name.to_ascii_uppercase();
+        let had = self.vars_cache.remove(&name).is_some();
+        self.del_setting(0, &format!("var:{name}"));
+        had
+    }
+
+    // ── Notes / filters / approved / blacklist-words / playlist helpers ──
+    pub fn list_notes(&self, chat_id: i64) -> Vec<String> {
+        let mut v: Vec<String> = self.notes_cache.iter()
+            .filter(|e| e.key().0 == chat_id).map(|e| e.key().1.clone()).collect();
+        v.sort(); v
+    }
+    pub fn get_note(&self, chat_id: i64, name: &str) -> Option<String> {
+        self.notes_cache.get(&(chat_id, name.to_ascii_lowercase())).map(|v| v.clone())
+    }
+    pub async fn delete_note(&self, chat_id: i64, name: &str) -> bool {
+        let key = name.to_ascii_lowercase();
+        let had = self.notes_cache.remove(&(chat_id, key.clone())).is_some();
+        if let Some(col) = self.collection(collections::MGMT_NOTES) {
+            let _ = col.delete_one(doc! { "chat_id": chat_id, "name": &key }).await;
+        }
+        had
+    }
+    pub async fn clear_notes(&self, chat_id: i64) -> usize {
+        let names = self.list_notes(chat_id);
+        for n in &names { self.delete_note(chat_id, n).await; }
+        names.len()
+    }
+    pub fn list_filters(&self, chat_id: i64) -> Vec<String> {
+        let mut v: Vec<String> = self.filters_cache.iter()
+            .filter(|e| e.key().0 == chat_id).map(|e| e.key().1.clone()).collect();
+        v.sort(); v
+    }
+    pub async fn delete_filter(&self, chat_id: i64, trigger: &str) -> bool {
+        let key = trigger.to_ascii_lowercase();
+        let had = self.filters_cache.remove(&(chat_id, key.clone())).is_some();
+        if let Some(col) = self.collection(collections::MGMT_FILTERS) {
+            let _ = col.delete_one(doc! { "chat_id": chat_id, "trigger": &key }).await;
+        }
+        had
+    }
+    pub async fn clear_filters(&self, chat_id: i64) -> usize {
+        let names = self.list_filters(chat_id);
+        for n in &names { self.delete_filter(chat_id, n).await; }
+        names.len()
+    }
+    pub fn is_approved(&self, chat_id: i64, user_id: u64) -> bool {
+        self.approved_cache.get(&chat_id).map(|s| s.contains(&user_id)).unwrap_or(false)
+    }
+    pub fn set_approved(&self, chat_id: i64, user_id: u64, approved: bool) {
+        if approved {
+            self.approved_cache.entry(chat_id).or_default().insert(user_id);
+        } else if let Some(mut set) = self.approved_cache.get_mut(&chat_id) {
+            set.remove(&user_id);
+        }
+        self.persist(collections::MGMT_APPROVE,
+            doc! { "chat_id": chat_id, "user_id": user_id as i64 },
+            doc! { "chat_id": chat_id, "user_id": user_id as i64, "approved": approved });
+    }
+    pub fn approved_users(&self, chat_id: i64) -> Vec<u64> {
+        self.approved_cache.get(&chat_id).map(|s| s.iter().copied().collect()).unwrap_or_default()
+    }
+    pub fn clear_approved(&self, chat_id: i64) -> usize {
+        let users = self.approved_users(chat_id);
+        for u in &users { self.set_approved(chat_id, *u, false); }
+        users.len()
+    }
+    pub fn blacklist_words(&self, chat_id: i64) -> Vec<String> {
+        let mut v: Vec<String> = self.blacklist_words_cache.get(&chat_id)
+            .map(|s| s.iter().cloned().collect()).unwrap_or_default();
+        v.sort(); v
+    }
+    pub fn add_blacklist_words(&self, chat_id: i64, words: &[String]) -> usize {
+        let mut entry = self.blacklist_words_cache.entry(chat_id).or_default();
+        let mut added = 0;
+        for w in words { if entry.insert(w.to_ascii_lowercase()) { added += 1; } }
+        let all: Vec<String> = entry.iter().cloned().collect();
+        drop(entry);
+        self.persist(collections::MGMT_BLACKLISTS,
+            doc! { "chat_id": chat_id },
+            doc! { "chat_id": chat_id, "words": all });
+        added
+    }
+    pub fn remove_blacklist_words(&self, chat_id: i64, words: &[String]) -> usize {
+        let mut removed = 0;
+        if let Some(mut entry) = self.blacklist_words_cache.get_mut(&chat_id) {
+            for w in words { if entry.remove(&w.to_ascii_lowercase()) { removed += 1; } }
+            let all: Vec<String> = entry.iter().cloned().collect();
+            drop(entry);
+            self.persist(collections::MGMT_BLACKLISTS,
+                doc! { "chat_id": chat_id },
+                doc! { "chat_id": chat_id, "words": all });
+        }
+        removed
+    }
+    pub fn get_playlist(&self, user_id: u64) -> Vec<(String, String)> {
+        self.playlists_cache.get(&user_id).map(|v| v.clone()).unwrap_or_default()
+    }
+    pub async fn remove_from_playlist(&self, user_id: u64, vidid: &str) -> bool {
+        let mut had = false;
+        if let Some(mut entry) = self.playlists_cache.get_mut(&user_id) {
+            let before = entry.len();
+            entry.retain(|(id, _)| id != vidid);
+            had = entry.len() != before;
+        }
+        if had {
+            if let Some(col) = self.collection(collections::PLAYLIST) {
+                let _ = col.delete_one(doc! { "user_id": user_id as i64, "vidid": vidid }).await;
+            }
+        }
+        had
+    }
+    pub async fn clear_playlist(&self, user_id: u64) -> usize {
+        let n = self.get_playlist(user_id).len();
+        self.playlists_cache.remove(&user_id);
+        if let Some(col) = self.collection(collections::PLAYLIST) {
+            let _ = col.delete_many(doc! { "user_id": user_id as i64 }).await;
+        }
+        n
+    }
+
+    /// Record a played track for /hot, /topplayed and stats (playstats).
+    pub fn record_play(&self, chat_id: i64, user_id: u64, vidid: &str, title: &str) {
+        if self.db.is_none() { return; }
+        let db = self.clone();
+        let (vidid, title) = (vidid.to_string(), title.to_string());
+        tokio::spawn(async move {
+            let opts = UpdateOptions::builder().upsert(true).build();
+            if let Some(col) = db.collection(collections::PLAY_STATS) {
+                let _ = col.update_one(
+                    doc! { "chat_id": chat_id, "vidid": &vidid },
+                    doc! { "$inc": { "count": 1 }, "$set": { "title": &title, "chat_id": chat_id, "vidid": &vidid } },
+                ).with_options(opts.clone()).await;
+            }
+            if let Some(col) = db.collection(collections::CHAT_STATS) {
+                let _ = col.update_one(
+                    doc! { "chat_id": chat_id },
+                    doc! { "$inc": { "plays": 1 }, "$set": { "chat_id": chat_id } },
+                ).with_options(opts.clone()).await;
+            }
+            if user_id > 0 {
+                if let Some(col) = db.collection(collections::USER_STATS) {
+                    let _ = col.update_one(
+                        doc! { "user_id": user_id as i64 },
+                        doc! { "$inc": { "plays": 1 }, "$set": { "user_id": user_id as i64 } },
+                    ).with_options(opts).await;
+                }
+            }
+        });
     }
 
     pub async fn save_filter(&self, chat_id: i64, trigger: &str, reply: String) -> Result<()> {

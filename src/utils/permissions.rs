@@ -1,11 +1,19 @@
 //! Structured logging and permission checking helpers.
 
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{fmt, EnvFilter};
 
 pub fn init_logging() {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,aoitgmusicbot=debug,teloxide=warn"));
-    let _ = fmt().with_env_filter(filter).with_target(true).try_init();
+    // Same filter gates both layers: stdout fmt + the in-memory ring
+    // buffer that /log reads (utils::logbuf).
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(fmt::layer().with_target(true))
+        .with(crate::utils::logbuf::LogBufLayer)
+        .try_init();
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

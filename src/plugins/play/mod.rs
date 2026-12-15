@@ -83,7 +83,10 @@ pub async fn start_playback(
         }
         .await;
         match result {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                state.db.record_play(target_chat, track.requested_by_id, &track.id, &track.title);
+                return Ok(());
+            }
             Err(e) => {
                 let msg = e.to_string();
                 warn!("start_playback attempt {} via assistant #{idx} failed: {msg}", attempt + 1);
@@ -265,6 +268,16 @@ pub async fn handle_play_command(
     let force = cmd.contains("force");
     let is_live = cmd.contains("stream");
 
+    // /videomode off (sudo, global) or per-chat videomode=off: video play is
+    // blocked honestly instead of silently downgrading to audio.
+    if video && !video_mode_allowed(state, target_chat) {
+        let _ = state
+            .tg_rich
+            .send_message(chat_id, "🚫 <b>Video mode is disabled</b> by sudo (<code>/videomode</code>). Use <code>/play</code> for audio.", None, Some(msg.id.0), true)
+            .await;
+        return Ok(());
+    }
+
     let query = args.trim();
     let has_reply_media = msg.reply_to_message().is_some_and(|r| {
         r.audio().is_some()
@@ -327,7 +340,7 @@ pub async fn handle_play_command(
         state.platforms.resolve_any(query, video).await
     };
 
-    let meta = match resolved {
+    let mut meta = match resolved {
         Ok(m) => m,
         Err(e) => {
             warn!("Track resolution failed for `{query}`: {e}");
@@ -378,6 +391,58 @@ pub async fn handle_play_command(
             let _ = state.tg_rich.send_message(chat_id, &text, None, Some(msg.id.0), true).await;
         }
         return Ok(());
+    }
+
+    // /set_video_limit <minutes>: video tracks longer than the limit are refused.
+    if video && !is_live {
+        let limit_min = video_limit_minutes(state, target_chat);
+        if limit_min > 0 && meta.duration_secs > (limit_min as u64) * 60 {
+            let text = format!(
+                "🚫 This video is <b>{} min</b> — over the video limit of <b>{limit_min} min</b> (<code>/set_video_limit</code>).",
+                meta.duration_secs / 60
+            );
+            if let Some(mid) = status_msg_id {
+                let _ = state.tg_rich.edit_message(chat_id, mid, &text, None, Some(false)).await;
+            } else {
+                let _ = state.tg_rich.send_message(chat_id, &text, None, Some(msg.id.0), true).await;
+            }
+            return Ok(());
+        }
+    }
+
+    // Settings quality enforcement (video): re-resolve the stream at the
+    // chat's configured height via the media API. Audio quality has no
+    // bitrate parameter in the media API, so it cannot be enforced here.
+    if video && !is_live {
+        if let Some(height) = video_quality_height(&state.db.get_video_quality(target_chat)) {
+            let source = if meta.source_url.trim().is_empty() {
+                format!("https://www.youtube.com/watch?v={}", meta.id)
+            } else {
+                meta.source_url.clone()
+            };
+            match state.media_api.stream_url(&source, "video", Some(height)).await {
+                Ok(Some(url)) if !url.trim().is_empty() => meta.stream_url = Some(url),
+                Ok(_) => {}
+                Err(e) => warn!("video quality re-resolve ({height}p) failed, keeping original stream: {e}"),
+            }
+        }
+    }
+
+    // Instant-play enforcement: Python's instant mode skips the download
+    // wait and streams directly. With instant OFF we pre-download the
+    // resolved stream to local disk first (like Python), falling back to
+    // the direct stream if the download fails.
+    if !is_live && !state.db.is_instant_play(target_chat, state.config.instant_play) {
+        if let Some(stream) = meta.stream_url.clone().filter(|u| u.starts_with("http")) {
+            match state
+                .media_api
+                .download_stream_to(&stream, std::path::Path::new("downloads"), &meta.id, video)
+                .await
+            {
+                Ok(path) => meta.stream_url = Some(path.to_string_lossy().into_owned()),
+                Err(e) => warn!("instant-play off: pre-download failed, streaming directly: {e}"),
+            }
+        }
     }
 
     let kind = if is_live {
@@ -698,6 +763,13 @@ pub async fn handle_play_callback(
 
     if let Some(_cid_str) = data.strip_prefix("GetSuggestions|") {
         let chat_id = msg_chat_id;
+        // Suggestions lead to playback, so they obey playtype=Admins-only.
+        if !state.db.is_playtype_everyone(chat_id)
+            && !state.can_control_playback(bot, chat_id, q.from.id.0).await
+        {
+            let _ = state.tg_rich.answer_callback(&q.id.0, Some("🚫 Play is Admins only in this chat"), true).await;
+            return Ok(true);
+        }
         let _ = state
             .tg_rich
             .answer_callback(&q.id.0, Some("✨ Fetching song suggestions..."), false)
@@ -760,6 +832,12 @@ pub async fn handle_play_callback(
     }
 
     if let Some(vidid) = data.strip_prefix("play_") {
+        if !state.db.is_playtype_everyone(msg_chat_id)
+            && !state.can_control_playback(bot, msg_chat_id, q.from.id.0).await
+        {
+            let _ = state.tg_rich.answer_callback(&q.id.0, Some("🚫 Play is Admins only in this chat"), true).await;
+            return Ok(true);
+        }
         let _ = state
             .tg_rich
             .answer_callback(&q.id.0, Some("🎵 Queuing suggested track..."), false)
@@ -813,7 +891,440 @@ pub async fn handle_play_callback(
         return Ok(true);
     }
 
+    if let Some(mode) = data.strip_prefix("plplay ") {
+        // Playlist buttons act on the clicker's own playlist in this chat.
+        let _ = state.tg_rich.answer_callback(&q.id.0, Some("🎵 Loading your playlist..."), false).await;
+        let is_group = msg.chat.is_group() || msg.chat.is_supergroup();
+        play_own_playlist(bot, state, msg_chat_id, q.from.id.0, &q.from.full_name(), None, is_group, mode.trim() == "v").await;
+        return Ok(true);
+    }
+
     Ok(false)
+}
+
+/// Video allowed? Global sudo switch (chat 0) AND optional per-chat override.
+pub fn video_mode_allowed(state: &AppState, chat_id: i64) -> bool {
+    state.db.setting_bool(0, "videomode", true) && state.db.setting_bool(chat_id, "videomode", true)
+}
+
+/// Video duration limit in minutes (0 = off). Global sudo value wins;
+/// per-chat value is used when no global limit is set.
+pub fn video_limit_minutes(state: &AppState, chat_id: i64) -> i64 {
+    let global = state.db.setting_i64(0, "video_limit_min", 0);
+    if global > 0 {
+        global
+    } else {
+        state.db.setting_i64(chat_id, "video_limit_min", 0)
+    }
+}
+
+/// Map a settings video-quality label to a media-API height cap.
+pub fn video_quality_height(label: &str) -> Option<u32> {
+    match label.trim().to_ascii_uppercase().as_str() {
+        "SD_360P" | "360P" => Some(360),
+        "SD_480P" | "480P" => Some(480),
+        "HD_720P" | "720P" => Some(720),
+        "FHD_1080P" | "1080P" => Some(1080),
+        "QHD_2K" | "2K" | "1440P" => Some(1440),
+        "UHD_4K" | "4K" | "2160P" => Some(2160),
+        _ => None,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PlaylistDeleteArg {
+    Usage,
+    All,
+    Index(usize), // 1-based, as shown by /playlist
+    VidId(String),
+}
+
+/// Parse `/deleteplaylist [number|vidid|all]` (pure, unit-tested).
+pub fn parse_playlist_delete_arg(arg: &str) -> PlaylistDeleteArg {
+    let a = arg.trim();
+    if a.is_empty() {
+        return PlaylistDeleteArg::Usage;
+    }
+    if a.eq_ignore_ascii_case("all") || a.eq_ignore_ascii_case("whole") {
+        return PlaylistDeleteArg::All;
+    }
+    if let Ok(n) = a.parse::<usize>() {
+        return if n == 0 { PlaylistDeleteArg::Usage } else { PlaylistDeleteArg::Index(n) };
+    }
+    // A bare YouTube link is accepted too; keep only the id part.
+    let vid = a
+        .rsplit("watch?v=")
+        .next()
+        .unwrap_or(a)
+        .split(['&', '?', '#'])
+        .next()
+        .unwrap_or(a)
+        .trim();
+    PlaylistDeleteArg::VidId(vid.to_string())
+}
+
+async fn reply_text(state: &Arc<AppState>, chat_id: i64, reply_to: Option<i32>, text: &str) {
+    let _ = state.tg_rich.send_message(chat_id, text, None, reply_to, true).await;
+}
+
+/// Enqueue one track and start playback when the VC is idle / track is head.
+/// Returns queue position. Shared by radio + playlist playback.
+async fn enqueue_and_maybe_start(
+    bot: &Bot,
+    state: &Arc<AppState>,
+    chat_id: i64,
+    target_chat: i64,
+    track: QueuedTrack,
+    force: bool,
+) -> Result<usize, String> {
+    let position = state.queue.enqueue(target_chat, track.clone(), force).map_err(|e| e.to_string())?;
+    if position == 0 || !state.voice.is_active(target_chat) {
+        let head = state.queue.current(target_chat).unwrap_or_else(|| track.clone());
+        if let Err(e) = start_playback(bot, state, target_chat, &head).await {
+            state.queue.remove_track(target_chat, &head.id);
+            return Err(format!("Assistant could not join the voice chat: {e}"));
+        }
+        let autoplay = state.db.is_autoplay(target_chat);
+        let _ = state.panels.spawn_now_playing(&state.tg_rich, &state.queue, target_chat, &head, autoplay).await;
+    } else {
+        let autoplay = state.db.is_autoplay(target_chat);
+        state.panels.refresh_panel(&state.tg_rich, &state.queue, target_chat, autoplay).await;
+    }
+    let _ = chat_id;
+    Ok(position)
+}
+
+fn playlist_keyboard() -> RichKeyboard {
+    vec![
+        vec![
+            pbtn("▶ ᴘʟᴀʏ ᴀᴜᴅɪᴏ", "plplay a", Some(BtnStyle::Primary), Some("PLAY")),
+            pbtn("▶ ᴘʟᴀʏ ᴠɪᴅᴇᴏ", "plplay v", Some(BtnStyle::Primary), Some("PLAY")),
+        ],
+        vec![pbtn("ᴄʟᴏsᴇ", "close", Some(BtnStyle::Danger), Some("CLOSE"))],
+    ]
+}
+
+/// `/playlist`, `/deleteplaylist`, `/delplaylist`, `/playplaylist`, `/vplayplaylist`.
+/// Returns false for unrelated commands so the router can fall through.
+pub async fn handle_playlist_command(
+    bot: &Bot,
+    msg: &Message,
+    state: &Arc<AppState>,
+    cmd: &str,
+    args: &str,
+) -> ResponseResult<bool> {
+    let chat_id = msg.chat.id.0;
+    let uid = msg.from.as_ref().map(|u| u.id.0).unwrap_or(0);
+    match cmd {
+        "playlist" => {
+            let list = state.db.get_playlist(uid);
+            if list.is_empty() {
+                reply_text(state, chat_id, Some(msg.id.0), "🎵 <b>Your playlist is empty.</b>\nAdd songs with the <b>Add to Playlist</b> button on the Now Playing panel.").await;
+                return Ok(true);
+            }
+            let mut lines = vec![format!("{} <b>ʏᴏᴜʀ ᴘʟᴀʏʟɪsᴛ ({})</b>\n", pe("QUEUE_LIST"), list.len())];
+            for (i, (vidid, title)) in list.iter().take(30).enumerate() {
+                lines.push(format!("<b>{}.</b> {} <code>[{}]</code>", i + 1, escape_html(title), escape_html(vidid)));
+            }
+            if list.len() > 30 {
+                lines.push(format!("<i>…and {} more</i>", list.len() - 30));
+            }
+            lines.push("\n<i>Delete one: <code>/deleteplaylist &lt;number&gt;</code> · all: <code>/deleteplaylist all</code></i>".into());
+            let _ = state.tg_rich.send_message(chat_id, &lines.join("\n"), Some(&playlist_keyboard()), Some(msg.id.0), true).await;
+            Ok(true)
+        }
+        "deleteplaylist" | "delplaylist" => {
+            let list = state.db.get_playlist(uid);
+            if list.is_empty() {
+                reply_text(state, chat_id, Some(msg.id.0), "🎵 Your playlist is already empty.").await;
+                return Ok(true);
+            }
+            match parse_playlist_delete_arg(args) {
+                PlaylistDeleteArg::Usage => {
+                    reply_text(state, chat_id, Some(msg.id.0), "Usage: <code>/deleteplaylist &lt;number|video-id|all&gt;</code> — see <code>/playlist</code> for numbers.").await;
+                }
+                PlaylistDeleteArg::All => {
+                    let n = state.db.clear_playlist(uid).await;
+                    reply_text(state, chat_id, Some(msg.id.0), &format!("🗑 Deleted your whole playlist (<b>{n}</b> songs).")).await;
+                }
+                PlaylistDeleteArg::Index(n) => match list.get(n - 1) {
+                    Some((vidid, title)) => {
+                        let title = title.clone();
+                        if state.db.remove_from_playlist(uid, vidid).await {
+                            reply_text(state, chat_id, Some(msg.id.0), &format!("🗑 Removed <b>{}</b> from your playlist.", escape_html(&title))).await;
+                        } else {
+                            reply_text(state, chat_id, Some(msg.id.0), "🚫 That song was not found in your playlist.").await;
+                        }
+                    }
+                    None => {
+                        reply_text(state, chat_id, Some(msg.id.0), &format!("🚫 No song #{n} — your playlist has {} songs.", list.len())).await;
+                    }
+                },
+                PlaylistDeleteArg::VidId(vidid) => {
+                    if state.db.remove_from_playlist(uid, &vidid).await {
+                        reply_text(state, chat_id, Some(msg.id.0), "🗑 Removed that song from your playlist.").await;
+                    } else {
+                        reply_text(state, chat_id, Some(msg.id.0), "🚫 That video-id is not in your playlist.").await;
+                    }
+                }
+            }
+            Ok(true)
+        }
+        "playplaylist" | "vplayplaylist" => {
+            let is_group = msg.chat.is_group() || msg.chat.is_supergroup();
+            let requester = msg.from.as_ref().map(|u| u.full_name()).unwrap_or_else(|| "User".into());
+            play_own_playlist(bot, state, chat_id, uid, &requester, Some(msg.id.0), is_group, cmd.starts_with('v')).await;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn play_own_playlist(
+    bot: &Bot,
+    state: &Arc<AppState>,
+    chat_id: i64,
+    uid: u64,
+    requester: &str,
+    reply_to: Option<i32>,
+    is_group: bool,
+    video: bool,
+) {
+    if !is_group {
+        reply_text(state, chat_id, reply_to, "🎵 Use <code>/playplaylist</code> in a group with a voice chat.").await;
+        return;
+    }
+    if !state.db.is_playtype_everyone(chat_id) && !state.can_control_playback(bot, chat_id, uid).await {
+        reply_text(state, chat_id, reply_to, "🚫 Play is set to <b>Admins only</b> in this chat (see /playmode).").await;
+        return;
+    }
+    if video && !video_mode_allowed(state, chat_id) {
+        reply_text(state, chat_id, reply_to, "🚫 <b>Video mode is disabled</b> by sudo. Use <code>/playplaylist</code> for audio.").await;
+        return;
+    }
+    let list = state.db.get_playlist(uid);
+    if list.is_empty() {
+        reply_text(state, chat_id, reply_to, "🎵 <b>Your playlist is empty</b> — nothing to play. Add songs from the Now Playing panel first.").await;
+        return;
+    }
+    let cap = state.config.playlist_fetch_limit.min(25).max(1);
+    let total = list.len();
+    let requester = requester.to_string();
+    reply_text(state, chat_id, reply_to, &format!("{} Loading your playlist (<b>{}</b> songs)…", pe("LOADING"), total.min(cap))).await;
+    let (mut queued, mut failed) = (0usize, 0usize);
+    for (vidid, _title) in list.iter().take(cap) {
+        let query = format!("https://www.youtube.com/watch?v={vidid}");
+        match state.platforms.resolve_any(&query, video).await {
+            Ok(meta) if meta.stream_url.as_deref().is_some_and(|u| !u.trim().is_empty()) => {
+                let track = QueuedTrack {
+                    id: meta.id.clone(),
+                    title: meta.title.clone(),
+                    duration_secs: meta.duration_secs,
+                    duration_label: meta.duration_label.clone(),
+                    stream_url: meta.stream_url.clone().unwrap_or_else(|| meta.source_url.clone()),
+                    source_url: Some(meta.source_url.clone()),
+                    thumbnail: meta.thumbnail.clone(),
+                    kind: if video { StreamKind::Video } else { StreamKind::Audio },
+                    requested_by: requester.clone(),
+                    requested_by_id: uid,
+                    position_secs: 0,
+                };
+                match enqueue_and_maybe_start(bot, state, chat_id, chat_id, track, false).await {
+                    Ok(_) => queued += 1,
+                    Err(e) => {
+                        failed += 1;
+                        if queued == 0 {
+                            reply_text(state, chat_id, reply_to, &format!("{} {}", pe("WARNING"), escape_html(&e))).await;
+                            return;
+                        }
+                    }
+                }
+            }
+            _ => failed += 1,
+        }
+    }
+    let mut text = format!("{} Queued <b>{queued}</b> playlist songs{}", pe("CHECK_CIRCLE"), if video { " (video)" } else { "" });
+    if failed > 0 {
+        text.push_str(&format!(" · <b>{failed}</b> could not be resolved"));
+    }
+    if total > cap {
+        text.push_str(&format!(" · only first {cap} of {total} loaded"));
+    }
+    reply_text(state, chat_id, reply_to, &text).await;
+}
+
+/// `/radio`, `/cradio`, `/streamstation`, `/radioplayforce`.
+pub async fn handle_radio_command(
+    bot: &Bot,
+    msg: &Message,
+    state: &Arc<AppState>,
+    cmd: &str,
+    args: &str,
+) -> ResponseResult<bool> {
+    if !matches!(cmd, "radio" | "cradio" | "streamstation" | "radioplayforce") {
+        return Ok(false);
+    }
+    let chat_id = msg.chat.id.0;
+    let uid = msg.from.as_ref().map(|u| u.id.0).unwrap_or(0);
+    let target_chat = if cmd == "cradio" {
+        match state.db.get_cmode(chat_id) {
+            Some(cid) => cid,
+            None => {
+                reply_text(state, chat_id, Some(msg.id.0), "🚫 No channel linked — use <code>/channelplay</code> first.").await;
+                return Ok(true);
+            }
+        }
+    } else {
+        chat_id
+    };
+    let station = args.trim().to_ascii_lowercase();
+    if station.is_empty() || station == "list" {
+        let mut lines = vec![format!("{} <b>ʀᴀᴅɪᴏ sᴛᴀᴛɪᴏɴs</b>\n", pe("BROADCAST_LIVE"))];
+        for (key, name, _) in crate::platforms::radio::RadioPlatform::list_stations() {
+            lines.push(format!("• <code>/radio {key}</code> — {}", escape_html(name)));
+        }
+        reply_text(state, chat_id, Some(msg.id.0), &lines.join("\n")).await;
+        return Ok(true);
+    }
+    let force = cmd == "radioplayforce";
+    if force && !state.can_control_playback(bot, target_chat, uid).await {
+        reply_text(state, chat_id, Some(msg.id.0), "🚫 Only admins / auth users can force-play radio.").await;
+        return Ok(true);
+    }
+    if !state.db.is_playtype_everyone(target_chat) && !state.can_control_playback(bot, target_chat, uid).await {
+        reply_text(state, chat_id, Some(msg.id.0), "🚫 Play is set to <b>Admins only</b> in this chat (see /playmode).").await;
+        return Ok(true);
+    }
+    let meta = match state.platforms.radio.resolve(&station) {
+        Ok(m) => m,
+        Err(_) => {
+            reply_text(state, chat_id, Some(msg.id.0), &format!("🚫 Unknown station <code>{}</code>. Send <code>/radio</code> for the station list.", escape_html(&station))).await;
+            return Ok(true);
+        }
+    };
+    let track = QueuedTrack {
+        id: meta.id.clone(),
+        title: meta.title.clone(),
+        duration_secs: 0,
+        duration_label: "LIVE".into(),
+        stream_url: meta.stream_url.clone().unwrap_or_else(|| meta.source_url.clone()),
+        source_url: Some(meta.source_url.clone()),
+        thumbnail: None,
+        kind: StreamKind::LiveRadio,
+        requested_by: msg.from.as_ref().map(|u| u.full_name()).unwrap_or_else(|| "User".into()),
+        requested_by_id: uid,
+        position_secs: 0,
+    };
+    match enqueue_and_maybe_start(bot, state, chat_id, target_chat, track, force).await {
+        Ok(0) => reply_text(state, chat_id, Some(msg.id.0), &format!("{} <b>{}</b> is now streaming live.", pe("BROADCAST_LIVE"), escape_html(&meta.title))).await,
+        Ok(pos) => reply_text(state, chat_id, Some(msg.id.0), &format!("{} <b>{}</b> added to queue at <b>#{pos}</b>.", pe("CHECK_CIRCLE"), escape_html(&meta.title))).await,
+        Err(e) => reply_text(state, chat_id, Some(msg.id.0), &format!("{} {}", pe("WARNING"), escape_html(&e))).await,
+    }
+    Ok(true)
+}
+
+/// `/instantplay`, `/streammode` — status panel for everyone, change = admin.
+pub async fn handle_instantplay_command(
+    bot: &Bot,
+    msg: &Message,
+    state: &Arc<AppState>,
+    cmd: &str,
+    args: &str,
+) -> ResponseResult<bool> {
+    if !matches!(cmd, "instantplay" | "streammode") {
+        return Ok(false);
+    }
+    let chat_id = msg.chat.id.0;
+    let uid = msg.from.as_ref().map(|u| u.id.0).unwrap_or(0);
+    let arg = args.trim().to_ascii_lowercase();
+    let current = state.db.is_instant_play(chat_id, state.config.instant_play);
+    let enabled = match arg.as_str() {
+        "" => current,
+        "on" | "enable" | "true" | "1" | "off" | "disable" | "false" | "0" => {
+            if !state.can_moderate(bot, chat_id, uid).await {
+                reply_text(state, chat_id, Some(msg.id.0), "🚫 Only group admins can change instant play.").await;
+                return Ok(true);
+            }
+            let want = matches!(arg.as_str(), "on" | "enable" | "true" | "1");
+            if want != current {
+                state.db.toggle_instant_play(chat_id, state.config.instant_play);
+            }
+            want
+        }
+        _ => {
+            reply_text(state, chat_id, Some(msg.id.0), "Usage: <code>/instantplay on|off</code>").await;
+            return Ok(true);
+        }
+    };
+    let text = format!(
+        "<blockquote>{} <b>ɪɴsᴛᴀɴᴛ ᴘʟᴀʏ</b>\n\n<b>sᴛᴀᴛᴜs :</b> <code>{}</code>\n<i>ON = stream starts directly without download wait. OFF = track is downloaded first, then played.</i></blockquote>",
+        pe("BOLT_FAST"),
+        if enabled { "ENABLED" } else { "DISABLED" }
+    );
+    let kb = vec![
+        vec![pbtn("ᴛᴏɢɢʟᴇ (ᴀᴅᴍɪɴ)", "INSTANTPLAYCHANGE", Some(BtnStyle::Primary), Some("BOLT_FAST"))],
+        vec![pbtn("ᴄʟᴏsᴇ", "close", Some(BtnStyle::Danger), Some("CLOSE"))],
+    ];
+    let _ = state.tg_rich.send_message(chat_id, &text, Some(&kb), Some(msg.id.0), true).await;
+    Ok(true)
+}
+
+/// `/set_video_limit [minutes|disable]`, `/videomode [on|off]` — sudo only, global.
+pub async fn handle_video_limit_command(
+    _bot: &Bot,
+    msg: &Message,
+    state: &Arc<AppState>,
+    cmd: &str,
+    args: &str,
+) -> ResponseResult<bool> {
+    if !matches!(cmd, "set_video_limit" | "videomode") {
+        return Ok(false);
+    }
+    let chat_id = msg.chat.id.0;
+    let uid = msg.from.as_ref().map(|u| u.id.0).unwrap_or(0);
+    if !state.is_owner_or_sudo(uid) {
+        reply_text(state, chat_id, Some(msg.id.0), "🚫 This command is for owner/sudo only.").await;
+        return Ok(true);
+    }
+    let arg = args.trim().to_ascii_lowercase();
+    if cmd == "videomode" {
+        match arg.as_str() {
+            "" => {
+                let on = state.db.setting_bool(0, "videomode", true);
+                reply_text(state, chat_id, Some(msg.id.0), &format!("🎬 Video mode is <b>{}</b>. Usage: <code>/videomode on|off</code>", if on { "ENABLED" } else { "DISABLED" })).await;
+            }
+            "on" | "enable" | "true" | "1" => {
+                state.db.set_setting(0, "videomode", "true");
+                reply_text(state, chat_id, Some(msg.id.0), "🎬 Video mode <b>enabled</b> — /vplay works again.").await;
+            }
+            "off" | "disable" | "false" | "0" => {
+                state.db.set_setting(0, "videomode", "false");
+                reply_text(state, chat_id, Some(msg.id.0), "🎬 Video mode <b>disabled</b> — /vplay will be refused (audio still works).").await;
+            }
+            _ => reply_text(state, chat_id, Some(msg.id.0), "Usage: <code>/videomode on|off</code>").await,
+        }
+        return Ok(true);
+    }
+    // set_video_limit
+    match arg.as_str() {
+        "" => {
+            let cur = state.db.setting_i64(0, "video_limit_min", 0);
+            reply_text(state, chat_id, Some(msg.id.0), &format!("🎬 Video duration limit: <b>{}</b>. Usage: <code>/set_video_limit &lt;minutes|disable&gt;</code>", if cur > 0 { format!("{cur} min") } else { "off".into() })).await;
+        }
+        "disable" | "off" | "0" => {
+            state.db.set_setting(0, "video_limit_min", "0");
+            reply_text(state, chat_id, Some(msg.id.0), "🎬 Video duration limit <b>disabled</b>.").await;
+        }
+        _ => match arg.parse::<i64>() {
+            Ok(n) if n > 0 => {
+                state.db.set_setting(0, "video_limit_min", &n.to_string());
+                reply_text(state, chat_id, Some(msg.id.0), &format!("🎬 Video duration limit set to <b>{n} minutes</b>.")).await;
+            }
+            _ => reply_text(state, chat_id, Some(msg.id.0), "Usage: <code>/set_video_limit &lt;minutes|disable&gt;</code>").await,
+        },
+    }
+    Ok(true)
 }
 
 /// Compatibility Teloxide keyboard for `VoiceEngine` auto-advance notifications.
@@ -828,4 +1339,36 @@ pub fn playback_controls_markup(chat_id: i64) -> teloxide::types::InlineKeyboard
         ],
         vec![InlineKeyboardButton::callback("ᴄʟᴏsᴇ", "close")],
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playlist_delete_arg_parsing() {
+        assert_eq!(parse_playlist_delete_arg(""), PlaylistDeleteArg::Usage);
+        assert_eq!(parse_playlist_delete_arg("  "), PlaylistDeleteArg::Usage);
+        assert_eq!(parse_playlist_delete_arg("all"), PlaylistDeleteArg::All);
+        assert_eq!(parse_playlist_delete_arg("ALL"), PlaylistDeleteArg::All);
+        assert_eq!(parse_playlist_delete_arg("3"), PlaylistDeleteArg::Index(3));
+        assert_eq!(parse_playlist_delete_arg("0"), PlaylistDeleteArg::Usage);
+        assert_eq!(
+            parse_playlist_delete_arg("dQw4w9WgXcQ"),
+            PlaylistDeleteArg::VidId("dQw4w9WgXcQ".into())
+        );
+        assert_eq!(
+            parse_playlist_delete_arg("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=x"),
+            PlaylistDeleteArg::VidId("dQw4w9WgXcQ".into())
+        );
+    }
+
+    #[test]
+    fn video_quality_height_mapping() {
+        assert_eq!(video_quality_height("SD_360p"), Some(360));
+        assert_eq!(video_quality_height("HD_720p"), Some(720));
+        assert_eq!(video_quality_height("UHD_4K"), Some(2160));
+        assert_eq!(video_quality_height("STUDIO"), None);
+        assert_eq!(video_quality_height(""), None);
+    }
 }

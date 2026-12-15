@@ -10,7 +10,7 @@ use std::sync::Arc;
 pub const MAX_QUEUE_PER_CHAT: usize = 250;
 /// How many recently finished/skipped track ids to remember per chat so
 /// autoplay/suggestions do not immediately repeat them.
-pub const MAX_RECENT_PER_CHAT: usize = 20;
+pub const MAX_RECENT_PER_CHAT: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StreamKind {
@@ -54,6 +54,10 @@ pub struct ChatQueue {
     /// Ids of tracks that already finished/were skipped in this chat
     /// (oldest first, capped at `MAX_RECENT_PER_CHAT`).
     pub recent_ids: VecDeque<String>,
+    /// Titles of the same tracks. Title history catches same-song
+    /// variants (lyrics/re-upload, different id) in autoplay and
+    /// suggestions, like the Python bot's title signatures.
+    pub recent_titles: VecDeque<String>,
 }
 
 impl Default for ChatQueue {
@@ -66,6 +70,7 @@ impl Default for ChatQueue {
             autoplay: false,
             vote_skips: HashSet::new(),
             recent_ids: VecDeque::new(),
+            recent_titles: VecDeque::new(),
         }
     }
 }
@@ -79,6 +84,18 @@ impl ChatQueue {
         self.recent_ids.push_back(track_id.to_string());
         while self.recent_ids.len() > MAX_RECENT_PER_CHAT {
             self.recent_ids.pop_front();
+        }
+    }
+
+    fn record_recent_track(&mut self, track: &QueuedTrack) {
+        self.record_recent(&track.id);
+        let title = track.title.trim();
+        if !title.is_empty() && !title.starts_with("http") {
+            self.recent_titles.retain(|t| t != title);
+            self.recent_titles.push_back(title.to_string());
+            while self.recent_titles.len() > MAX_RECENT_PER_CHAT {
+                self.recent_titles.pop_front();
+            }
         }
     }
 }
@@ -99,7 +116,7 @@ impl QueueManager {
             // Force-play REPLACES the current track. Previously the old
             // track stayed at position 1 and replayed right after.
             if let Some(replaced) = entry.tracks.pop_front() {
-                entry.record_recent(&replaced.id.clone());
+                entry.record_recent_track(&replaced.clone());
             }
             entry.tracks.push_front(track);
             entry.vote_skips.clear();
@@ -159,7 +176,7 @@ impl QueueManager {
             }
             LoopMode::Queue => {
                 if let Some(mut finished) = entry.tracks.pop_front() {
-                    entry.record_recent(&finished.id.clone());
+                    entry.record_recent_track(&finished.clone());
                     finished.position_secs = 0;
                     entry.tracks.push_back(finished);
                 }
@@ -167,7 +184,7 @@ impl QueueManager {
             }
             _ => {
                 if let Some(finished) = entry.tracks.pop_front() {
-                    entry.record_recent(&finished.id.clone());
+                    entry.record_recent_track(&finished.clone());
                 }
                 entry.tracks.front().cloned()
             }
@@ -180,7 +197,7 @@ impl QueueManager {
         entry.paused = false;
         for _ in 0..count.max(1) {
             if let Some(skipped) = entry.tracks.pop_front() {
-                entry.record_recent(&skipped.id.clone());
+                entry.record_recent_track(&skipped.clone());
             }
         }
         entry.tracks.front().cloned()
@@ -200,6 +217,22 @@ impl QueueManager {
             .entry(chat_id)
             .or_default()
             .record_recent(track_id);
+    }
+
+    /// Recently finished/skipped track titles for this chat.
+    pub fn recent_titles(&self, chat_id: i64) -> Vec<String> {
+        self.chats
+            .get(&chat_id)
+            .map(|q| q.recent_titles.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Remember a track (id + title) as recently played.
+    pub fn record_recent_track(&self, chat_id: i64, track: &QueuedTrack) {
+        self.chats
+            .entry(chat_id)
+            .or_default()
+            .record_recent_track(track);
     }
 
     pub fn replay_current(&self, chat_id: i64) -> Option<QueuedTrack> {
@@ -311,7 +344,19 @@ impl QueueManager {
     }
 
     pub fn clear(&self, chat_id: i64) {
-        self.chats.remove(&chat_id);
+        // Stop/end clears the queue but keeps recent-play history, so
+        // autoplay in the next session does not immediately repeat the
+        // songs from the last one (Python keeps history per chat too).
+        if let Some(mut entry) = self.chats.get_mut(&chat_id) {
+            if let Some(current) = entry.tracks.front().cloned() {
+                entry.record_recent_track(&current);
+            }
+            entry.tracks.clear();
+            entry.vote_skips.clear();
+            entry.paused = false;
+            entry.muted = false;
+            entry.loop_mode = LoopMode::Off;
+        }
     }
 
     pub fn active_chats(&self) -> Vec<(i64, StreamKind)> {
@@ -378,10 +423,35 @@ mod tests {
         // and the history is capped.
         qm.record_recent(-1002, "1");
         assert_eq!(qm.recent_ids(-1002), vec!["2".to_string(), "1".to_string()]);
-        for i in 0..30 {
+        for i in 0..50 {
             qm.record_recent(-1002, &format!("x{i}"));
         }
         assert_eq!(qm.recent_ids(-1002).len(), MAX_RECENT_PER_CHAT);
-        assert_eq!(qm.recent_ids(-1002).last().map(String::as_str), Some("x29"));
+        assert_eq!(qm.recent_ids(-1002).last().map(String::as_str), Some("x49"));
+    }
+
+    #[test]
+    fn recent_titles_recorded_and_survive_clear() {
+        let qm = QueueManager::new();
+        let mut a = sample_track("a1");
+        a.title = "Tu Hai Kahan by AUR".into();
+        let mut b = sample_track("b2");
+        b.title = "Shikayat by AUR".into();
+        qm.enqueue(-1003, a, false).unwrap();
+        qm.enqueue(-1003, b, false).unwrap();
+        // Skipping records id + title; stop/clear keeps the history and
+        // records the track that was playing.
+        assert_eq!(qm.skip_n(-1003, 1).unwrap().id, "b2");
+        assert_eq!(qm.recent_titles(-1003), vec!["Tu Hai Kahan by AUR".to_string()]);
+        qm.clear(-1003);
+        assert!(qm.current(-1003).is_none());
+        assert_eq!(
+            qm.recent_titles(-1003),
+            vec![
+                "Tu Hai Kahan by AUR".to_string(),
+                "Shikayat by AUR".to_string()
+            ]
+        );
+        assert_eq!(qm.recent_ids(-1003), vec!["a1".to_string(), "b2".to_string()]);
     }
 }

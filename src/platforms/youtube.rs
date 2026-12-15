@@ -96,102 +96,450 @@ pub fn clean_song_title(title: &str) -> String {
     }
 }
 
-/// Comparison key for "is this the same song?" checks.
-fn title_key(title: &str) -> String {
-    clean_song_title(title)
-        .to_lowercase()
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
-        .collect::<String>()
-        .split_whitespace()
+/// Words that carry no song identity ("Official Video", "Lyrics", ...).
+/// Ported from the Python bot's `AoiMusic/utils/autoplay.py`, which Raj
+/// confirmed does not repeat the same song on skip/autoplay.
+const IGNORE_TOKENS: &[&str] = &[
+    "official",
+    "music",
+    "video",
+    "videos",
+    "audio",
+    "song",
+    "songs",
+    "full",
+    "lyrics",
+    "lyric",
+    "lyrical",
+    "hd",
+    "4k",
+    "1080p",
+    "hq",
+    "remastered",
+    "remaster",
+    "visualizer",
+    "visualiser",
+    "version",
+    "new",
+    "latest",
+    "hindi",
+    "english",
+    "punjabi",
+    "haryanvi",
+    "bhojpuri",
+    "tamil",
+    "telugu",
+    "slowed",
+    "reverb",
+    "remix",
+    "cover",
+    "instrumental",
+    "nightcore",
+    "acoustic",
+    "unplugged",
+    "reprise",
+    "lofi",
+    "8d",
+    "dj",
+    "the",
+    "an",
+    "of",
+    "and",
+    "in",
+    "on",
+    "to",
+    "from",
+    "by",
+    "with",
+    "for",
+    "ft",
+    "feat",
+    "featuring",
+    "prod",
+    "vs",
+];
+
+/// "Flavour" variants (slowed/remix/cover/...): penalised in scoring when
+/// the seed song is not itself such a variant, like the Python bot.
+const FLAVOUR_TOKENS: &[&str] = &[
+    "slowed",
+    "reverb",
+    "remix",
+    "cover",
+    "instrumental",
+    "nightcore",
+    "acoustic",
+    "unplugged",
+    "reprise",
+    "lofi",
+    "8d",
+    "dj",
+];
+
+fn tokenize(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Identity tokens of a title: junk words, years and single ASCII letters
+/// removed, order forgotten. "Tu Hai Kahan by AUR (Official Music Video)"
+/// and "AUR - Tu hai kahan (Lyrics)" share {tu, hai, kahan, aur}.
+fn key_tokens(text: &str) -> std::collections::HashSet<String> {
+    tokenize(text)
+        .into_iter()
+        .filter(|tok| {
+            !IGNORE_TOKENS.contains(&tok.as_str())
+                && !(tok.len() == 4
+                    && (tok.starts_with("19") || tok.starts_with("20"))
+                    && tok.chars().all(|c| c.is_ascii_digit()))
+                && !(tok.len() == 1 && tok.chars().all(|c| c.is_ascii_alphabetic()))
+        })
+        .collect()
+}
+
+fn flavour_tokens(title: &str) -> std::collections::HashSet<String> {
+    tokenize(title)
+        .into_iter()
+        .filter(|t| FLAVOUR_TOKENS.contains(&t.as_str()))
+        .collect()
+}
+
+/// Split a title into segments on `|`, ` - `, `:`, `/`, ... and pull
+/// "(feat. X)" / "(from Movie)" style extras out of brackets.
+fn title_segments(title: &str) -> (Vec<String>, Vec<String>) {
+    let extra_re = Regex::new(
+        r#"(?i)[\(\[\{]\s*(?:from|ost|feat\.?|ft\.?|featuring|with|prod\.?)\s*[:\-]?\s*["“”']?([^\)\]\}"“”]+)"#,
+    )
+    .unwrap();
+    let extras: Vec<String> = extra_re
+        .captures_iter(title)
+        .filter_map(|c| c.get(1))
+        .map(|m| {
+            m.as_str()
+                .trim_matches(|c| matches!(c, ' ' | '"' | '\'' | '“' | '”'))
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    let bracket_re = Regex::new(r"[\[\({][^\]\)}]*[\]\)}]").unwrap();
+    let main = bracket_re.replace_all(title, " ");
+    let sep_re = Regex::new(r"\s*[|•·~]\s*|\s+[-–—]\s+|:\s+|\s+/\s+").unwrap();
+    let segs: Vec<String> = sep_re.split(&main).map(|s| s.trim().to_string()).collect();
+    (segs, extras)
+}
+
+/// (all identity tokens, tokens of the guessed "song name" segment).
+/// The name segment is only trusted for "Song | Movie | Artist" style
+/// titles (3+ segments, or 2 segments joined by a pipe).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TitleSignature {
+    pub tokens: std::collections::HashSet<String>,
+    pub name_tokens: std::collections::HashSet<String>,
+}
+
+pub fn title_signature(title: &str) -> TitleSignature {
+    let tokens = key_tokens(title);
+    let (segs, _) = title_segments(title);
+    let segs: Vec<&String> = segs.iter().filter(|s| !key_tokens(s).is_empty()).collect();
+    let mut name_tokens = std::collections::HashSet::new();
+    if segs.len() >= 2 && (segs.len() >= 3 || title.contains(['|', '•', '·'])) {
+        name_tokens = key_tokens(segs[0]);
+    }
+    TitleSignature {
+        tokens,
+        name_tokens,
+    }
+}
+
+fn distinctive(words: &std::collections::HashSet<String>) -> bool {
+    words.len() >= 2 || words.iter().any(|w| w.chars().count() >= 5)
+}
+
+/// Same-song test ported from the Python bot: token-set similarity that
+/// ignores word order, artist position and "(Lyrics)"/"(Official Video)"
+/// style extras, so re-uploads and lyrics versions are caught, while a
+/// different song by the same artist (only the artist token in common)
+/// is not.
+pub fn same_song_signatures(a: &TitleSignature, b: &TitleSignature) -> bool {
+    let (ta, tb) = (&a.tokens, &b.tokens);
+    if ta.is_empty() || tb.is_empty() {
+        return false;
+    }
+    let common: std::collections::HashSet<&String> = ta.intersection(tb).collect();
+    if common.is_empty() {
+        return false;
+    }
+    let union = ta.union(tb).count() as f64;
+    if common.len() as f64 / union >= 0.7 {
+        return true;
+    }
+    let common_owned: std::collections::HashSet<String> =
+        common.iter().map(|s| (*s).clone()).collect();
+    if common.len() as f64 / ta.len().min(tb.len()) as f64 >= 0.85 && distinctive(&common_owned) {
+        return true;
+    }
+    if !a.name_tokens.is_empty() && a.name_tokens.is_subset(tb) && distinctive(&a.name_tokens) {
+        return true;
+    }
+    if !b.name_tokens.is_empty() && b.name_tokens.is_subset(ta) && distinctive(&b.name_tokens) {
+        return true;
+    }
+    false
+}
+
+pub fn same_song_titles(a: &str, b: &str) -> bool {
+    same_song_signatures(&title_signature(a), &title_signature(b))
+}
+
+/// Titles that are not a single song (jukebox/playlist/compilation/...),
+/// ported from the Python bot's blocked-title list.
+fn is_blocked_title(title: &str) -> bool {
+    let lower = format!(" {} ", tokenize(title).join(" "));
+    const PHRASES: &[&str] = &[
+        " jukebox ",
+        " juke box ",
+        " non stop ",
+        " nonstop ",
+        " playlist ",
+        " mashup ",
+        " mash up ",
+        " mashups ",
+        " mega mix ",
+        " mixtape ",
+        " mix ",
+        " songs ",
+        " hits ",
+        " collection ",
+        " compilation ",
+        " best of ",
+        " greatest hits ",
+        " karaoke ",
+        " ringtone ",
+        " whatsapp status ",
+        " shorts ",
+        " podcast ",
+        " interview ",
+        " reaction ",
+        " reacts ",
+        " review ",
+        " trailer ",
+        " teaser ",
+        " full album ",
+        " full movie ",
+        " audiobook ",
+        " tutorial ",
+        " episode ",
+        " live stream ",
+        " live streaming ",
+    ];
+    if PHRASES.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    // "top 10", "2 hours", "24 7" style compilations.
+    let toks = tokenize(title);
+    toks.windows(2).any(|w| {
+        (w[0] == "top" && w[1].chars().all(|c| c.is_ascii_digit()))
+            || (w[0].chars().all(|c| c.is_ascii_digit())
+                && matches!(w[1].as_str(), "hour" | "hours" | "hr" | "hrs"))
+            || (w[0] == "24" && w[1] == "7")
+    })
+}
+
+fn clean_query_part(text: &str) -> String {
+    const JUNK: &[&str] = &[
+        "official",
+        "music",
+        "lyrics",
+        "lyric",
+        "lyrical",
+        "full",
+        "video",
+        "videos",
+        "audio",
+        "song",
+        "hd",
+        "4k",
+        "1080p",
+        "hq",
+        "remastered",
+        "visualizer",
+        "visualiser",
+    ];
+    text.split_whitespace()
+        .filter(|w| {
+            let key: String = w
+                .to_lowercase()
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect();
+            !JUNK.contains(&key.as_str())
+        })
         .collect::<Vec<_>>()
         .join(" ")
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '-' | '–' | '—' | '|' | '•' | '·' | '~' | ':' | ',' | '.' | '"' | '\'' | ' '
+            )
+        })
+        .to_string()
 }
 
-/// Search queries to find songs related to `seed_title`, best first.
+/// Related-song search queries, ported from the Python bot: built from
+/// the artist/movie segments of the title, not from the song name itself
+/// (searching the song name mostly returns the same song again).
 pub fn related_queries(seed_title: &str) -> Vec<String> {
-    let cleaned = clean_song_title(seed_title);
-    let mut queries = vec![format!("{cleaned} song"), format!("{cleaned} similar songs")];
-    // "Artist - Song" / "Song - Artist": also search the shorter side
-    // (usually the artist) for more of their songs.
-    if let Some((left, right)) = cleaned.split_once(" - ") {
-        let (left, right) = (left.trim(), right.trim());
-        if !left.is_empty() && !right.is_empty() {
-            let artistish = if left.split_whitespace().count() <= right.split_whitespace().count() {
-                left
-            } else {
-                right
-            };
-            queries.push(format!("{artistish} songs"));
+    let (segs, extras) = title_segments(seed_title);
+    let mut taken: Vec<std::collections::HashSet<String>> = Vec::new();
+    let mut uniq = |parts: &[String]| -> Vec<String> {
+        let mut out = Vec::new();
+        for part in parts {
+            let part = clean_query_part(part);
+            let key = key_tokens(&part);
+            if !part.is_empty() && !key.is_empty() && !taken.contains(&key) {
+                taken.push(key);
+                out.push(part);
+            }
         }
+        out
+    };
+    let main = uniq(&segs);
+    let extra = uniq(&extras);
+    let others: Vec<String> = if main.len() >= 3
+        || (main.len() == 2 && seed_title.contains(['|', '•', '·']))
+    {
+        // "Song | Movie | Artist": search the other parts, artist first.
+        let mut rest: Vec<String> = main[1..].iter().rev().cloned().collect();
+        if rest.len() > 3 {
+            let plain: Vec<String> = rest.iter().filter(|o| !o.contains(',')).cloned().collect();
+            if plain.len() >= 2 {
+                rest = plain;
+            }
+        }
+        rest.extend(extra);
+        rest
+    } else if main.len() == 2 {
+        let mut v = main.clone();
+        v.extend(extra);
+        v
+    } else if !extra.is_empty() {
+        extra
     } else {
-        // No separator: the first two words are often the hook/artist.
-        let head: Vec<&str> = cleaned.split_whitespace().take(2).collect();
-        if head.len() == 2 {
-            queries.push(format!("{} songs", head.join(" ")));
-        }
-    }
-    let mut seen = std::collections::HashSet::new();
-    queries.retain(|q| !q.trim().is_empty() && seen.insert(q.to_lowercase()));
-    queries
+        main
+    };
+    others
+        .into_iter()
+        .take(3)
+        .map(|part| format!("{part} song -jukebox -nonstop -mashup -playlist"))
+        .collect()
 }
 
-/// Keep only usable related-song candidates: no duplicates, not the seed
-/// song itself (same id OR same cleaned title — re-uploads included),
-/// not excluded/recent ids, and a sane single-song duration
-/// (skips shorts, live streams with unknown length, and hour-long mixes).
-pub fn filter_related_candidates(
-    candidates: Vec<SearchCandidate>,
+/// Where a related candidate came from; YouTube Mix (YouTube's own
+/// related list) outranks plain search, like the Python bot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelatedSource {
+    Mix,
+    Search,
+    Fallback,
+}
+
+struct RelatedInput {
+    cand: SearchCandidate,
+    source: RelatedSource,
+    rank: usize,
+    qbonus: f64,
+}
+
+/// Filter + score + rank related candidates (Python `_pick_best` /
+/// `_pick_top_k`): rejects the seed song and its variants, anything
+/// same-song as the excluded (recent/queued) titles, blocked titles and
+/// non-song durations (60s–600s); dedupes same-song variants among the
+/// picks themselves.
+fn rank_related_candidates(
+    inputs: Vec<RelatedInput>,
     seed_title: &str,
     exclude_ids: &[String],
+    exclude_titles: &[String],
     limit: usize,
 ) -> Vec<SearchCandidate> {
-    let seed_key = title_key(seed_title);
-    // Full (uncleaned) seed title, to also catch re-uploads titled with a
-    // later `|` segment of the seed, e.g. seed "Rani Teri | Alade Teri…"
-    // vs a re-upload simply titled "Alade Teri…".
-    let seed_full_key = seed_title
-        .to_lowercase()
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut seen_ids = std::collections::HashSet::new();
-    let mut seen_titles = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for cand in candidates {
-        if out.len() >= limit {
-            break;
-        }
+    let seed_sig = title_signature(seed_title);
+    let seed_flavour = flavour_tokens(seed_title);
+    let history_sigs: Vec<TitleSignature> =
+        exclude_titles.iter().map(|t| title_signature(t)).collect();
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut scored: Vec<(f64, SearchCandidate, TitleSignature)> = Vec::new();
+    for input in inputs {
+        let cand = input.cand;
         if cand.id.is_empty()
             || exclude_ids.iter().any(|id| id == &cand.id)
             || !seen_ids.insert(cand.id.clone())
         {
             continue;
         }
-        if !(45..=1200).contains(&cand.duration_secs) {
+        if !(60..=600).contains(&cand.duration_secs) || is_blocked_title(&cand.title) {
             continue;
         }
-        let key = title_key(&cand.title);
-        if key.is_empty()
-            || key == seed_key
-            || (seed_key.split_whitespace().count() >= 2 && key.contains(&seed_key))
-            || (key.split_whitespace().count() >= 2 && seed_full_key.contains(&key))
-            || !seen_titles.insert(key.clone())
+        let sig = title_signature(&cand.title);
+        if sig.tokens.is_empty()
+            || same_song_signatures(&sig, &seed_sig)
+            || history_sigs.iter().any(|h| same_song_signatures(&sig, h))
         {
             continue;
         }
-        if ["jukebox", "nonstop", "non stop", "mashup", "compilation", "full album"]
-            .iter()
-            .any(|junk| key.contains(junk))
-        {
+        let common = sig.tokens.intersection(&seed_sig.tokens).count().min(4) as f64;
+        let mut score = common * 1.5;
+        score += match input.source {
+            RelatedSource::Mix => 8.0 - input.rank.min(28) as f64 * 0.25,
+            _ => 3.0 - input.rank.min(14) as f64 * 0.2 + input.qbonus,
+        };
+        let flav = flavour_tokens(&cand.title);
+        score += flav.intersection(&seed_flavour).count() as f64
+            - 2.0 * flav.difference(&seed_flavour).count() as f64;
+        if (120..=420).contains(&cand.duration_secs) {
+            score += 0.5;
+        }
+        scored.push((score, cand, sig));
+    }
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut out: Vec<SearchCandidate> = Vec::new();
+    let mut chosen_sigs: Vec<TitleSignature> = Vec::new();
+    for (_, cand, sig) in scored {
+        if out.len() >= limit {
+            break;
+        }
+        if chosen_sigs.iter().any(|s| same_song_signatures(&sig, s)) {
             continue;
         }
+        chosen_sigs.push(sig);
         out.push(cand);
     }
     out
+}
+
+/// Keep only usable related-song candidates from one plain search batch:
+/// no duplicates, not the seed song or its variants (lyrics/re-upload/
+/// word-order changes included), not same-song as excluded titles.
+pub fn filter_related_candidates(
+    candidates: Vec<SearchCandidate>,
+    seed_title: &str,
+    exclude_ids: &[String],
+    exclude_titles: &[String],
+    limit: usize,
+) -> Vec<SearchCandidate> {
+    let inputs = candidates
+        .into_iter()
+        .enumerate()
+        .map(|(rank, cand)| RelatedInput {
+            cand,
+            source: RelatedSource::Search,
+            rank,
+            qbonus: 0.0,
+        })
+        .collect();
+    rank_related_candidates(inputs, seed_title, exclude_ids, exclude_titles, limit)
 }
 
 #[derive(Clone)]
@@ -333,35 +681,127 @@ impl YouTubePlatform {
         Ok((first.id, first.title, first.duration_secs))
     }
 
-    /// Metadata-only related-song candidates for autoplay/suggestions.
-    /// Tries cleaned-title queries in order (plus the media-API search as
-    /// a fallback) until `limit` usable, non-excluded songs are found.
+    /// YouTube Mix (`RD<video_id>`) — YouTube's own related-songs list,
+    /// the Python bot's primary autoplay/suggestions source. Scraped
+    /// from the watch page's `ytInitialData` playlist panel.
+    pub async fn fetch_mix_candidates(&self, video_id: &str) -> Result<Vec<SearchCandidate>> {
+        let url = format!("https://www.youtube.com/watch?v={video_id}&list=RD{video_id}&hl=en");
+        let html = self
+            .http
+            .get(&url)
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        let marker = "var ytInitialData = ";
+        let start = html
+            .find(marker)
+            .ok_or_else(|| anyhow!("no ytInitialData in watch page"))?;
+        let rest = &html[start + marker.len()..];
+        let end = rest
+            .find(";</script>")
+            .ok_or_else(|| anyhow!("unterminated ytInitialData"))?;
+        let data: Value = serde_json::from_str(&rest[..end])?;
+        let mut found = Vec::new();
+        collect_playlist_renderers(&data, &mut found);
+        Ok(found)
+    }
+
+    /// Metadata-only related-song candidates for autoplay/suggestions,
+    /// following the Python bot's order: 1) YouTube Mix of the seed
+    /// video, 2) artist/movie segment searches, 3) media-API search,
+    /// 4) trending fallback searches. The seed song and its variants
+    /// (lyrics/re-upload/word-order) are never returned.
     pub async fn related_candidates(
         &self,
         seed_title: &str,
+        seed_id: Option<&str>,
         exclude_ids: &[String],
+        exclude_titles: &[String],
         limit: usize,
+        autoplay: bool,
     ) -> Vec<SearchCandidate> {
-        let mut all: Vec<SearchCandidate> = Vec::new();
-        for query in related_queries(seed_title) {
-            match self.search_youtube_native_multi(&query, 20).await {
-                Ok(mut found) => all.append(&mut found),
-                Err(e) => warn!("related search `{query}` failed: {e}"),
+        let mut inputs: Vec<RelatedInput> = Vec::new();
+        let push_batch = |inputs: &mut Vec<RelatedInput>,
+                              batch: Vec<SearchCandidate>,
+                              source: RelatedSource,
+                              qbonus: f64| {
+            for (rank, cand) in batch.into_iter().enumerate() {
+                if !inputs.iter().any(|i| i.cand.id == cand.id) {
+                    inputs.push(RelatedInput {
+                        cand,
+                        source,
+                        rank,
+                        qbonus,
+                    });
+                }
             }
-            let filtered =
-                filter_related_candidates(all.clone(), seed_title, exclude_ids, limit);
-            if filtered.len() >= limit {
-                return filtered;
+        };
+        let ranked = |inputs: &Vec<RelatedInput>| {
+            // rank_related_candidates consumes; clone the cheap fields.
+            let cloned: Vec<RelatedInput> = inputs
+                .iter()
+                .map(|i| RelatedInput {
+                    cand: i.cand.clone(),
+                    source: i.source,
+                    rank: i.rank,
+                    qbonus: i.qbonus,
+                })
+                .collect();
+            rank_related_candidates(cloned, seed_title, exclude_ids, exclude_titles, limit)
+        };
+        let enough = |picks: &Vec<SearchCandidate>| {
+            if autoplay {
+                !picks.is_empty()
+            } else {
+                picks.len() >= limit
+            }
+        };
+
+        // 1) YouTube Mix of the seed video.
+        if let Some(vid) = seed_id.filter(|id| {
+            id.len() == 11
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        }) {
+            match self.fetch_mix_candidates(vid).await {
+                Ok(found) => push_batch(&mut inputs, found, RelatedSource::Mix, 0.0),
+                Err(e) => warn!("youtube mix for {vid} failed: {e}"),
+            }
+            let picks = ranked(&inputs);
+            if enough(&picks) {
+                return picks;
             }
         }
 
-        // Media-API search fallback (native HTML search may be blocked).
+        // 2) Artist/movie segment searches.
+        for (i, query) in related_queries(seed_title).into_iter().enumerate() {
+            match self.search_youtube_native_multi(&query, 15).await {
+                Ok(found) => push_batch(
+                    &mut inputs,
+                    found,
+                    RelatedSource::Search,
+                    (1.5 - 0.5 * i as f64).max(0.0),
+                ),
+                Err(e) => warn!("related search `{query}` failed: {e}"),
+            }
+        }
+        let picks = ranked(&inputs);
+        if enough(&picks) {
+            return picks;
+        }
+
+        // 3) Media-API search fallback (native HTML search may be blocked).
         if let Ok(search_res) = self.api.search(&clean_song_title(seed_title), 10).await {
             let items = search_res
                 .get("results")
                 .or_else(|| search_res.get("items"))
                 .and_then(|v| v.as_array());
             if let Some(items) = items {
+                let mut batch = Vec::new();
                 for item in items {
                     let id = item
                         .get("id")
@@ -382,37 +822,83 @@ impl YouTubePlatform {
                         })
                         .unwrap_or(0);
                     if !id.is_empty() && !title.is_empty() {
-                        all.push(SearchCandidate {
+                        batch.push(SearchCandidate {
                             id,
                             title,
                             duration_secs,
                         });
                     }
                 }
+                push_batch(&mut inputs, batch, RelatedSource::Search, 0.0);
             }
         }
-        filter_related_candidates(all, seed_title, exclude_ids, limit)
+        let picks = ranked(&inputs);
+        if enough(&picks) {
+            return picks;
+        }
+
+        // 4) Trending fallback (not related, but better than silence /
+        // repeating the same song), shuffled like the Python bot.
+        use chrono::Datelike;
+        use rand::seq::SliceRandom;
+        let year = chrono::Utc::now().year();
+        let mut fallback = vec![
+            format!("new hindi song {year}"),
+            "bollywood hit song".to_string(),
+            "romantic hindi song".to_string(),
+            "latest bollywood song".to_string(),
+        ];
+        fallback.shuffle(&mut rand::thread_rng());
+        for chunk in fallback.chunks(2) {
+            for query in chunk {
+                match self.search_youtube_native_multi(query, 15).await {
+                    Ok(found) => push_batch(&mut inputs, found, RelatedSource::Fallback, 0.0),
+                    Err(e) => warn!("fallback search `{query}` failed: {e}"),
+                }
+            }
+            let picks = ranked(&inputs);
+            if enough(&picks) {
+                return picks;
+            }
+        }
+        ranked(&inputs)
     }
 
-    /// Resolve the first related candidate whose stream actually works.
-    /// Never returns the seed/excluded song; errors when nothing usable
-    /// is found so autoplay can stop instead of repeating the same track.
+    /// Resolve a related candidate whose stream actually works. The
+    /// pick is randomised among the top 3 scored candidates (Python
+    /// `_pick_best`) so autoplay does not always take the same next
+    /// song; if a stream fails the rest are tried in ranked order.
+    /// Never returns the seed/excluded song or a same-song variant.
     pub async fn resolve_related(
         &self,
         seed_title: &str,
+        seed_id: Option<&str>,
         exclude_ids: &[String],
+        exclude_titles: &[String],
     ) -> Result<TrackMetadata> {
-        let candidates = self.related_candidates(seed_title, exclude_ids, 8).await;
+        let mut candidates = self
+            .related_candidates(seed_title, seed_id, exclude_ids, exclude_titles, 8, true)
+            .await;
         if candidates.is_empty() {
             return Err(anyhow!(
                 "no related songs found for `{}`",
                 clean_song_title(seed_title)
             ));
         }
+        {
+            use rand::seq::SliceRandom;
+            let top = candidates.len().min(3);
+            candidates[..top].shuffle(&mut rand::thread_rng());
+        }
         let mut last_err = String::new();
         for cand in candidates {
             match self
-                .resolve_by_video_id(&cand.id, false, Some(cand.title.clone()), cand.duration_secs)
+                .resolve_by_video_id(
+                    &cand.id,
+                    false,
+                    Some(cand.title.clone()),
+                    cand.duration_secs,
+                )
                 .await
             {
                 Ok(meta)
@@ -421,7 +907,11 @@ impl YouTubePlatform {
                         .as_deref()
                         .map(|u| !u.is_empty())
                         .unwrap_or(false)
-                        && !exclude_ids.iter().any(|id| id == &meta.id) =>
+                        && !exclude_ids.iter().any(|id| id == &meta.id)
+                        && !same_song_titles(&meta.title, seed_title)
+                        && !exclude_titles
+                            .iter()
+                            .any(|t| same_song_titles(&meta.title, t)) =>
                 {
                     return Ok(meta);
                 }
@@ -435,7 +925,11 @@ impl YouTubePlatform {
         Err(anyhow!("no playable related song found: {last_err}"))
     }
 
-    pub async fn search_and_resolve(&self, query_or_url: &str, video: bool) -> Result<TrackMetadata> {
+    pub async fn search_and_resolve(
+        &self,
+        query_or_url: &str,
+        video: bool,
+    ) -> Result<TrackMetadata> {
         let kind = if video { "video" } else { "audio" };
 
         if query_or_url.contains("youtube.com/playlist") {
@@ -449,7 +943,9 @@ impl YouTubePlatform {
         // 2. Native Pure-Rust YouTube Search -> resolve videoId via Aoi Music API
         match self.search_youtube_native(query_or_url).await {
             Ok((vid, title, dur)) => {
-                return self.resolve_by_video_id(&vid, video, Some(title), dur).await;
+                return self
+                    .resolve_by_video_id(&vid, video, Some(title), dur)
+                    .await;
             }
             Err(e) => {
                 warn!("Native YouTube search failed for `{query_or_url}`: {e}");
@@ -486,16 +982,16 @@ impl YouTubePlatform {
                 if vid == "unknown" || stream_url.as_deref().map(|u| u.is_empty()).unwrap_or(true) {
                     warn!("AoiMusic /v1/search gave no playable stream for `{query_or_url}`");
                 } else {
-                return Ok(TrackMetadata {
-                    id: vid.clone(),
-                    title,
-                    duration_secs: dur,
-                    duration_label: seconds_to_time(dur),
-                    thumbnail: Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")),
-                    source_url: url,
-                    stream_url,
-                    platform: "youtube",
-                });
+                    return Ok(TrackMetadata {
+                        id: vid.clone(),
+                        title,
+                        duration_secs: dur,
+                        duration_label: seconds_to_time(dur),
+                        thumbnail: Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")),
+                        source_url: url,
+                        stream_url,
+                        platform: "youtube",
+                    });
                 }
             }
         }
@@ -585,7 +1081,13 @@ impl YouTubePlatform {
             "bestaudio/best"
         };
         let mut cmd = Command::new("yt-dlp");
-        cmd.args(["--no-playlist", "-f", fmt, "--dump-single-json", "--no-warnings"]);
+        cmd.args([
+            "--no-playlist",
+            "-f",
+            fmt,
+            "--dump-single-json",
+            "--no-warnings",
+        ]);
         if let Some(ref proxy) = self.proxy_url {
             cmd.args(["--proxy", proxy]);
         }
@@ -645,6 +1147,58 @@ impl YouTubePlatform {
             stream_url,
             platform: "youtube",
         })
+    }
+}
+
+/// Text of a YouTube `simpleText`/`runs` node.
+fn yt_text(node: Option<&Value>) -> String {
+    let Some(node) = node else {
+        return String::new();
+    };
+    if let Some(s) = node.get("simpleText").and_then(|v| v.as_str()) {
+        return s.to_string();
+    }
+    node.get("runs")
+        .and_then(|r| r.as_array())
+        .map(|runs| {
+            runs.iter()
+                .filter_map(|r| r.get("text").and_then(|t| t.as_str()))
+                .collect::<String>()
+        })
+        .unwrap_or_default()
+}
+
+/// Collect every `playlistPanelVideoRenderer` (YouTube Mix panel) in
+/// ytInitialData, in document order.
+fn collect_playlist_renderers(val: &Value, out: &mut Vec<SearchCandidate>) {
+    match val {
+        Value::Object(map) => {
+            if let Some(vr) = map
+                .get("playlistPanelVideoRenderer")
+                .and_then(|v| v.as_object())
+            {
+                if let Some(vid) = vr.get("videoId").and_then(|v| v.as_str()) {
+                    let title = yt_text(vr.get("title"));
+                    let dur = YouTubePlatform::parse_duration_label(&yt_text(vr.get("lengthText")));
+                    if !title.trim().is_empty() && !out.iter().any(|c| c.id == vid) {
+                        out.push(SearchCandidate {
+                            id: vid.to_string(),
+                            title,
+                            duration_secs: dur,
+                        });
+                    }
+                }
+            }
+            for v in map.values() {
+                collect_playlist_renderers(v, out);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                collect_playlist_renderers(v, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -715,11 +1269,15 @@ mod tests {
             Some("dQw4w9WgXcQ")
         );
         assert_eq!(
-            YouTubePlatform::extract_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123").as_deref(),
+            YouTubePlatform::extract_video_id(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123"
+            )
+            .as_deref(),
             Some("dQw4w9WgXcQ")
         );
         assert_eq!(
-            YouTubePlatform::extract_playlist_id("https://www.youtube.com/playlist?list=PL999XYZ").as_deref(),
+            YouTubePlatform::extract_playlist_id("https://www.youtube.com/playlist?list=PL999XYZ")
+                .as_deref(),
             Some("PL999XYZ")
         );
     }
@@ -773,11 +1331,39 @@ mod tests {
     }
 
     #[test]
-    fn related_queries_use_cleaned_title() {
-        let queries = related_queries("Rani Teri | Instagram Viral Song | Trending Songs 2026");
-        assert_eq!(queries[0], "Rani Teri song");
-        assert!(queries.iter().all(|q| !q.contains("Instagram")));
-        assert!(queries.iter().all(|q| !q.contains("2026")));
+    fn related_queries_use_artist_movie_segments() {
+        // Python `_build_queries`: "Song | Movie | Artist" searches the
+        // artist/movie parts, not the song name itself.
+        let queries = related_queries("Tum Hi Ho | Aashiqui 2 | Arijit Singh");
+        assert_eq!(
+            queries[0],
+            "Arijit Singh song -jukebox -nonstop -mashup -playlist"
+        );
+        assert!(queries.iter().any(|q| q.starts_with("Aashiqui 2 song")));
+        assert!(queries.iter().all(|q| !q.starts_with("Tum Hi Ho")));
+    }
+
+    #[test]
+    fn same_song_catches_lyrics_and_word_order_variants() {
+        // Raj's live bug (2026-12-15): skipping this song autoplayed
+        // its lyrics version — different id, artist first, "(Lyrics)".
+        assert!(same_song_titles(
+            "Tu Hai Kahan by AUR | تو ہے کہاں (Official Music Video)",
+            "AUR - Tu hai kahan (Lyrics)"
+        ));
+        assert!(same_song_titles(
+            "AUR - Tu hai kahan (Lyrics)",
+            "Tu Hai Kahan by AUR | تو ہے کہاں (Official Music Video)"
+        ));
+        // Same artist, different song: only "aur" in common, keep it.
+        assert!(!same_song_titles(
+            "Tu Hai Kahan by AUR | تو ہے کہاں (Official Music Video)",
+            "Shikayat by AUR | شکایت (Official Music Video)"
+        ));
+        assert!(!same_song_titles(
+            "Tu Hai Kahan by AUR",
+            "Afusic - Pal Pal (Official Music Video)"
+        ));
     }
 
     fn cand(id: &str, title: &str, dur: u64) -> SearchCandidate {
@@ -807,10 +1393,75 @@ mod tests {
             candidates,
             "Rani Teri | Alade Teri Gutt Lameri | Instagram Viral Song | Trending Songs 2026",
             &["sameid00001".to_string(), "recent00001".to_string()],
+            &[],
             5,
         );
         let ids: Vec<&str> = picked.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, vec!["next0000001", "next0000002"]);
+    }
+
+    #[test]
+    fn filter_rejects_lyrics_variant_and_dedupes_suggestions() {
+        // Autoplay pick + SUGGEST list for Raj's exact live case: the
+        // lyrics version must not appear, a same-artist different song
+        // must, and two variants of one suggestion collapse to one.
+        let candidates = vec![
+            cand("lyrics00001", "AUR - Tu hai kahan (Lyrics)", 264),
+            cand(
+                "sameid00002",
+                "Tu Hai Kahan by AUR (Official Music Video)",
+                264,
+            ),
+            cand(
+                "palpal00001",
+                "Afusic - Pal Pal (Official Music Video)",
+                148,
+            ),
+            cand("palpal00002", "Pal Pal - Afusic (Lyrics)", 150),
+            cand(
+                "shikayat001",
+                "Shikayat by AUR | شکایت (Official Music Video)",
+                273,
+            ),
+            cand("oldvar00001", "Finding Her - Kushagra (Lyrics)", 213),
+        ];
+        let picked = filter_related_candidates(
+            candidates,
+            "Tu Hai Kahan by AUR | تو ہے کہاں (Official Music Video)",
+            &["sameid00002".to_string()],
+            // Finding Her was played earlier; its lyrics variant is out.
+            &["Finding Her (Jana Mere Sawalon Ka Manzar Tu) : Kushagra | Vanshika".to_string()],
+            5,
+        );
+        let ids: Vec<&str> = picked.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&"shikayat001"));
+        assert!(ids.iter().filter(|id| id.starts_with("palpal")).count() == 1);
+    }
+
+    #[test]
+    fn collects_mix_playlist_renderers() {
+        let sample = serde_json::json!({
+            "contents": [
+                { "playlistPanelVideoRenderer": {
+                    "videoId": "aaaaaaaaaaa",
+                    "title": { "simpleText": "Tu Hai Kahan by AUR" },
+                    "lengthText": { "simpleText": "4:24" }
+                }},
+                { "playlistPanelVideoWrapperRenderer": { "primaryRenderer": {
+                    "playlistPanelVideoRenderer": {
+                        "videoId": "bbbbbbbbbbb",
+                        "title": { "runs": [{ "text": "Afusic - Pal Pal" }] },
+                        "lengthText": { "simpleText": "2:28" }
+                    }
+                }}}
+            ]
+        });
+        let mut found = Vec::new();
+        collect_playlist_renderers(&sample, &mut found);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[1].title, "Afusic - Pal Pal");
+        assert_eq!(found[1].duration_secs, 148);
     }
 
     #[test]

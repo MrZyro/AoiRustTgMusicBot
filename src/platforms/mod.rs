@@ -102,11 +102,13 @@ impl Platforms {
     pub async fn related_suggestions(
         &self,
         seed_title: &str,
+        seed_id: Option<&str>,
         exclude_ids: &[String],
+        exclude_titles: &[String],
         limit: usize,
     ) -> Vec<youtube::SearchCandidate> {
         self.youtube
-            .related_candidates(seed_title, exclude_ids, limit)
+            .related_candidates(seed_title, seed_id, exclude_ids, exclude_titles, limit, false)
             .await
     }
 
@@ -123,8 +125,16 @@ impl Platforms {
         let mut exclude_ids = queue.recent_ids(chat_id);
         exclude_ids.extend(queue.list(chat_id).into_iter().map(|t| t.id));
         exclude_ids.push(seed.id.clone());
+        // Title history catches same-song variants (lyrics/re-upload)
+        // of recently played and queued tracks, like the Python bot.
+        let mut exclude_titles = queue.recent_titles(chat_id);
+        exclude_titles.extend(queue.list(chat_id).into_iter().map(|t| t.title));
 
-        let meta = match self.youtube.resolve_related(&seed.title, &exclude_ids).await {
+        let meta = match self
+            .youtube
+            .resolve_related(&seed.title, Some(&seed.id), &exclude_ids, &exclude_titles)
+            .await
+        {
             Ok(meta) => meta,
             Err(e) => {
                 warn!("autoplay: no related song for chat {chat_id} after `{}`: {e}", seed.title);
@@ -147,6 +157,9 @@ impl Platforms {
         };
         match queue.enqueue(chat_id, track.clone(), false) {
             Ok(_) => {
+                // Record the pick immediately (Python `_finalize`) so a
+                // later autoplay/suggest round cannot repeat it.
+                queue.record_recent_track(chat_id, &track);
                 info!(
                     "autoplay: queued `{}` in chat {chat_id} after `{}`",
                     track.title, seed.title

@@ -703,14 +703,18 @@ pub async fn handle_play_callback(
             .answer_callback(&q.id.0, Some("✨ Fetching song suggestions..."), false)
             .await;
 
-        let seed_title = state
-            .queue
-            .current(chat_id)
-            .map(|t| t.title)
+        let seed = state.queue.current(chat_id);
+        let seed_title = seed
+            .as_ref()
+            .map(|t| t.title.clone())
             .unwrap_or_else(|| "trending music".to_string());
-        // Never suggest the current, queued or recently played songs.
+        let seed_id = seed.as_ref().map(|t| t.id.clone());
+        // Never suggest the current, queued or recently played songs —
+        // including same-song variants (lyrics/re-upload) of them.
         let mut exclude_ids = state.queue.recent_ids(chat_id);
         exclude_ids.extend(state.queue.list(chat_id).into_iter().map(|t| t.id));
+        let mut exclude_titles = state.queue.recent_titles(chat_id);
+        exclude_titles.extend(state.queue.list(chat_id).into_iter().map(|t| t.title));
 
         let mut kb: RichKeyboard = Vec::new();
         let mut lines = vec![format!(
@@ -724,7 +728,7 @@ pub async fn handle_play_callback(
         // the whole suggestions list.
         let suggestions = state
             .platforms
-            .related_suggestions(&seed_title, &exclude_ids, 5)
+            .related_suggestions(&seed_title, seed_id.as_deref(), &exclude_ids, &exclude_titles, 5)
             .await;
         if suggestions.is_empty() {
             lines.push("<i>No suggestions available right now — use /play &lt;song&gt;.</i>".into());

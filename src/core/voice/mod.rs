@@ -231,27 +231,9 @@ impl VoiceEngine {
                 if let (Some(prev), Some(platforms), Some(queue)) =
                     (finished.clone(), self.platforms.get(), self.queue.get())
                 {
-                    let query = format!("{} mix", prev.title);
-                    if let Ok(meta) = platforms.resolve_any(&query, false).await {
-                        if let Some(stream_url) = meta.stream_url.clone().filter(|u| !u.is_empty()) {
-                            let track = QueuedTrack {
-                                id: meta.id.clone(),
-                                title: meta.title.clone(),
-                                duration_secs: meta.duration_secs,
-                                duration_label: meta.duration_label.clone(),
-                                stream_url,
-                                source_url: Some(meta.source_url.clone()),
-                                thumbnail: meta.thumbnail.clone(),
-                                kind: StreamKind::Audio,
-                                requested_by: "Autoplay".to_string(),
-                                requested_by_id: 0,
-                                position_secs: 0,
-                            };
-                            if queue.enqueue(chat_id, track.clone(), false).is_ok() {
-                                next = Some(track);
-                            }
-                        }
-                    }
+                    // Related-song pick that excludes the finished track
+                    // and recent history — never replays the same song.
+                    next = platforms.autoplay_next(queue, chat_id, &prev).await;
                 }
             }
         }

@@ -73,12 +73,19 @@ pub fn source_label(kind: StreamKind) -> &'static str {
 }
 
 /// Build the Up Next block matching `rich_panels.py:_next_html`.
-pub fn next_html(tracks: &[QueuedTrack]) -> String {
+pub fn next_html(tracks: &[QueuedTrack], autoplay: bool) -> String {
     if tracks.len() <= 1 {
-        format!(
-            "{} <i>ᴜᴘ ɴᴇxᴛ : ǫᴜᴇᴜᴇ ɪs ᴇᴍᴘᴛʏ — ᴜsᴇ /play ᴏʀ ᴛᴜʀɴ ᴏɴ ᴀᴜᴛᴏᴘʟᴀʏ</i>",
-            pe("MUSIC_SINGLE")
-        )
+        if autoplay {
+            format!(
+                "{} <i>ᴜᴘ ɴᴇxᴛ : ᴀᴜᴛᴏᴘʟᴀʏ ᴡɪʟʟ ᴀᴅᴅ ᴀ sɪᴍɪʟᴀʀ sᴏɴɢ</i>",
+                pe("MUSIC_SINGLE")
+            )
+        } else {
+            format!(
+                "{} <i>ᴜᴘ ɴᴇxᴛ : ǫᴜᴇᴜᴇ ɪs ᴇᴍᴘᴛʏ — ᴜsᴇ /play ᴏʀ ᴛᴜʀɴ ᴏɴ ᴀᴜᴛᴏᴘʟᴀʏ</i>",
+                pe("MUSIC_SINGLE")
+            )
+        }
     } else {
         let next = &tracks[1];
         let safe_title = escape_html(&next.title);
@@ -96,7 +103,7 @@ pub fn next_html(tracks: &[QueuedTrack]) -> String {
 }
 
 /// Build the exact Now Playing HTML caption matching `rich_panels.py:_body`.
-pub fn now_playing_body(track: &QueuedTrack, tracks: &[QueuedTrack]) -> String {
+pub fn now_playing_body(track: &QueuedTrack, tracks: &[QueuedTrack], autoplay: bool) -> String {
     let safe_title = escape_html(&track.title);
     let title_link = match track.source_url.as_deref() {
         Some(u) if !u.is_empty() => format!("<a href=\"{}\">{safe_title}</a>", escape_html(u)),
@@ -105,7 +112,7 @@ pub fn now_playing_body(track: &QueuedTrack, tracks: &[QueuedTrack]) -> String {
     let dur = escape_html(&track.duration_label);
     let user = escape_html(&track.requested_by);
     let src = source_label(track.kind);
-    let up_next = next_html(tracks);
+    let up_next = next_html(tracks, autoplay);
 
     format!(
         "<blockquote>{eq} <b>sᴛᴀʀᴛᴇᴅ sᴛʀᴇᴀᴍɪɴɢ</b> {notes}\n\n\
@@ -374,7 +381,7 @@ impl PanelManager {
         }
 
         let tracks = queue.list(chat_id);
-        let caption = now_playing_body(track, &tracks);
+        let caption = now_playing_body(track, &tracks, autoplay);
         let played = fmt_secs(track.position_secs);
         let pct = if track.duration_secs > 0 {
             (track.position_secs as f64 / track.duration_secs as f64) * 100.0
@@ -471,7 +478,7 @@ impl PanelManager {
                 )
             }
         };
-        let caption = now_playing_body(&track, &tracks);
+        let caption = now_playing_body(&track, &tracks, autoplay);
         let _ = tg
             .edit_message(
                 chat_id,
@@ -608,5 +615,14 @@ mod tests {
         let p2 = menu_pages_rows(-1001, "vid123", 2, false);
         assert_eq!(p2[0][0].text, "-10s");
         assert_eq!(p2[1][1].text, "+30s");
+    }
+
+    #[test]
+    fn next_html_respects_autoplay_state() {
+        // Autoplay ON + empty queue must not say "turn on autoplay".
+        let on = next_html(&[], true);
+        assert!(on.contains("ᴀᴜᴛᴏᴘʟᴀʏ ᴡɪʟʟ ᴀᴅᴅ"), "{on}");
+        let off = next_html(&[], false);
+        assert!(off.contains("ᴛᴜʀɴ ᴏɴ ᴀᴜᴛᴏᴘʟᴀʏ"), "{off}");
     }
 }

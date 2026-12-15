@@ -90,6 +90,7 @@ pub async fn handle_admin_music_command(
         }
         "skip" => {
             let count = args.trim().parse::<usize>().unwrap_or(1).max(1);
+            let seed = state.queue.current(target_chat);
             let mut next = state.queue.skip_n(target_chat, count);
             let mut started: Option<crate::core::music::QueuedTrack> = None;
             while let Some(track) = next.take() {
@@ -99,6 +100,25 @@ pub async fn handle_admin_music_command(
                         tracing::warn!("skip: track failed in {target_chat}: {e}");
                         state.queue.remove_track(target_chat, &track.id);
                         next = state.queue.current(target_chat);
+                    }
+                }
+            }
+            // Skipping the last track with autoplay ON brings a similar
+            // song instead of ending the session.
+            if started.is_none() && autoplay {
+                if let Some(seed) = seed {
+                    if let Some(track) = state
+                        .platforms
+                        .autoplay_next(&state.queue, target_chat, &seed)
+                        .await
+                    {
+                        match crate::plugins::play::start_playback(bot, state, target_chat, &track).await {
+                            Ok(()) => started = Some(track),
+                            Err(e) => {
+                                tracing::warn!("skip autoplay failed in {target_chat}: {e}");
+                                state.queue.remove_track(target_chat, &track.id);
+                            }
+                        }
                     }
                 }
             }
@@ -238,7 +258,16 @@ pub async fn handle_admin_music_command(
             let required = state.config.vote_skip_limit.max(1);
             let (count, passed) = state.queue.vote_skip(target_chat, uid, required);
             if passed {
-                let next = state.queue.advance(target_chat);
+                let seed = state.queue.current(target_chat);
+                let mut next = state.queue.advance(target_chat);
+                if next.is_none() && autoplay {
+                    if let Some(seed) = seed {
+                        next = state
+                            .platforms
+                            .autoplay_next(&state.queue, target_chat, &seed)
+                            .await;
+                    }
+                }
                 if let Some(track) = next {
                     let _ = crate::plugins::play::start_playback(bot, state, target_chat, &track).await;
                     let _ = state
@@ -462,7 +491,17 @@ pub async fn handle_admin_callback(
                 .tg_rich
                 .answer_callback(&q.id.0, Some("✅ Vote-skip passed!"), false)
                 .await;
-            if let Some(next) = state.queue.advance(chat_id) {
+            let seed = state.queue.current(chat_id);
+            let mut next = state.queue.advance(chat_id);
+            if next.is_none() && autoplay {
+                if let Some(seed) = seed {
+                    next = state
+                        .platforms
+                        .autoplay_next(&state.queue, chat_id, &seed)
+                        .await;
+                }
+            }
+            if let Some(next) = next {
                 let _ = crate::plugins::play::start_playback(bot, state, chat_id, &next).await;
                 let _ = state
                     .panels
@@ -566,7 +605,17 @@ pub async fn handle_admin_callback(
                     .tg_rich
                     .answer_callback(&q.id.0, Some("⏭ Skipped"), false)
                     .await;
-                if let Some(next) = state.queue.advance(chat_id) {
+                let seed = state.queue.current(chat_id);
+                let mut next = state.queue.advance(chat_id);
+                if next.is_none() && autoplay {
+                    if let Some(seed) = seed {
+                        next = state
+                            .platforms
+                            .autoplay_next(&state.queue, chat_id, &seed)
+                            .await;
+                    }
+                }
+                if let Some(next) = next {
                     let _ = crate::plugins::play::start_playback(bot, state, chat_id, &next).await;
                     let _ = state
                         .panels

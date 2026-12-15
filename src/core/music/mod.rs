@@ -8,6 +8,9 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 pub const MAX_QUEUE_PER_CHAT: usize = 250;
+/// How many recently finished/skipped track ids to remember per chat so
+/// autoplay/suggestions do not immediately repeat them.
+pub const MAX_RECENT_PER_CHAT: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StreamKind {
@@ -48,6 +51,9 @@ pub struct ChatQueue {
     pub muted: bool,
     pub autoplay: bool,
     pub vote_skips: HashSet<u64>,
+    /// Ids of tracks that already finished/were skipped in this chat
+    /// (oldest first, capped at `MAX_RECENT_PER_CHAT`).
+    pub recent_ids: VecDeque<String>,
 }
 
 impl Default for ChatQueue {
@@ -59,6 +65,20 @@ impl Default for ChatQueue {
             muted: false,
             autoplay: false,
             vote_skips: HashSet::new(),
+            recent_ids: VecDeque::new(),
+        }
+    }
+}
+
+impl ChatQueue {
+    fn record_recent(&mut self, track_id: &str) {
+        if track_id.is_empty() {
+            return;
+        }
+        self.recent_ids.retain(|id| id != track_id);
+        self.recent_ids.push_back(track_id.to_string());
+        while self.recent_ids.len() > MAX_RECENT_PER_CHAT {
+            self.recent_ids.pop_front();
         }
     }
 }
@@ -78,7 +98,9 @@ impl QueueManager {
         if force_front {
             // Force-play REPLACES the current track. Previously the old
             // track stayed at position 1 and replayed right after.
-            entry.tracks.pop_front();
+            if let Some(replaced) = entry.tracks.pop_front() {
+                entry.record_recent(&replaced.id.clone());
+            }
             entry.tracks.push_front(track);
             entry.vote_skips.clear();
             entry.paused = false;
@@ -137,13 +159,16 @@ impl QueueManager {
             }
             LoopMode::Queue => {
                 if let Some(mut finished) = entry.tracks.pop_front() {
+                    entry.record_recent(&finished.id.clone());
                     finished.position_secs = 0;
                     entry.tracks.push_back(finished);
                 }
                 entry.tracks.front().cloned()
             }
             _ => {
-                entry.tracks.pop_front();
+                if let Some(finished) = entry.tracks.pop_front() {
+                    entry.record_recent(&finished.id.clone());
+                }
                 entry.tracks.front().cloned()
             }
         }
@@ -154,9 +179,27 @@ impl QueueManager {
         entry.vote_skips.clear();
         entry.paused = false;
         for _ in 0..count.max(1) {
-            entry.tracks.pop_front();
+            if let Some(skipped) = entry.tracks.pop_front() {
+                entry.record_recent(&skipped.id.clone());
+            }
         }
         entry.tracks.front().cloned()
+    }
+
+    /// Recently finished/skipped track ids for this chat (oldest first).
+    pub fn recent_ids(&self, chat_id: i64) -> Vec<String> {
+        self.chats
+            .get(&chat_id)
+            .map(|q| q.recent_ids.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Remember a track as recently played (e.g. force-play replaced it).
+    pub fn record_recent(&self, chat_id: i64, track_id: &str) {
+        self.chats
+            .entry(chat_id)
+            .or_default()
+            .record_recent(track_id);
     }
 
     pub fn replay_current(&self, chat_id: i64) -> Option<QueuedTrack> {
@@ -318,5 +361,27 @@ mod tests {
         assert_eq!((cnt, quorum), (1, false));
         let (cnt, quorum) = qm.vote_skip(-1001, 200, 2);
         assert_eq!((cnt, quorum), (2, true));
+    }
+
+    #[test]
+    fn recent_history_tracks_finished_and_skipped() {
+        let qm = QueueManager::new();
+        for id in ["1", "2", "3", "4"] {
+            qm.enqueue(-1002, sample_track(id), false).unwrap();
+        }
+        // Track 1 finishes, track 2 is skipped: both land in history.
+        assert_eq!(qm.advance(-1002).unwrap().id, "2");
+        assert_eq!(qm.skip_n(-1002, 1).unwrap().id, "3");
+        assert_eq!(qm.recent_ids(-1002), vec!["1".to_string(), "2".to_string()]);
+
+        // Re-recording moves the id to the back instead of duplicating it,
+        // and the history is capped.
+        qm.record_recent(-1002, "1");
+        assert_eq!(qm.recent_ids(-1002), vec!["2".to_string(), "1".to_string()]);
+        for i in 0..30 {
+            qm.record_recent(-1002, &format!("x{i}"));
+        }
+        assert_eq!(qm.recent_ids(-1002).len(), MAX_RECENT_PER_CHAT);
+        assert_eq!(qm.recent_ids(-1002).last().map(String::as_str), Some("x29"));
     }
 }

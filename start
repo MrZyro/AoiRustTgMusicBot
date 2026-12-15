@@ -7,7 +7,9 @@ export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/cargo/bin:$PATH"
 # 0. Fast-path: Run prebuilt binary immediately if present or downloadable from GitHub Releases (2-second boot!)
 # Reuse a cached binary only if it was built for this source tree.
 # (An old no-voice binary left in the folder must never shadow new code.)
-SRC_STAMP="$(cat Cargo.toml src/main.rs 2>/dev/null | cksum | awk '{print $1"-"$2}')"
+# Stamp covers ALL Rust sources, not just main.rs — otherwise a fix in
+# any other file would still boot the stale cached binary on restart.
+SRC_STAMP="$({ cat Cargo.toml Cargo.lock 2>/dev/null; find src -name '*.rs' -type f -print0 2>/dev/null | sort -z | xargs -0 cat 2>/dev/null; } | cksum | awk '{print $1"-"$2}')"
 if [ -x "./aoitgmusicbot" ] && [ "$(cat .aoi-binary-stamp 2>/dev/null || true)" = "$SRC_STAMP" ]; then
   exec ./aoitgmusicbot
 fi

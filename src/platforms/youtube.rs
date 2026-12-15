@@ -12,6 +12,188 @@ use std::process::Stdio;
 use tokio::process::Command;
 use tracing::warn;
 
+/// One metadata-only search result (no stream resolved yet).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchCandidate {
+    pub id: String,
+    pub title: String,
+    pub duration_secs: u64,
+}
+
+/// Strip the junk YouTube titles carry ("| Instagram Viral Song",
+/// "Trending Songs 2026", "(Official Video)", ...) down to the song name,
+/// so related-song searches match other songs instead of only this video.
+pub fn clean_song_title(title: &str) -> String {
+    // Drop bracketed segments: [HD], (Official Video), {Lyrics}, ...
+    let bracket_re = Regex::new(r"[\[\({][^\]\)}]*[\]\)}]").unwrap();
+    let no_brackets = bracket_re.replace_all(title, " ");
+
+    // Keep the first `|` segment with real text — later segments are
+    // almost always promo junk ("Instagram Viral Song | Trending 2026").
+    let mut base = no_brackets
+        .split('|')
+        .map(str::trim)
+        .find(|s| s.chars().filter(|c| c.is_alphanumeric()).count() >= 3)
+        .unwrap_or("")
+        .to_string();
+    if base.is_empty() {
+        base = no_brackets.trim().to_string();
+    }
+
+    const JUNK_PHRASES: &[&str] = &[
+        "instagram viral song",
+        "viral song",
+        "trending songs",
+        "trending song",
+        "official music video",
+        "official video",
+        "official audio",
+        "official song",
+        "full video song",
+        "full song",
+        "video song",
+        "audio song",
+        "lyrical video",
+        "lyrical song",
+        "lyrics video",
+        "new punjabi song",
+        "new hindi song",
+        "new song",
+        "latest song",
+        "punjabi song",
+        "hindi song",
+        "haryanvi song",
+        "bhojpuri song",
+        "official",
+        "lyrical",
+        "lyrics",
+        "full hd",
+        "4k",
+        "hd",
+    ];
+    let mut lower = base.to_lowercase();
+    for phrase in JUNK_PHRASES {
+        if let Some(pos) = lower.find(phrase) {
+            base.replace_range(pos..pos + phrase.len(), " ");
+            lower = base.to_lowercase();
+        }
+    }
+
+    // Drop a trailing year left behind by e.g. "Trending Songs 2026".
+    let year_re = Regex::new(r"\b(19|20)\d{2}\b").unwrap();
+    let cleaned = year_re.replace_all(&base, " ");
+    let cleaned = cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_matches(|c: char| matches!(c, '-' | '–' | '—' | ':' | ',' | ' '))
+        .to_string();
+
+    if cleaned.chars().filter(|c| c.is_alphanumeric()).count() >= 3 {
+        cleaned
+    } else {
+        title.trim().to_string()
+    }
+}
+
+/// Comparison key for "is this the same song?" checks.
+fn title_key(title: &str) -> String {
+    clean_song_title(title)
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Search queries to find songs related to `seed_title`, best first.
+pub fn related_queries(seed_title: &str) -> Vec<String> {
+    let cleaned = clean_song_title(seed_title);
+    let mut queries = vec![format!("{cleaned} song"), format!("{cleaned} similar songs")];
+    // "Artist - Song" / "Song - Artist": also search the shorter side
+    // (usually the artist) for more of their songs.
+    if let Some((left, right)) = cleaned.split_once(" - ") {
+        let (left, right) = (left.trim(), right.trim());
+        if !left.is_empty() && !right.is_empty() {
+            let artistish = if left.split_whitespace().count() <= right.split_whitespace().count() {
+                left
+            } else {
+                right
+            };
+            queries.push(format!("{artistish} songs"));
+        }
+    } else {
+        // No separator: the first two words are often the hook/artist.
+        let head: Vec<&str> = cleaned.split_whitespace().take(2).collect();
+        if head.len() == 2 {
+            queries.push(format!("{} songs", head.join(" ")));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    queries.retain(|q| !q.trim().is_empty() && seen.insert(q.to_lowercase()));
+    queries
+}
+
+/// Keep only usable related-song candidates: no duplicates, not the seed
+/// song itself (same id OR same cleaned title — re-uploads included),
+/// not excluded/recent ids, and a sane single-song duration
+/// (skips shorts, live streams with unknown length, and hour-long mixes).
+pub fn filter_related_candidates(
+    candidates: Vec<SearchCandidate>,
+    seed_title: &str,
+    exclude_ids: &[String],
+    limit: usize,
+) -> Vec<SearchCandidate> {
+    let seed_key = title_key(seed_title);
+    // Full (uncleaned) seed title, to also catch re-uploads titled with a
+    // later `|` segment of the seed, e.g. seed "Rani Teri | Alade Teri…"
+    // vs a re-upload simply titled "Alade Teri…".
+    let seed_full_key = seed_title
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut seen_titles = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for cand in candidates {
+        if out.len() >= limit {
+            break;
+        }
+        if cand.id.is_empty()
+            || exclude_ids.iter().any(|id| id == &cand.id)
+            || !seen_ids.insert(cand.id.clone())
+        {
+            continue;
+        }
+        if !(45..=1200).contains(&cand.duration_secs) {
+            continue;
+        }
+        let key = title_key(&cand.title);
+        if key.is_empty()
+            || key == seed_key
+            || (seed_key.split_whitespace().count() >= 2 && key.contains(&seed_key))
+            || (key.split_whitespace().count() >= 2 && seed_full_key.contains(&key))
+            || !seen_titles.insert(key.clone())
+        {
+            continue;
+        }
+        if ["jukebox", "nonstop", "non stop", "mashup", "compilation", "full album"]
+            .iter()
+            .any(|junk| key.contains(junk))
+        {
+            continue;
+        }
+        out.push(cand);
+    }
+    out
+}
+
 #[derive(Clone)]
 pub struct YouTubePlatform {
     api: AoiMusicApi,
@@ -71,7 +253,12 @@ impl YouTubePlatform {
     }
 
     /// Pure-Rust YouTube search via `youtube.com/results?search_query=...` (`ytInitialData` JSON).
-    pub async fn search_youtube_native(&self, query: &str) -> Result<(String, String, u64)> {
+    /// Returns up to `limit` metadata-only results in search order.
+    pub async fn search_youtube_native_multi(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchCandidate>> {
         let url = format!(
             "https://www.youtube.com/results?search_query={}&hl=en",
             urlencoding::encode(query)
@@ -88,31 +275,164 @@ impl YouTubePlatform {
 
         // Extract `var ytInitialData = {...};`
         let marker = "var ytInitialData = ";
-        let json_str = if let Some(start) = html.find(marker) {
+        if let Some(start) = html.find(marker) {
             let rest = &html[start + marker.len()..];
-            let end = rest.find(";</script>").ok_or_else(|| anyhow!("missing ytInitialData end"))?;
-            &rest[..end]
-        } else {
-            // Fallback regex for first videoRenderer videoId
-            let re = Regex::new(r#""videoRenderer":\{"videoId":"([A-Za-z0-9_-]{11})""#).unwrap();
-            let vid = re
-                .captures(&html)
-                .and_then(|c| c.get(1))
-                .map(|m| m.as_str().to_string())
-                .ok_or_else(|| anyhow!("no YouTube search results found"))?;
+            if let Some(end) = rest.find(";</script>") {
+                if let Ok(data) = serde_json::from_str::<Value>(&rest[..end]) {
+                    let mut found = Vec::new();
+                    collect_video_renderers(&data, &mut found);
+                    if !found.is_empty() {
+                        found.truncate(limit.max(1));
+                        return Ok(found);
+                    }
+                }
+            }
+        }
+
+        // Fallback: scrape videoRenderer ids straight from the HTML and
+        // fetch titles via oEmbed (duration unknown -> 0).
+        let re = Regex::new(r#""videoRenderer":\{"videoId":"([A-Za-z0-9_-]{11})""#).unwrap();
+        let mut ids: Vec<String> = Vec::new();
+        for cap in re.captures_iter(&html) {
+            if let Some(m) = cap.get(1) {
+                let vid = m.as_str().to_string();
+                if !ids.contains(&vid) {
+                    ids.push(vid);
+                }
+            }
+            if ids.len() >= limit.max(1) {
+                break;
+            }
+        }
+        if ids.is_empty() {
+            return Err(anyhow!("no YouTube search results found"));
+        }
+        let mut out = Vec::new();
+        for vid in ids {
             let title = self
                 .fetch_oembed_title(&format!("https://www.youtube.com/watch?v={vid}"))
                 .await
                 .unwrap_or_else(|_| query.to_string());
-            return Ok((vid, title, 0));
-        };
+            out.push(SearchCandidate {
+                id: vid,
+                title,
+                duration_secs: 0,
+            });
+        }
+        Ok(out)
+    }
 
-        let data: Value = serde_json::from_str(json_str)?;
-        if let Some(found) = find_first_video_renderer(&data) {
-            return Ok(found);
+    /// First-result-only search (normal /play path).
+    pub async fn search_youtube_native(&self, query: &str) -> Result<(String, String, u64)> {
+        let first = self
+            .search_youtube_native_multi(query, 1)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("no videoRenderer found in YouTube search results"))?;
+        Ok((first.id, first.title, first.duration_secs))
+    }
+
+    /// Metadata-only related-song candidates for autoplay/suggestions.
+    /// Tries cleaned-title queries in order (plus the media-API search as
+    /// a fallback) until `limit` usable, non-excluded songs are found.
+    pub async fn related_candidates(
+        &self,
+        seed_title: &str,
+        exclude_ids: &[String],
+        limit: usize,
+    ) -> Vec<SearchCandidate> {
+        let mut all: Vec<SearchCandidate> = Vec::new();
+        for query in related_queries(seed_title) {
+            match self.search_youtube_native_multi(&query, 20).await {
+                Ok(mut found) => all.append(&mut found),
+                Err(e) => warn!("related search `{query}` failed: {e}"),
+            }
+            let filtered =
+                filter_related_candidates(all.clone(), seed_title, exclude_ids, limit);
+            if filtered.len() >= limit {
+                return filtered;
+            }
         }
 
-        Err(anyhow!("no videoRenderer found in YouTube search results"))
+        // Media-API search fallback (native HTML search may be blocked).
+        if let Ok(search_res) = self.api.search(&clean_song_title(seed_title), 10).await {
+            let items = search_res
+                .get("results")
+                .or_else(|| search_res.get("items"))
+                .and_then(|v| v.as_array());
+            if let Some(items) = items {
+                for item in items {
+                    let id = item
+                        .get("id")
+                        .or_else(|| item.get("video_id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let title = item
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let duration_secs = item
+                        .get("duration")
+                        .and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().map(Self::parse_duration_label))
+                        })
+                        .unwrap_or(0);
+                    if !id.is_empty() && !title.is_empty() {
+                        all.push(SearchCandidate {
+                            id,
+                            title,
+                            duration_secs,
+                        });
+                    }
+                }
+            }
+        }
+        filter_related_candidates(all, seed_title, exclude_ids, limit)
+    }
+
+    /// Resolve the first related candidate whose stream actually works.
+    /// Never returns the seed/excluded song; errors when nothing usable
+    /// is found so autoplay can stop instead of repeating the same track.
+    pub async fn resolve_related(
+        &self,
+        seed_title: &str,
+        exclude_ids: &[String],
+    ) -> Result<TrackMetadata> {
+        let candidates = self.related_candidates(seed_title, exclude_ids, 8).await;
+        if candidates.is_empty() {
+            return Err(anyhow!(
+                "no related songs found for `{}`",
+                clean_song_title(seed_title)
+            ));
+        }
+        let mut last_err = String::new();
+        for cand in candidates {
+            match self
+                .resolve_by_video_id(&cand.id, false, Some(cand.title.clone()), cand.duration_secs)
+                .await
+            {
+                Ok(meta)
+                    if meta
+                        .stream_url
+                        .as_deref()
+                        .map(|u| !u.is_empty())
+                        .unwrap_or(false)
+                        && !exclude_ids.iter().any(|id| id == &meta.id) =>
+                {
+                    return Ok(meta);
+                }
+                Ok(_) => last_err = format!("no stream for {}", cand.id),
+                Err(e) => {
+                    warn!("autoplay candidate {} failed: {e}", cand.id);
+                    last_err = e.to_string();
+                }
+            }
+        }
+        Err(anyhow!("no playable related song found: {last_err}"))
     }
 
     pub async fn search_and_resolve(&self, query_or_url: &str, video: bool) -> Result<TrackMetadata> {
@@ -328,45 +648,60 @@ impl YouTubePlatform {
     }
 }
 
-fn find_first_video_renderer(val: &Value) -> Option<(String, String, u64)> {
+/// Collect every `videoRenderer` in ytInitialData, in document order.
+fn collect_video_renderers(val: &Value, out: &mut Vec<SearchCandidate>) {
     match val {
         Value::Object(map) => {
             if let Some(vr) = map.get("videoRenderer").and_then(|v| v.as_object()) {
-                let vid = vr.get("videoId").and_then(|v| v.as_str())?.to_string();
-                let title = vr
-                    .get("title")
-                    .and_then(|t| t.get("runs"))
-                    .and_then(|r| r.as_array())
-                    .and_then(|arr| arr.first())
-                    .and_then(|first| first.get("text"))
-                    .and_then(|t| t.as_str())
-                    .unwrap_or("YouTube Track")
-                    .to_string();
-                let dur_label = vr
-                    .get("lengthText")
-                    .and_then(|l| l.get("simpleText"))
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("0:00");
-                let dur = YouTubePlatform::parse_duration_label(dur_label);
-                return Some((vid, title, dur));
-            }
-            for v in map.values() {
-                if let Some(found) = find_first_video_renderer(v) {
-                    return Some(found);
+                if let Some(vid) = vr.get("videoId").and_then(|v| v.as_str()) {
+                    // Titles can be split across several runs — join them all.
+                    let title = vr
+                        .get("title")
+                        .and_then(|t| t.get("runs"))
+                        .and_then(|r| r.as_array())
+                        .map(|runs| {
+                            runs.iter()
+                                .filter_map(|r| r.get("text").and_then(|t| t.as_str()))
+                                .collect::<String>()
+                        })
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or_else(|| "YouTube Track".to_string());
+                    let dur_label = vr
+                        .get("lengthText")
+                        .and_then(|l| l.get("simpleText"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("0:00");
+                    let dur = YouTubePlatform::parse_duration_label(dur_label);
+                    if !out.iter().any(|c| c.id == vid) {
+                        out.push(SearchCandidate {
+                            id: vid.to_string(),
+                            title,
+                            duration_secs: dur,
+                        });
+                    }
                 }
             }
-            None
+            for v in map.values() {
+                collect_video_renderers(v, out);
+            }
         }
         Value::Array(arr) => {
             for v in arr {
-                if let Some(found) = find_first_video_renderer(v) {
-                    return Some(found);
-                }
+                collect_video_renderers(v, out);
             }
-            None
         }
-        _ => None,
+        _ => {}
     }
+}
+
+#[cfg(test)]
+fn find_first_video_renderer(val: &Value) -> Option<(String, String, u64)> {
+    let mut found = Vec::new();
+    collect_video_renderers(val, &mut found);
+    found
+        .into_iter()
+        .next()
+        .map(|c| (c.id, c.title, c.duration_secs))
 }
 
 #[cfg(test)]
@@ -416,5 +751,93 @@ mod tests {
         assert_eq!(found.0, "dQw4w9WgXcQ");
         assert_eq!(found.1, "Haye Mera Dil");
         assert_eq!(found.2, 225);
+    }
+
+    #[test]
+    fn cleans_promo_junk_from_titles() {
+        assert_eq!(
+            clean_song_title(
+                "Rani Teri | Alade Teri Gutt Lameri | Instagram Viral Song | Trending Songs 2026"
+            ),
+            "Rani Teri"
+        );
+        assert_eq!(
+            clean_song_title("Haye Mera Dil (Official Video) [HD]"),
+            "Haye Mera Dil"
+        );
+        assert_eq!(
+            clean_song_title("Arijit Singh - Tum Hi Ho | Official Audio"),
+            "Arijit Singh - Tum Hi Ho"
+        );
+        assert_eq!(clean_song_title("Kesariya"), "Kesariya");
+    }
+
+    #[test]
+    fn related_queries_use_cleaned_title() {
+        let queries = related_queries("Rani Teri | Instagram Viral Song | Trending Songs 2026");
+        assert_eq!(queries[0], "Rani Teri song");
+        assert!(queries.iter().all(|q| !q.contains("Instagram")));
+        assert!(queries.iter().all(|q| !q.contains("2026")));
+    }
+
+    fn cand(id: &str, title: &str, dur: u64) -> SearchCandidate {
+        SearchCandidate {
+            id: id.to_string(),
+            title: title.to_string(),
+            duration_secs: dur,
+        }
+    }
+
+    #[test]
+    fn filter_never_picks_the_same_song_for_autoplay() {
+        // The exact bug: searching the full title returns the same song
+        // first (plus a re-upload with a different id), then real options.
+        let candidates = vec![
+            cand("sameid00001", "Rani Teri | Instagram Viral Song", 96),
+            cand("reupload001", "Rani Teri (Official Video)", 98),
+            cand("recent00001", "Pehla Nasha", 200),
+            cand("short000001", "Rani Teri status", 30),
+            cand("mix00000001", "Punjabi Non Stop Jukebox", 3600),
+            cand("segment0001", "Alade Teri Gutt Lameri", 180),
+            cand("next0000001", "Teri Meri Kahani", 210),
+            cand("next0000001", "Teri Meri Kahani", 210),
+            cand("next0000002", "Dil Diyan Gallan", 240),
+        ];
+        let picked = filter_related_candidates(
+            candidates,
+            "Rani Teri | Alade Teri Gutt Lameri | Instagram Viral Song | Trending Songs 2026",
+            &["sameid00001".to_string(), "recent00001".to_string()],
+            5,
+        );
+        let ids: Vec<&str> = picked.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["next0000001", "next0000002"]);
+    }
+
+    #[test]
+    fn collects_all_video_renderers_in_order() {
+        let sample = serde_json::json!({
+            "contents": [
+                { "videoRenderer": {
+                    "videoId": "aaaaaaaaaaa",
+                    "title": { "runs": [{ "text": "First " }, { "text": "Song" }] },
+                    "lengthText": { "simpleText": "3:00" }
+                }},
+                { "videoRenderer": {
+                    "videoId": "bbbbbbbbbbb",
+                    "title": { "runs": [{ "text": "Second Song" }] },
+                    "lengthText": { "simpleText": "4:10" }
+                }},
+                { "videoRenderer": {
+                    "videoId": "aaaaaaaaaaa",
+                    "title": { "runs": [{ "text": "First Song" }] },
+                    "lengthText": { "simpleText": "3:00" }
+                }}
+            ]
+        });
+        let mut found = Vec::new();
+        collect_video_renderers(&sample, &mut found);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].title, "First Song");
+        assert_eq!(found[1].duration_secs, 250);
     }
 }

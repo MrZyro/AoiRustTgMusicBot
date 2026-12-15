@@ -9,8 +9,10 @@ pub mod telegram;
 pub mod youtube;
 
 use crate::core::media_api::AoiMusicApi;
+use crate::core::music::{QueueManager, QueuedTrack, StreamKind};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use tracing::{info, warn};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackMetadata {
@@ -93,5 +95,68 @@ impl Platforms {
             ));
         }
         self.youtube.search_and_resolve(q, video).await
+    }
+
+    /// Metadata-only song suggestions related to `seed_title`
+    /// (current/queued/recent ids in `exclude_ids` are never suggested).
+    pub async fn related_suggestions(
+        &self,
+        seed_title: &str,
+        exclude_ids: &[String],
+        limit: usize,
+    ) -> Vec<youtube::SearchCandidate> {
+        self.youtube
+            .related_candidates(seed_title, exclude_ids, limit)
+            .await
+    }
+
+    /// Autoplay: find a related song that is NOT the seed/recent/queued
+    /// tracks, resolve its stream, enqueue it and return it.
+    /// Returns None when nothing usable is found — the caller then stops
+    /// gracefully instead of replaying the same song.
+    pub async fn autoplay_next(
+        &self,
+        queue: &QueueManager,
+        chat_id: i64,
+        seed: &QueuedTrack,
+    ) -> Option<QueuedTrack> {
+        let mut exclude_ids = queue.recent_ids(chat_id);
+        exclude_ids.extend(queue.list(chat_id).into_iter().map(|t| t.id));
+        exclude_ids.push(seed.id.clone());
+
+        let meta = match self.youtube.resolve_related(&seed.title, &exclude_ids).await {
+            Ok(meta) => meta,
+            Err(e) => {
+                warn!("autoplay: no related song for chat {chat_id} after `{}`: {e}", seed.title);
+                return None;
+            }
+        };
+        let stream_url = meta.stream_url.clone().filter(|u| !u.is_empty())?;
+        let track = QueuedTrack {
+            id: meta.id.clone(),
+            title: meta.title.clone(),
+            duration_secs: meta.duration_secs,
+            duration_label: meta.duration_label.clone(),
+            stream_url,
+            source_url: Some(meta.source_url.clone()),
+            thumbnail: meta.thumbnail.clone(),
+            kind: StreamKind::Audio,
+            requested_by: "Autoplay".to_string(),
+            requested_by_id: 0,
+            position_secs: 0,
+        };
+        match queue.enqueue(chat_id, track.clone(), false) {
+            Ok(_) => {
+                info!(
+                    "autoplay: queued `{}` in chat {chat_id} after `{}`",
+                    track.title, seed.title
+                );
+                Some(track)
+            }
+            Err(e) => {
+                warn!("autoplay: enqueue failed in chat {chat_id}: {e}");
+                None
+            }
+        }
     }
 }

@@ -708,6 +708,9 @@ pub async fn handle_play_callback(
             .current(chat_id)
             .map(|t| t.title)
             .unwrap_or_else(|| "trending music".to_string());
+        // Never suggest the current, queued or recently played songs.
+        let mut exclude_ids = state.queue.recent_ids(chat_id);
+        exclude_ids.extend(state.queue.list(chat_id).into_iter().map(|t| t.id));
 
         let mut kb: RichKeyboard = Vec::new();
         let mut lines = vec![format!(
@@ -716,24 +719,32 @@ pub async fn handle_play_callback(
             escape_html(&seed_title)
         )];
 
-        if let Ok(meta) = state
+        // Metadata only — the stream is resolved when a button is tapped
+        // (`play_{vidid}` below), so one unplayable song cannot empty
+        // the whole suggestions list.
+        let suggestions = state
             .platforms
-            .resolve_any(&format!("{seed_title} mix"), false)
-            .await
-        {
-            lines.push(format!(
-                "• {} <code>[{}]</code>",
-                escape_html(&meta.title),
-                escape_html(&meta.duration_label)
-            ));
-            kb.push(vec![pbtn(
-                format!("▶ {}", meta.title.chars().take(28).collect::<String>()),
-                format!("play_{}", meta.id),
-                Some(BtnStyle::Primary),
-                Some("PLAY"),
-            )]);
-        } else {
+            .related_suggestions(&seed_title, &exclude_ids, 5)
+            .await;
+        if suggestions.is_empty() {
             lines.push("<i>No suggestions available right now — use /play &lt;song&gt;.</i>".into());
+        } else {
+            for (i, cand) in suggestions.iter().enumerate() {
+                lines.push(format!(
+                    "{}. {} <code>[{}]</code>",
+                    i + 1,
+                    escape_html(&cand.title),
+                    escape_html(&crate::config::seconds_to_time(cand.duration_secs))
+                ));
+                // Callback data is just `play_` + 11-char video id,
+                // well inside Telegram's 64-byte limit.
+                kb.push(vec![pbtn(
+                    format!("▶ {}", cand.title.chars().take(28).collect::<String>()),
+                    format!("play_{}", cand.id),
+                    Some(BtnStyle::Primary),
+                    Some("PLAY"),
+                )]);
+            }
         }
         kb.push(vec![pbtn("ᴄʟᴏsᴇ", "close", Some(BtnStyle::Danger), Some("CLOSE"))]);
 

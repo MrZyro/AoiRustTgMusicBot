@@ -68,7 +68,7 @@ async fn main() -> Result<()> {
         warn!("MEDIA_API_KEY is not set — song resolution will likely fail with 401. Set it from your aoinetwork.in dashboard.");
     }
 
-    let platforms = Platforms::new(
+    let mut platforms = Platforms::new(
         media_api.clone(),
         config.spotify_client_id.clone(),
         config.spotify_client_secret.clone(),
@@ -78,7 +78,13 @@ async fn main() -> Result<()> {
         config.tg_video_filesize_limit,
     );
 
+    // Localization wiring: panels/voice follow each chat's language;
+    // platforms resolve English keys (no chat context on that path).
+    let i18n_arc = Arc::new(i18n.clone());
+    platforms.attach_i18n(Arc::clone(&i18n_arc));
+
     let voice = VoiceEngine::new();
+    voice.attach_i18n(Arc::clone(&i18n_arc), db.clone());
     let queue = QueueManager::new();
     let db_for_autoplay = db.clone();
     let db_for_autoend = db.clone();
@@ -94,7 +100,7 @@ async fn main() -> Result<()> {
     );
 
     let tg_rich = TgRichClient::new(config.bot_token.clone());
-    let panels = PanelManager::new();
+    let panels = PanelManager::new().with_i18n(i18n_arc, db.clone());
 
     // Start 18s live progress-bar ticker matching `AoiMusic/utils/rich_panels.py`
     let db_for_ticker = db.clone();

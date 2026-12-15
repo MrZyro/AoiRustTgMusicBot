@@ -9,6 +9,7 @@
 
 use crate::core::AppState;
 use crate::utils::premium_emoji::{escape_html, pe, to_small_caps};
+use crate::utils::rich_msg::format_lang;
 use chrono::{Duration, Utc};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -141,8 +142,8 @@ pub fn csv_remove(current: Option<&str>, item: &str) -> (String, bool) {
     (kept.join(","), removed)
 }
 
-pub fn mention_html(user_id: u64, name: &str) -> String {
-    let label = if name.trim().is_empty() { "user" } else { name.trim() };
+pub fn mention_html(user_id: u64, name: &str, fallback: &str) -> String {
+    let label = if name.trim().is_empty() { fallback } else { name.trim() };
     format!("<a href=\"tg://user?id={user_id}\">{}</a>", escape_html(label))
 }
 
@@ -267,13 +268,29 @@ pub fn parse_export_json(raw: &str) -> Option<ExportData> {
 
 // ── Async helpers ───────────────────────────────────────────────────────────
 
+/// i18n shortcut: `state.i18n.get(lang, key)`.
+fn tr(state: &Arc<AppState>, lang: &str, key: &str) -> String {
+    state.i18n.get(lang, key)
+}
+
+/// i18n shortcut with `{0}`/`{1}` placeholders via `format_lang`.
+fn trf(state: &Arc<AppState>, lang: &str, key: &str, args: &[&str]) -> String {
+    format_lang(&state.i18n.get(lang, key), args)
+}
+
 async fn say(bot: &Bot, chat: ChatId, text: String) -> ResponseResult<()> {
     bot.send_message(chat, text).parse_mode(ParseMode::Html).await?;
     Ok(())
 }
 
-async fn usage(bot: &Bot, chat: ChatId, text: &str) -> ResponseResult<bool> {
-    say(bot, chat, format!("ℹ️ Usage: <code>{}</code>", escape_html(text))).await?;
+async fn usage(
+    bot: &Bot,
+    chat: ChatId,
+    state: &Arc<AppState>,
+    lang: &str,
+    text: &str,
+) -> ResponseResult<bool> {
+    say(bot, chat, trf(state, lang, "manage_usage", &[&escape_html(text)])).await?;
     Ok(true)
 }
 
@@ -281,8 +298,12 @@ async fn usage(bot: &Bot, chat: ChatId, text: &str) -> ResponseResult<bool> {
 async fn log_action(bot: &Bot, state: &Arc<AppState>, chat_id: i64, text: &str) {
     let log_chat = state.db.setting_i64(chat_id, "log_channel", 0);
     if log_chat != 0 && log_chat != chat_id {
+        let lang = state.db.get_lang(chat_id).await;
         let _ = bot
-            .send_message(ChatId(log_chat), format!("📋 <b>Mod log</b> (chat <code>{chat_id}</code>)\n{text}"))
+            .send_message(
+                ChatId(log_chat),
+                trf(state, &lang, "manage_mod_log", &[&chat_id.to_string(), text]),
+            )
             .parse_mode(ParseMode::Html)
             .await;
     }
@@ -351,7 +372,13 @@ fn reply_note_content(msg: &Message) -> Option<String> {
 }
 
 /// Saved note bhejo — media note file_id se, warna plain text.
-async fn send_note(bot: &Bot, chat: ChatId, content: &str) -> ResponseResult<()> {
+async fn send_note(
+    bot: &Bot,
+    chat: ChatId,
+    state: &Arc<AppState>,
+    lang: &str,
+    content: &str,
+) -> ResponseResult<()> {
     if let Some((kind, file_id, caption)) = decode_media_note(content) {
         let file = InputFile::file_id(FileId(file_id));
         let cap = if caption.is_empty() { None } else { Some(caption) };
@@ -365,7 +392,12 @@ async fn send_note(bot: &Bot, chat: ChatId, content: &str) -> ResponseResult<()>
             "video_note" => bot.send_video_note(chat, file).await.map(|_| ()),
             "sticker" => bot.send_sticker(chat, file).await.map(|_| ()),
             _ => {
-                return say(bot, chat, format!("🚫 Unknown saved-media type <code>{}</code>.", escape_html(&kind))).await;
+                return say(
+                    bot,
+                    chat,
+                    trf(state, lang, "manage_unknown_media_type", &[&escape_html(&kind)]),
+                )
+                .await;
             }
         };
         match sent {
@@ -374,7 +406,7 @@ async fn send_note(bot: &Bot, chat: ChatId, content: &str) -> ResponseResult<()>
                 return say(
                     bot,
                     chat,
-                    format!("🚫 Saved media bhej nahi paya: {}", escape_html(&e.to_string())),
+                    trf(state, lang, "manage_saved_media_failed", &[&escape_html(&e.to_string())]),
                 )
                 .await;
             }
@@ -435,6 +467,7 @@ async fn handle_toggle(
     bot: &Bot,
     reply_chat: ChatId,
     state: &Arc<AppState>,
+    lang: &str,
     chat_id: i64,
     key: &str,
     label: &str,
@@ -446,7 +479,16 @@ async fn handle_toggle(
         say(
             bot,
             reply_chat,
-            format!("{} <b>{label}</b> is currently <b>{}</b>.", pe("CHECK"), if cur { "ON" } else { "OFF" }),
+            format!(
+                "{} {}",
+                pe("CHECK"),
+                trf(
+                    state,
+                    lang,
+                    "manage_toggle_status",
+                    &[label, &tr(state, lang, if cur { "manage_on" } else { "manage_off" })],
+                )
+            ),
         )
         .await?;
         return Ok(true);
@@ -457,12 +499,30 @@ async fn handle_toggle(
             say(
                 bot,
                 reply_chat,
-                format!("{} <b>{label}</b> is now <b>{}</b>.", pe("CHECK_CIRCLE"), if on { "ON" } else { "OFF" }),
+                format!(
+                "{} {}",
+                pe("CHECK_CIRCLE"),
+                trf(
+                    state,
+                    lang,
+                    "manage_toggle_set",
+                    &[label, &tr(state, lang, if on { "manage_on" } else { "manage_off" })],
+                )
+            ),
             )
             .await?;
             Ok(true)
         }
-        None => usage(bot, reply_chat, &format!("/{label} <on|off>")).await,
+        None => {
+            usage(
+                bot,
+                reply_chat,
+                state,
+                lang,
+                &trf(state, lang, "manage_usage_toggle", &[label]),
+            )
+            .await
+        }
     }
 }
 
@@ -471,6 +531,7 @@ async fn handle_mode(
     bot: &Bot,
     reply_chat: ChatId,
     state: &Arc<AppState>,
+    lang: &str,
     chat_id: i64,
     key: &str,
     label: &str,
@@ -483,7 +544,16 @@ async fn handle_mode(
         say(
             bot,
             reply_chat,
-            format!("{} <b>{label}</b> mode: <code>{}</code> (options: {})", pe("CHECK"), escape_html(&cur), allowed.join(" | ")),
+            format!(
+                "{} {}",
+                pe("CHECK"),
+                trf(
+                    state,
+                    lang,
+                    "manage_mode_status",
+                    &[label, &escape_html(&cur), &allowed.join(" | ")],
+                )
+            ),
         )
         .await?;
         return Ok(true);
@@ -494,21 +564,39 @@ async fn handle_mode(
             say(
                 bot,
                 reply_chat,
-                format!("{} <b>{label}</b> mode set to <code>{mode}</code>.", pe("CHECK_CIRCLE")),
+                format!(
+                "{} {}",
+                pe("CHECK_CIRCLE"),
+                trf(state, lang, "manage_mode_set", &[label, mode])
+            ),
             )
             .await?;
             Ok(true)
         }
-        None => usage(bot, reply_chat, &format!("/{label} <{}>", allowed.join("|"))).await,
+        None => {
+            usage(
+                bot,
+                reply_chat,
+                state,
+                lang,
+                &trf(state, lang, "manage_usage_mode", &[label, &allowed.join("|")]),
+            )
+            .await
+        }
     }
 }
 
 /// Lambi list ko Telegram ke 4096-char limit ke andar rakho.
-fn truncate_lines(lines: &[String], header: &str) -> String {
+fn truncate_lines(
+    state: &Arc<AppState>,
+    lang: &str,
+    lines: &[String],
+    header: &str,
+) -> String {
     let mut out = header.to_string();
     for line in lines {
         if out.len() + line.len() + 1 > 3900 {
-            out.push_str("\n… (list truncated)");
+            out.push_str(&tr(state, lang, "manage_list_truncated"));
             break;
         }
         out.push('\n');
@@ -554,11 +642,19 @@ pub async fn handle_manage_command(
     };
     let target_chat = ChatId(chat_id);
     let via_connect = chat_id != raw_chat_id;
+    // Replies user jis chat me hai (PM connect me PM) usi ki language me;
+    // group/log-channel me jaane wale messages group ki language me.
+    let lang = state.db.get_lang(raw_chat_id).await;
+    let group_lang = if chat_id == raw_chat_id {
+        lang.clone()
+    } else {
+        state.db.get_lang(chat_id).await
+    };
 
     // Permission gate.
     if SUDO_ONLY_CMDS.contains(&cmd) {
         if !state.is_owner_or_sudo(uid) {
-            say(bot, reply_chat, "🚫 Ye command sirf owner/sudo ke liye hai.".to_string()).await?;
+            say(bot, reply_chat, tr(state, &lang, "sudo_only")).await?;
             return Ok(true);
         }
     } else if !PUBLIC_CMDS.contains(&cmd) {
@@ -566,13 +662,13 @@ pub async fn handle_manage_command(
             say(
                 bot,
                 reply_chat,
-                "ℹ️ PM se group manage karne ke liye pehle <code>/connect &lt;chat_id&gt;</code> karo (tum us group ke admin hone chahiye), ya command group me chalao.".to_string(),
+                tr(state, &lang, "manage_pm_connect_hint"),
             )
             .await?;
             return Ok(true);
         }
         if !state.can_moderate(bot, chat_id, uid).await {
-            say(bot, reply_chat, "🚫 Only group admins can use this command.".to_string()).await?;
+            say(bot, reply_chat, tr(state, &lang, "admin_only")).await?;
             return Ok(true);
         }
     }
@@ -581,7 +677,14 @@ pub async fn handle_manage_command(
         // ── Admin tools ──
         "promote" | "fullpromote" | "lowpromote" => {
             let Some((target, rest)) = resolve_target(bot, msg, args).await else {
-                return usage(bot, reply_chat, &format!("/{cmd} <user|@username|reply> [title]")).await;
+                return usage(
+                    bot,
+                    reply_chat,
+                    state,
+                    &lang,
+                    &trf(state, &lang, "manage_usage_promote", &[cmd]),
+                )
+                .await;
             };
             let full = cmd == "fullpromote";
             let res = bot
@@ -602,23 +705,62 @@ pub async fn handle_manage_command(
                             .set_chat_administrator_custom_title(target_chat, target, title.clone())
                             .await
                         {
-                            Ok(_) => note = format!(" Title: <b>{}</b>.", escape_html(&title)),
+                            Ok(_) => {
+                                note = trf(state, &lang, "manage_title_note", &[&escape_html(&title)])
+                            }
                             Err(e) => {
-                                note = format!(" (title set nahi hua: {})", escape_html(&e.to_string()))
+                                note = trf(
+                                    state,
+                                    &lang,
+                                    "manage_title_note_failed",
+                                    &[&escape_html(&e.to_string())],
+                                )
                             }
                         }
                     }
-                    say(bot, reply_chat, format!("{} Promoted <code>{}</code> ({cmd}).{note}", pe("CHECK_CIRCLE"), target.0)).await?;
-                    log_action(bot, state, chat_id, &format!("Promoted <code>{}</code> ({cmd}) by <code>{uid}</code>", target.0)).await;
+                    say(
+                        bot,
+                        reply_chat,
+                        format!(
+                            "{} {}",
+                            pe("CHECK_CIRCLE"),
+                            trf(
+                                state,
+                                &lang,
+                                "manage_promoted",
+                                &[&target.0.to_string(), cmd, &note],
+                            )
+                        ),
+                    )
+                    .await?;
+                    log_action(
+                        bot,
+                        state,
+                        chat_id,
+                        &trf(
+                            state,
+                            &group_lang,
+                            "manage_log_promoted",
+                            &[&target.0.to_string(), cmd, &uid.to_string()],
+                        ),
+                    )
+                    .await;
                 }
                 Err(e) => {
-                    say(bot, reply_chat, format!("🚫 Promote failed: {}", escape_html(&e.to_string()))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_promote_failed", &[&escape_html(&e.to_string())])).await?;
                 }
             }
         }
         "demote" => {
             let Some((target, _)) = resolve_target(bot, msg, args).await else {
-                return usage(bot, reply_chat, "/demote <user|@username|reply>").await;
+                return usage(
+                    bot,
+                    reply_chat,
+                    state,
+                    &lang,
+                    &trf(state, &lang, "manage_usage_user_reply", &["demote"]),
+                )
+                .await;
             };
             let res = bot
                 .promote_chat_member(target_chat, target)
@@ -631,20 +773,54 @@ pub async fn handle_manage_command(
                 .await;
             match res {
                 Ok(_) => {
-                    say(bot, reply_chat, format!("{} Demoted <code>{}</code>.", pe("CHECK_CIRCLE"), target.0)).await?;
-                    log_action(bot, state, chat_id, &format!("Demoted <code>{}</code> by <code>{uid}</code>", target.0)).await;
+                    say(
+                        bot,
+                        reply_chat,
+                        format!(
+                            "{} {}",
+                            pe("CHECK_CIRCLE"),
+                            trf(state, &lang, "manage_demoted", &[&target.0.to_string()])
+                        ),
+                    )
+                    .await?;
+                    log_action(
+                        bot,
+                        state,
+                        chat_id,
+                        &trf(
+                            state,
+                            &group_lang,
+                            "manage_log_demoted",
+                            &[&target.0.to_string(), &uid.to_string()],
+                        ),
+                    )
+                    .await;
                 }
                 Err(e) => {
-                    say(bot, reply_chat, format!("🚫 Demote failed: {}", escape_html(&e.to_string()))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_demote_failed", &[&escape_html(&e.to_string())])).await?;
                 }
             }
         }
         "title" | "settitle" | "admintag" | "settag" => {
             let Some((target, rest)) = resolve_target(bot, msg, args).await else {
-                return usage(bot, reply_chat, &format!("/{cmd} <user|@username|reply> <title>")).await;
+                return usage(
+                    bot,
+                    reply_chat,
+                    state,
+                    &lang,
+                    &trf(state, &lang, "manage_usage_title", &[cmd]),
+                )
+                .await;
             };
             if rest.is_empty() {
-                return usage(bot, reply_chat, &format!("/{cmd} <user|@username|reply> <title>")).await;
+                return usage(
+                    bot,
+                    reply_chat,
+                    state,
+                    &lang,
+                    &trf(state, &lang, "manage_usage_title", &[cmd]),
+                )
+                .await;
             }
             let title: String = rest.chars().take(16).collect();
             match bot
@@ -652,10 +828,10 @@ pub async fn handle_manage_command(
                 .await
             {
                 Ok(_) => {
-                    say(bot, reply_chat, format!("{} Title of <code>{}</code> set to <b>{}</b>.", pe("CHECK_CIRCLE"), target.0, escape_html(&title))).await?;
+                    say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "manage_title_set", &[&target.0.to_string(), &escape_html(&title)]))).await?;
                 }
                 Err(e) => {
-                    say(bot, reply_chat, format!("🚫 Title set failed (user admin hai?): {}", escape_html(&e.to_string()))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_title_set_failed", &[&escape_html(&e.to_string())])).await?;
                 }
             }
         }
@@ -664,7 +840,15 @@ pub async fn handle_manage_command(
                 Ok(members) => {
                     let mut lines: Vec<String> = Vec::new();
                     for m in members.iter().filter(|m| m.status() == ChatMemberStatus::Owner) {
-                        lines.push(format!("👑 {} (<code>{}</code>)", mention_html(m.user.id.0, &m.user.full_name()), m.user.id.0));
+                        lines.push(format!(
+                            "👑 {} (<code>{}</code>)",
+                            mention_html(
+                                m.user.id.0,
+                                &m.user.full_name(),
+                                &tr(state, &lang, "manage_user_label"),
+                            ),
+                            m.user.id.0
+                        ));
                     }
                     for m in members.iter().filter(|m| m.status() != ChatMemberStatus::Owner) {
                         let title = m
@@ -672,13 +856,29 @@ pub async fn handle_manage_command(
                             .map(|t| format!(" — {}", escape_html(t)))
                             .unwrap_or_default();
                         let bot_mark = if m.user.is_bot { " 🤖" } else { "" };
-                        lines.push(format!("• {} (<code>{}</code>){title}{bot_mark}", mention_html(m.user.id.0, &m.user.full_name()), m.user.id.0));
+                        lines.push(format!(
+                            "• {} (<code>{}</code>){title}{bot_mark}",
+                            mention_html(
+                                m.user.id.0,
+                                &m.user.full_name(),
+                                &tr(state, &lang, "manage_user_label"),
+                            ),
+                            m.user.id.0
+                        ));
                     }
-                    let header = format!("<b>{}</b> ({})", to_small_caps("ADMINS"), members.len());
-                    say(bot, reply_chat, truncate_lines(&lines, &header)).await?;
+                    let header = trf(
+                        state,
+                        &lang,
+                        "manage_list_header",
+                        &[
+                            &to_small_caps(&tr(state, &lang, "manage_title_admins")),
+                            &members.len().to_string(),
+                        ],
+                    );
+                    say(bot, reply_chat, truncate_lines(state, &lang, &lines, &header)).await?;
                 }
                 Err(e) => {
-                    say(bot, reply_chat, format!("🚫 Admin list nahi mili: {}", escape_html(&e.to_string()))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_admin_list_failed", &[&escape_html(&e.to_string())])).await?;
                 }
             }
         }
@@ -699,26 +899,31 @@ pub async fn handle_manage_command(
                             format!("🤖 {} (<code>{}</code>){uname}", escape_html(&m.user.full_name()), m.user.id.0)
                         })
                         .collect();
-                    let header = format!("<b>{}</b> (admin bots only — Bot API full member list nahi deta)", to_small_caps("BOTS"));
+                    let header = trf(
+                        state,
+                        &lang,
+                        "manage_bots_header",
+                        &[&to_small_caps(&tr(state, &lang, "manage_title_bots"))],
+                    );
                     let text = if bots.is_empty() {
-                        format!("{header}\nKoi admin bot nahi hai.")
+                        format!("{header}\n{}", tr(state, &lang, "manage_no_admin_bots"))
                     } else {
-                        truncate_lines(&bots, &header)
+                        truncate_lines(state, &lang, &bots, &header)
                     };
                     say(bot, reply_chat, text).await?;
                 }
                 Err(e) => {
-                    say(bot, reply_chat, format!("🚫 Bot list nahi mili: {}", escape_html(&e.to_string()))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_bot_list_failed", &[&escape_html(&e.to_string())])).await?;
                 }
             }
         }
         "pin" => {
             if via_connect {
-                say(bot, reply_chat, "ℹ️ /pin group me reply karke chalao — PM se group ka message pin nahi ho sakta.".to_string()).await?;
+                say(bot, reply_chat, tr(state, &lang, "manage_pin_pm_hint")).await?;
                 return Ok(true);
             }
             let Some(reply) = msg.reply_to_message() else {
-                return usage(bot, reply_chat, "/pin [loud] (reply to a message)").await;
+                return usage(bot, reply_chat, state, &lang, &tr(state, &lang, "manage_usage_pin")).await;
             };
             let loud = args
                 .split_whitespace()
@@ -729,10 +934,10 @@ pub async fn handle_manage_command(
                 .await
             {
                 Ok(_) => {
-                    say(bot, reply_chat, format!("{} Pinned message{}.", pe("CHECK_CIRCLE"), if loud { " (loud)" } else { "" })).await?;
+                    say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "manage_pinned", &[&if loud { tr(state, &lang, "manage_pinned_loud") } else { String::new() }]))).await?;
                 }
                 Err(e) => {
-                    say(bot, reply_chat, format!("🚫 Pin failed: {}", escape_html(&e.to_string()))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_pin_failed", &[&escape_html(&e.to_string())])).await?;
                 }
             }
         }
@@ -747,10 +952,10 @@ pub async fn handle_manage_command(
             };
             match res {
                 Ok(_) => {
-                    say(bot, reply_chat, format!("{} Unpinned{}.", pe("CHECK_CIRCLE"), if all { " all messages" } else { " message" })).await?;
+                    say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), tr(state, &lang, if all { "manage_unpinned_all" } else { "manage_unpinned" }))).await?;
                 }
                 Err(e) => {
-                    say(bot, reply_chat, format!("🚫 Unpin failed: {}", escape_html(&e.to_string()))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_unpin_failed", &[&escape_html(&e.to_string())])).await?;
                 }
             }
         }
@@ -765,7 +970,7 @@ pub async fn handle_manage_command(
                                 let short: String = t.chars().take(300).collect();
                                 escape_html(&short)
                             })
-                            .unwrap_or_else(|| "(media message)".to_string());
+                            .unwrap_or_else(|| tr(state, &lang, "manage_media_message"));
                         let link = if chat_id < -1_000_000_000_000 {
                             format!(
                                 "\nhttps://t.me/c/{}/{}",
@@ -775,14 +980,14 @@ pub async fn handle_manage_command(
                         } else {
                             String::new()
                         };
-                        say(bot, reply_chat, format!("📌 <b>Pinned message</b> (<code>{}</code>):\n{preview}{link}", pinned.id.0)).await?;
+                        say(bot, reply_chat, trf(state, &lang, "manage_pinned_message", &[&pinned.id.0.to_string(), &preview, &link])).await?;
                     }
                     None => {
-                        say(bot, reply_chat, "📌 Is chat me koi pinned message nahi hai.".to_string()).await?;
+                        say(bot, reply_chat, tr(state, &lang, "manage_no_pinned")).await?;
                     }
                 },
                 Err(e) => {
-                    say(bot, reply_chat, format!("🚫 Pinned message nahi mila: {}", escape_html(&e.to_string()))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_pinned_failed", &[&escape_html(&e.to_string())])).await?;
                 }
             }
         }
@@ -791,41 +996,41 @@ pub async fn handle_manage_command(
             // (export_chat_invite_link karta hai).
             match bot.create_chat_invite_link(target_chat).await {
                 Ok(link) => {
-                    say(bot, reply_chat, format!("Invite Link: {}", escape_html(&link.invite_link))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_invite_link", &[&escape_html(&link.invite_link)])).await?;
                 }
                 Err(e) => {
-                    say(bot, reply_chat, format!("🚫 Could not create invite link: {}", escape_html(&e.to_string()))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_invite_link_failed", &[&escape_html(&e.to_string())])).await?;
                 }
             }
         }
         "setgtitle" => {
             let title = args.trim();
             if title.is_empty() {
-                return usage(bot, reply_chat, "/setgtitle <new group title>").await;
+                return usage(bot, reply_chat, state, &lang, &tr(state, &lang, "manage_usage_setgtitle")).await;
             }
             let title: String = title.chars().take(128).collect();
             match bot.set_chat_title(target_chat, title.clone()).await {
                 Ok(_) => {
-                    say(bot, reply_chat, format!("{} Group title set to <b>{}</b>.", pe("CHECK_CIRCLE"), escape_html(&title))).await?;
+                    say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "manage_group_title_set", &[&escape_html(&title)]))).await?;
                 }
                 Err(e) => {
-                    say(bot, reply_chat, format!("🚫 Title change failed: {}", escape_html(&e.to_string()))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_group_title_failed", &[&escape_html(&e.to_string())])).await?;
                 }
             }
         }
         "setdesc" | "setdescription" => {
             let desc = args.trim();
             if desc.is_empty() {
-                return usage(bot, reply_chat, &format!("/{cmd} <description> (ya 'clear')")).await;
+                return usage(bot, reply_chat, state, &lang, &trf(state, &lang, "manage_usage_setdesc", &[cmd])).await;
             }
             let desc = if desc.eq_ignore_ascii_case("clear") { "" } else { desc };
             let desc: String = desc.chars().take(255).collect();
             match bot.set_chat_description(target_chat).description(desc).await {
                 Ok(_) => {
-                    say(bot, reply_chat, format!("{} Group description updated.", pe("CHECK_CIRCLE"))).await?;
+                    say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), tr(state, &lang, "manage_group_desc_updated"))).await?;
                 }
                 Err(e) => {
-                    say(bot, reply_chat, format!("🚫 Description change failed: {}", escape_html(&e.to_string()))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_group_desc_failed", &[&escape_html(&e.to_string())])).await?;
                 }
             }
         }
@@ -835,7 +1040,7 @@ pub async fn handle_manage_command(
                 .and_then(|r| r.photo())
                 .and_then(|p| p.last())
             else {
-                return usage(bot, reply_chat, "/setgpic (reply to a photo)").await;
+                return usage(bot, reply_chat, state, &lang, &tr(state, &lang, "manage_usage_setgpic")).await;
             };
             // setChatPhoto file_id reuse accept nahi karta — bytes download karke upload karo.
             let downloaded = async {
@@ -852,25 +1057,25 @@ pub async fn handle_manage_command(
                         .await
                     {
                         Ok(_) => {
-                            say(bot, reply_chat, format!("{} Group photo updated.", pe("CHECK_CIRCLE"))).await?;
+                            say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), tr(state, &lang, "manage_group_photo_updated"))).await?;
                         }
                         Err(e) => {
-                            say(bot, reply_chat, format!("🚫 Group photo set failed: {}", escape_html(&e.to_string()))).await?;
+                            say(bot, reply_chat, trf(state, &lang, "manage_group_photo_set_failed", &[&escape_html(&e.to_string())])).await?;
                         }
                     }
                 }
                 Err(e) => {
-                    say(bot, reply_chat, format!("🚫 Photo download failed: {}", escape_html(&e.to_string()))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_photo_download_failed", &[&escape_html(&e.to_string())])).await?;
                 }
             }
         }
         "delgpic" => {
             match bot.delete_chat_photo(target_chat).await {
                 Ok(_) => {
-                    say(bot, reply_chat, format!("{} Group photo removed.", pe("CHECK_CIRCLE"))).await?;
+                    say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), tr(state, &lang, "manage_group_photo_removed"))).await?;
                 }
                 Err(e) => {
-                    say(bot, reply_chat, format!("🚫 Photo remove failed: {}", escape_html(&e.to_string()))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_photo_remove_failed", &[&escape_html(&e.to_string())])).await?;
                 }
             }
         }
@@ -884,20 +1089,21 @@ pub async fn handle_manage_command(
                     if a.is_empty() { None } else { Some(a.to_string()) }
                 });
             let Some(set_name) = set_name else {
-                return usage(bot, reply_chat, "/setsticker (reply to a sticker, ya <set_name>)").await;
+                return usage(bot, reply_chat, state, &lang, &tr(state, &lang, "manage_usage_setsticker")).await;
             };
             match bot.set_chat_sticker_set(target_chat, set_name.clone()).await {
                 Ok(_) => {
-                    say(bot, reply_chat, format!("{} Group sticker set set to <code>{}</code>.", pe("CHECK_CIRCLE"), escape_html(&set_name))).await?;
+                    say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "manage_sticker_set_set", &[&escape_html(&set_name)]))).await?;
                 }
                 Err(e) => {
                     say(
                         bot,
                         reply_chat,
-                        format!(
-                            "🚫 Sticker set <code>{}</code> set nahi hua: {} (Telegram sirf kuch supergroups me group sticker set allow karta hai)",
-                            escape_html(&set_name),
-                            escape_html(&e.to_string())
+                        trf(
+                            state,
+                            &lang,
+                            "manage_sticker_set_failed",
+                            &[&escape_html(&set_name), &escape_html(&e.to_string())],
                         ),
                     )
                     .await?;
@@ -911,13 +1117,36 @@ pub async fn handle_manage_command(
                 if cmd == "sban" {
                     let _ = bot.delete_message(reply_chat, msg.id).await;
                 }
-                return usage(bot, reply_chat, &format!("/{cmd} <user|@username|reply>{}", if cmd == "tban" { " <30m|2h|3d|1w>" } else { " [reason]" })).await;
+                return usage(
+                    bot,
+                    reply_chat,
+                    state,
+                    &lang,
+                    &trf(
+                        state,
+                        &lang,
+                        "manage_usage_ban",
+                        &[
+                            cmd,
+                            &tr(
+                                state,
+                                &lang,
+                                if cmd == "tban" {
+                                    "manage_usage_tban_suffix"
+                                } else {
+                                    "manage_usage_reason_suffix"
+                                },
+                            ),
+                        ],
+                    ),
+                )
+                .await;
             };
             let mut req = bot.ban_chat_member(target_chat, target);
             let mut reason = rest.clone();
             if cmd == "tban" {
                 let Some(secs) = rest.split_whitespace().find_map(parse_duration_secs) else {
-                    return usage(bot, reply_chat, "/tban <user|@username|reply> <30m|2h|3d|1w> [reason]").await;
+                    return usage(bot, reply_chat, state, &lang, &tr(state, &lang, "manage_usage_tban")).await;
                 };
                 req = req.until_date(Utc::now() + Duration::seconds(secs));
                 reason = rest
@@ -934,31 +1163,50 @@ pub async fn handle_manage_command(
                         let reason_text = if reason.is_empty() {
                             String::new()
                         } else {
-                            format!("\nReason: {}", escape_html(&reason))
+                            trf(state, &lang, "manage_reason", &[&escape_html(&reason)])
                         };
-                        say(bot, reply_chat, format!("{} Banned user <code>{}</code>.{reason_text}", pe("CHECK_CIRCLE"), target.0)).await?;
+                        say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "manage_banned", &[&target.0.to_string(), &reason_text]))).await?;
                     }
-                    log_action(bot, state, chat_id, &format!("Banned <code>{}</code> by <code>{uid}</code>{}", target.0, if reason.is_empty() { String::new() } else { format!(" — {}", escape_html(&reason)) })).await;
+                    log_action(
+                        bot,
+                        state,
+                        chat_id,
+                        &trf(
+                            state,
+                            &group_lang,
+                            "manage_log_banned",
+                            &[
+                                &target.0.to_string(),
+                                &uid.to_string(),
+                                &if reason.is_empty() {
+                                    String::new()
+                                } else {
+                                    trf(state, &group_lang, "manage_log_reason", &[&escape_html(&reason)])
+                                },
+                            ],
+                        ),
+                    )
+                    .await;
                 }
                 Err(e) => {
                     if cmd == "sban" {
                         let _ = bot.delete_message(reply_chat, msg.id).await;
                     }
-                    say(bot, reply_chat, format!("🚫 Ban failed: {}", escape_html(&e.to_string()))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_ban_failed", &[&escape_html(&e.to_string())])).await?;
                 }
             }
         }
         "unban" => {
             let Some((target, _)) = resolve_target(bot, msg, args).await else {
-                return usage(bot, reply_chat, "/unban <user|@username|reply>").await;
+                return usage(bot, reply_chat, state, &lang, &trf(state, &lang, "manage_usage_user_reply", &["unban"])).await;
             };
             match bot.unban_chat_member(target_chat, target).await {
                 Ok(_) => {
-                    say(bot, reply_chat, format!("{} Unbanned user <code>{}</code>.", pe("CHECK_CIRCLE"), target.0)).await?;
-                    log_action(bot, state, chat_id, &format!("Unbanned <code>{}</code> by <code>{uid}</code>", target.0)).await;
+                    say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "manage_unbanned", &[&target.0.to_string()]))).await?;
+                    log_action(bot, state, chat_id, &trf(state, &group_lang, "manage_log_unbanned", &[&target.0.to_string(), &uid.to_string()])).await;
                 }
                 Err(e) => {
-                    say(bot, reply_chat, format!("🚫 Unban failed: {}", escape_html(&e.to_string()))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_unban_failed", &[&escape_html(&e.to_string())])).await?;
                 }
             }
         }
@@ -969,10 +1217,10 @@ pub async fn handle_manage_command(
                 resolve_target(bot, msg, args).await
             };
             let Some((target, reason)) = target else {
-                return usage(bot, reply_chat, "/kick <user|@username|reply> [reason]").await;
+                return usage(bot, reply_chat, state, &lang, &tr(state, &lang, "manage_usage_kick")).await;
             };
             if cmd == "kickme" && state.can_moderate(bot, chat_id, target.0).await {
-                say(bot, reply_chat, "🚫 Admins/sudo khud ko /kickme nahi kar sakte.".to_string()).await?;
+                say(bot, reply_chat, tr(state, &lang, "manage_kickme_admin_denied")).await?;
                 return Ok(true);
             }
             // Sirf successful ban ke baad unban — warna already-banned user
@@ -983,13 +1231,13 @@ pub async fn handle_manage_command(
                     let reason_text = if reason.is_empty() {
                         String::new()
                     } else {
-                        format!("\nReason: {}", escape_html(&reason))
+                        trf(state, &lang, "manage_reason", &[&escape_html(&reason)])
                     };
-                    say(bot, reply_chat, format!("{} Kicked user <code>{}</code>.{reason_text}", pe("CHECK_CIRCLE"), target.0)).await?;
-                    log_action(bot, state, chat_id, &format!("Kicked <code>{}</code> by <code>{uid}</code>", target.0)).await;
+                    say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "manage_kicked", &[&target.0.to_string(), &reason_text]))).await?;
+                    log_action(bot, state, chat_id, &trf(state, &group_lang, "manage_log_kicked", &[&target.0.to_string(), &uid.to_string()])).await;
                 }
                 Err(e) => {
-                    say(bot, reply_chat, format!("🚫 Kick failed: {}", escape_html(&e.to_string()))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_kick_failed", &[&escape_html(&e.to_string())])).await?;
                 }
             }
         }
@@ -999,10 +1247,10 @@ pub async fn handle_manage_command(
             let remote_chat: Option<i64> = split.next().and_then(|s| s.trim().parse().ok());
             let rest = split.next().unwrap_or("").trim().to_string();
             let Some(remote_chat) = remote_chat else {
-                return usage(bot, reply_chat, &format!("/{cmd} <chat_id> <user_id|@username>")).await;
+                return usage(bot, reply_chat, state, &lang, &trf(state, &lang, "manage_usage_remote", &[cmd])).await;
             };
             let Some((target, _)) = resolve_target(bot, msg, &rest).await else {
-                return usage(bot, reply_chat, &format!("/{cmd} <chat_id> <user_id|@username>")).await;
+                return usage(bot, reply_chat, state, &lang, &trf(state, &lang, "manage_usage_remote", &[cmd])).await;
             };
             let rc = ChatId(remote_chat);
             let res: Result<(), String> = match cmd {
@@ -1033,11 +1281,22 @@ pub async fn handle_manage_command(
             };
             match res {
                 Ok(()) => {
-                    say(bot, reply_chat, format!("{} <code>{cmd}</code> done: user <code>{}</code> in chat <code>{remote_chat}</code>.", pe("CHECK_CIRCLE"), target.0)).await?;
-                    log_action(bot, state, remote_chat, &format!("Remote {cmd} <code>{}</code> by sudo <code>{uid}</code>", target.0)).await;
+                    say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "manage_remote_done", &[cmd, &target.0.to_string(), &remote_chat.to_string()]))).await?;
+                    log_action(
+                        bot,
+                        state,
+                        remote_chat,
+                        &trf(
+                            state,
+                            &state.db.get_lang(remote_chat).await,
+                            "manage_log_remote",
+                            &[cmd, &target.0.to_string(), &uid.to_string()],
+                        ),
+                    )
+                    .await;
                 }
                 Err(e) => {
-                    say(bot, reply_chat, format!("🚫 {cmd} failed: {}", escape_html(&e))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_remote_failed", &[cmd, &escape_html(&e)])).await?;
                 }
             }
         }
@@ -1045,28 +1304,51 @@ pub async fn handle_manage_command(
         // ── Muting (chat mute — VC mute se alag; routing group D) ──
         "mute" | "tmute" | "tempmute" => {
             let Some((target, rest)) = resolve_target(bot, msg, args).await else {
-                return usage(bot, reply_chat, &format!("/{cmd} <user|@username|reply>{}", if cmd == "mute" { " [reason]" } else { " <30m|2h|3d>" })).await;
+                return usage(
+                    bot,
+                    reply_chat,
+                    state,
+                    &lang,
+                    &trf(
+                        state,
+                        &lang,
+                        "manage_usage_mute",
+                        &[
+                            cmd,
+                            &tr(
+                                state,
+                                &lang,
+                                if cmd == "mute" {
+                                    "manage_usage_reason_suffix"
+                                } else {
+                                    "manage_usage_duration_suffix"
+                                },
+                            ),
+                        ],
+                    ),
+                )
+                .await;
             };
             let mut req = bot.restrict_chat_member(target_chat, target, ChatPermissions::empty());
             if cmd != "mute" {
                 let Some(secs) = rest.split_whitespace().find_map(parse_duration_secs) else {
-                    return usage(bot, reply_chat, &format!("/{cmd} <user|@username|reply> <30m|2h|3d>")).await;
+                    return usage(bot, reply_chat, state, &lang, &trf(state, &lang, "manage_usage_tmute", &[cmd])).await;
                 };
                 req = req.until_date(Utc::now() + Duration::seconds(secs));
             }
             match req.await {
                 Ok(_) => {
-                    say(bot, reply_chat, format!("{} Muted user <code>{}</code>.", pe("VOLUME_MUTE"), target.0)).await?;
-                    log_action(bot, state, chat_id, &format!("Muted <code>{}</code> by <code>{uid}</code>", target.0)).await;
+                    say(bot, reply_chat, format!("{} {}", pe("VOLUME_MUTE"), trf(state, &lang, "manage_muted", &[&target.0.to_string()]))).await?;
+                    log_action(bot, state, chat_id, &trf(state, &group_lang, "manage_log_muted", &[&target.0.to_string(), &uid.to_string()])).await;
                 }
                 Err(e) => {
-                    say(bot, reply_chat, format!("🚫 Mute failed: {}", escape_html(&e.to_string()))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_mute_failed", &[&escape_html(&e.to_string())])).await?;
                 }
             }
         }
         "unmute" => {
             let Some((target, _)) = resolve_target(bot, msg, args).await else {
-                return usage(bot, reply_chat, "/unmute <user|@username|reply>").await;
+                return usage(bot, reply_chat, state, &lang, &trf(state, &lang, "manage_usage_user_reply", &["unmute"])).await;
             };
             // Group ke default permissions restore karo, ALL nahi.
             let perms = bot
@@ -1077,11 +1359,11 @@ pub async fn handle_manage_command(
                 .unwrap_or_else(default_chat_permissions);
             match bot.restrict_chat_member(target_chat, target, perms).await {
                 Ok(_) => {
-                    say(bot, reply_chat, format!("{} Unmuted user <code>{}</code>.", pe("VOLUME_UP"), target.0)).await?;
-                    log_action(bot, state, chat_id, &format!("Unmuted <code>{}</code> by <code>{uid}</code>", target.0)).await;
+                    say(bot, reply_chat, format!("{} {}", pe("VOLUME_UP"), trf(state, &lang, "manage_unmuted", &[&target.0.to_string()]))).await?;
+                    log_action(bot, state, chat_id, &trf(state, &group_lang, "manage_log_unmuted", &[&target.0.to_string(), &uid.to_string()])).await;
                 }
                 Err(e) => {
-                    say(bot, reply_chat, format!("🚫 Unmute failed: {}", escape_html(&e.to_string()))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_unmute_failed", &[&escape_html(&e.to_string())])).await?;
                 }
             }
         }
@@ -1089,10 +1371,10 @@ pub async fn handle_manage_command(
         // ── Warnings ──
         "warn" | "dwarn" => {
             let Some((target, rest)) = resolve_target(bot, msg, args).await else {
-                return usage(bot, reply_chat, &format!("/{cmd} <user|@username|reply> [reason]")).await;
+                return usage(bot, reply_chat, state, &lang, &trf(state, &lang, "manage_usage_warn", &[cmd])).await;
             };
             let reason = if rest.is_empty() {
-                "No reason specified".to_string()
+                tr(state, &lang, "manage_no_reason")
             } else {
                 rest
             };
@@ -1104,7 +1386,7 @@ pub async fn handle_manage_command(
             let count = match state.db.add_warn(chat_id, target.0, reason.clone()).await {
                 Ok(c) => c,
                 Err(e) => {
-                    say(bot, reply_chat, format!("🚫 Warn failed: {}", escape_html(&e.to_string()))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_warn_failed", &[&escape_html(&e.to_string())])).await?;
                     return Ok(true);
                 }
             };
@@ -1114,7 +1396,24 @@ pub async fn handle_manage_command(
                 .get_setting(chat_id, "warn_action")
                 .filter(|a| matches!(a.as_str(), "ban" | "kick" | "mute"))
                 .unwrap_or_else(|| "ban".to_string());
-            log_action(bot, state, chat_id, &format!("Warned <code>{}</code> ({count}/{limit}) by <code>{uid}</code> — {}", target.0, escape_html(&reason))).await;
+            log_action(
+                bot,
+                state,
+                chat_id,
+                &trf(
+                    state,
+                    &group_lang,
+                    "manage_log_warned",
+                    &[
+                        &target.0.to_string(),
+                        &count.to_string(),
+                        &limit.to_string(),
+                        &uid.to_string(),
+                        &escape_html(&reason),
+                    ],
+                ),
+            )
+            .await;
             if count >= limit {
                 let punished: Result<(), String> = match action.as_str() {
                     "kick" => match bot.ban_chat_member(target_chat, target).await {
@@ -1134,7 +1433,21 @@ pub async fn handle_manage_command(
                         say(
                             bot,
                             reply_chat,
-                            format!("{} User <code>{}</code> reached {count}/{limit} warnings and was punished (<b>{action}</b>).", pe("CLOSE"), target.0),
+                            format!(
+                                "{} {}",
+                                pe("CLOSE"),
+                                trf(
+                                    state,
+                                    &lang,
+                                    "manage_warn_punished",
+                                    &[
+                                        &target.0.to_string(),
+                                        &count.to_string(),
+                                        &limit.to_string(),
+                                        &action,
+                                    ],
+                                )
+                            ),
                         )
                         .await?;
                     }
@@ -1142,7 +1455,18 @@ pub async fn handle_manage_command(
                         say(
                             bot,
                             reply_chat,
-                            format!("⚠️ User <code>{}</code> reached {count}/{limit} warnings but {action} failed: {}", target.0, escape_html(&e)),
+                            trf(
+                                state,
+                                &lang,
+                                "manage_warn_punish_failed",
+                                &[
+                                    &target.0.to_string(),
+                                    &count.to_string(),
+                                    &limit.to_string(),
+                                    &action,
+                                    &escape_html(&e),
+                                ],
+                            ),
                         )
                         .await?;
                     }
@@ -1151,7 +1475,21 @@ pub async fn handle_manage_command(
                 say(
                     bot,
                     reply_chat,
-                    format!("{} Warned <code>{}</code> ({count}/{limit}).\nReason: {}", pe("CHECK"), target.0, escape_html(&reason)),
+                    format!(
+                        "{} {}",
+                        pe("CHECK"),
+                        trf(
+                            state,
+                            &lang,
+                            "manage_warned",
+                            &[
+                                &target.0.to_string(),
+                                &count.to_string(),
+                                &limit.to_string(),
+                                &escape_html(&reason),
+                            ],
+                        )
+                    ),
                 )
                 .await?;
             }
@@ -1164,52 +1502,66 @@ pub async fn handle_manage_command(
             let list = state.db.get_warns(chat_id, target.0);
             let limit = state.db.setting_i64(chat_id, "warn_limit", 3).clamp(1, 20);
             if list.is_empty() {
-                say(bot, reply_chat, format!("User <code>{}</code> has <b>0/{limit}</b> warnings.", target.0)).await?;
+                say(bot, reply_chat, trf(state, &lang, "manage_warns_none", &[&target.0.to_string(), &limit.to_string()])).await?;
             } else {
                 let lines: Vec<String> = list
                     .iter()
                     .enumerate()
                     .map(|(i, r)| format!("{}. {}", i + 1, escape_html(r)))
                     .collect();
-                let header = format!("User <code>{}</code> has <b>{}/{limit}</b> warning(s):", target.0, list.len());
-                say(bot, reply_chat, truncate_lines(&lines, &header)).await?;
+                let header = trf(
+                    state,
+                    &lang,
+                    "manage_warns_header",
+                    &[&target.0.to_string(), &list.len().to_string(), &limit.to_string()],
+                );
+                say(bot, reply_chat, truncate_lines(state, &lang, &lines, &header)).await?;
             }
         }
         "resetwarn" | "resetwarns" => {
             let Some((target, _)) = resolve_target(bot, msg, args).await else {
-                return usage(bot, reply_chat, &format!("/{cmd} <user|@username|reply>")).await;
+                return usage(bot, reply_chat, state, &lang, &trf(state, &lang, "manage_usage_user_reply", &[cmd])).await;
             };
             let _ = state.db.reset_warns(chat_id, target.0).await;
-            say(bot, reply_chat, format!("{} Warnings reset for <code>{}</code>.", pe("CHECK_CIRCLE"), target.0)).await?;
+            say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "manage_warns_reset", &[&target.0.to_string()]))).await?;
         }
         "warnlimit" => {
             if args.trim().is_empty() {
                 let limit = state.db.setting_i64(chat_id, "warn_limit", 3).clamp(1, 20);
-                say(bot, reply_chat, format!("{} Warn limit: <b>{limit}</b> (set: <code>/warnlimit &lt;1-20&gt;</code>)", pe("CHECK"))).await?;
+                say(bot, reply_chat, format!("{} {}", pe("CHECK"), trf(state, &lang, "manage_warn_limit", &[&limit.to_string()]))).await?;
             } else {
                 match args.trim().parse::<i64>() {
                     Ok(n) if (1..=20).contains(&n) => {
                         state.db.set_setting(chat_id, "warn_limit", &n.to_string());
-                        say(bot, reply_chat, format!("{} Warn limit set to <b>{n}</b>.", pe("CHECK_CIRCLE"))).await?;
+                        say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "manage_warn_limit_set", &[&n.to_string()]))).await?;
                     }
-                    _ => return usage(bot, reply_chat, "/warnlimit <1-20>").await,
+                    _ => return usage(bot, reply_chat, state, &lang, &tr(state, &lang, "manage_usage_warnlimit")).await,
                 }
             }
         }
         "strongwarn" => {
-            return handle_mode(bot, reply_chat, state, chat_id, "warn_action", "strongwarn", args, &["ban", "kick", "mute"], "ban").await;
+            return handle_mode(bot, reply_chat, state, &lang, chat_id, "warn_action", "strongwarn", args, &["ban", "kick", "mute"], "ban").await;
         }
 
         // ── Blacklists ──
         "blacklist" => {
             let words = state.db.blacklist_words(chat_id);
             if words.is_empty() {
-                say(bot, reply_chat, "🚫 Koi blacklisted word nahi hai. Add: <code>/addblacklist &lt;word...&gt;</code>".to_string()).await?;
+                say(bot, reply_chat, tr(state, &lang, "manage_no_blacklist_words")).await?;
             } else {
                 let lines: Vec<String> = words.iter().map(|w| format!("• <code>{}</code>", escape_html(w))).collect();
                 let mode = state.db.get_setting(chat_id, "blacklist_mode").unwrap_or_else(|| "delete".to_string());
-                let header = format!("<b>{}</b> ({}, mode: <code>{mode}</code>)", to_small_caps("BLACKLISTED WORDS"), words.len());
-                say(bot, reply_chat, truncate_lines(&lines, &header)).await?;
+                let header = trf(
+                    state,
+                    &lang,
+                    "manage_blacklist_header",
+                    &[
+                        &to_small_caps(&tr(state, &lang, "manage_title_blacklisted_words")),
+                        &words.len().to_string(),
+                        &mode,
+                    ],
+                );
+                say(bot, reply_chat, truncate_lines(state, &lang, &lines, &header)).await?;
             }
         }
         "addblacklist" | "unblacklist" => {
@@ -1219,7 +1571,7 @@ pub async fn handle_manage_command(
                 .filter(|w| !w.is_empty())
                 .collect();
             if words.is_empty() {
-                return usage(bot, reply_chat, &format!("/{cmd} <word...>")).await;
+                return usage(bot, reply_chat, state, &lang, &trf(state, &lang, "manage_usage_word", &[cmd])).await;
             }
             let n = if cmd == "addblacklist" {
                 state.db.add_blacklist_words(chat_id, &words)
@@ -1230,27 +1582,43 @@ pub async fn handle_manage_command(
                 bot,
                 reply_chat,
                 format!(
-                    "{} {} {} word(s): <code>{}</code>",
+                    "{} {}",
                     pe("CHECK_CIRCLE"),
-                    if cmd == "addblacklist" { "Blacklisted" } else { "Removed from blacklist" },
-                    n,
-                    escape_html(&words.join(", "))
+                    trf(
+                        state,
+                        &lang,
+                        if cmd == "addblacklist" {
+                            "manage_blacklist_added"
+                        } else {
+                            "manage_blacklist_removed"
+                        },
+                        &[&n.to_string(), &escape_html(&words.join(", "))],
+                    )
                 ),
             )
             .await?;
         }
         "blacklistmode" => {
-            return handle_mode(bot, reply_chat, state, chat_id, "blacklist_mode", "blacklistmode", args, &["delete", "mute", "kick", "ban"], "delete").await;
+            return handle_mode(bot, reply_chat, state, &lang, chat_id, "blacklist_mode", "blacklistmode", args, &["delete", "mute", "kick", "ban"], "delete").await;
         }
         "blsticker" => {
             let packs = parse_csv(state.db.get_setting(chat_id, "blstickers").as_deref());
             if packs.is_empty() {
-                say(bot, reply_chat, "🚫 Koi blacklisted sticker pack nahi hai. Add: sticker par reply karke <code>/addblsticker</code>".to_string()).await?;
+                say(bot, reply_chat, tr(state, &lang, "manage_no_blacklist_stickers")).await?;
             } else {
                 let lines: Vec<String> = packs.iter().map(|p| format!("• <code>{}</code>", escape_html(p))).collect();
                 let mode = state.db.get_setting(chat_id, "blsticker_mode").unwrap_or_else(|| "delete".to_string());
-                let header = format!("<b>{}</b> ({}, mode: <code>{mode}</code>)", to_small_caps("BLACKLISTED STICKER PACKS"), packs.len());
-                say(bot, reply_chat, truncate_lines(&lines, &header)).await?;
+                let header = trf(
+                    state,
+                    &lang,
+                    "manage_blacklist_header",
+                    &[
+                        &to_small_caps(&tr(state, &lang, "manage_title_blacklisted_stickers")),
+                        &packs.len().to_string(),
+                        &mode,
+                    ],
+                );
+                say(bot, reply_chat, truncate_lines(state, &lang, &lines, &header)).await?;
             }
         }
         "addblsticker" | "unblsticker" | "rmblsticker" => {
@@ -1263,7 +1631,7 @@ pub async fn handle_manage_command(
                     if a.is_empty() { None } else { Some(a.to_string()) }
                 });
             let Some(pack) = pack else {
-                return usage(bot, reply_chat, &format!("/{cmd} (reply to a sticker, ya <set_name>)")).await;
+                return usage(bot, reply_chat, state, &lang, &trf(state, &lang, "manage_usage_blsticker", &[cmd])).await;
             };
             let current = state.db.get_setting(chat_id, "blstickers");
             let (value, changed) = if cmd == "addblsticker" {
@@ -1280,26 +1648,30 @@ pub async fn handle_manage_command(
                 bot,
                 reply_chat,
                 format!(
-                    "{} Sticker pack <code>{}</code> {}.",
+                    "{} {}",
                     pe("CHECK_CIRCLE"),
-                    escape_html(&pack),
-                    match (cmd == "addblsticker", changed) {
-                        (true, true) => "blacklisted",
-                        (true, false) => "pehle se blacklisted tha",
-                        (false, true) => "blacklist se hataya gaya",
-                        (false, false) => "blacklist me tha hi nahi",
-                    }
+                    trf(
+                        state,
+                        &lang,
+                        match (cmd == "addblsticker", changed) {
+                            (true, true) => "manage_blsticker_added",
+                            (true, false) => "manage_blsticker_already",
+                            (false, true) => "manage_blsticker_removed",
+                            (false, false) => "manage_blsticker_not_present",
+                        },
+                        &[&escape_html(&pack)],
+                    )
                 ),
             )
             .await?;
         }
         "blstickermode" => {
-            return handle_mode(bot, reply_chat, state, chat_id, "blsticker_mode", "blstickermode", args, &["delete", "mute", "kick", "ban"], "delete").await;
+            return handle_mode(bot, reply_chat, state, &lang, chat_id, "blsticker_mode", "blstickermode", args, &["delete", "mute", "kick", "ban"], "delete").await;
         }
 
         // ── Locks & nightmode ──
         "locktypes" => {
-            say(bot, reply_chat, format!("<b>{}</b>:\n<code>{}</code>", to_small_caps("LOCK TYPES"), LOCK_TYPES.join(", "))).await?;
+            say(bot, reply_chat, trf(state, &lang, "manage_lock_types", &[&to_small_caps(&tr(state, &lang, "manage_title_lock_types")), &LOCK_TYPES.join(", ")])).await?;
         }
         "lock" | "unlock" => {
             let types: Vec<String> = args
@@ -1307,7 +1679,7 @@ pub async fn handle_manage_command(
                 .map(|t| t.to_ascii_lowercase())
                 .collect();
             if types.is_empty() {
-                return usage(bot, reply_chat, &format!("/{cmd} <type...> (/locktypes dekho)")).await;
+                return usage(bot, reply_chat, state, &lang, &trf(state, &lang, "manage_usage_lock", &[cmd])).await;
             }
             let locked = cmd == "lock";
             let mut done: Vec<String> = Vec::new();
@@ -1321,17 +1693,26 @@ pub async fn handle_manage_command(
                 }
             }
             let mut text = if done.is_empty() {
-                "Koi valid lock type nahi diya.".to_string()
+                tr(state, &lang, "manage_no_valid_lock")
             } else {
                 format!(
-                    "{} <code>{}</code> is now <b>{}</b>.",
+                    "{} {}",
                     pe("CHECK_CIRCLE"),
-                    escape_html(&done.join(", ")),
-                    if locked { "locked" } else { "unlocked" }
+                    trf(
+                        state,
+                        &lang,
+                        if locked { "manage_locked" } else { "manage_unlocked" },
+                        &[&escape_html(&done.join(", "))],
+                    )
                 )
             };
             if !unknown.is_empty() {
-                text.push_str(&format!("\n⚠️ Unknown types: <code>{}</code> — /locktypes dekho.", escape_html(&unknown.join(", "))));
+                text.push_str(&trf(
+                    state,
+                    &lang,
+                    "manage_unknown_lock_types",
+                    &[&escape_html(&unknown.join(", "))],
+                ));
             }
             say(bot, reply_chat, text).await?;
         }
@@ -1344,9 +1725,9 @@ pub async fn handle_manage_command(
                 .unwrap_or_default();
             active.sort();
             let text = if active.is_empty() {
-                "No active locks in this chat.".to_string()
+                tr(state, &lang, "manage_no_active_locks")
             } else {
-                format!("Active locks: <code>{}</code>", escape_html(&active.join(", ")))
+                trf(state, &lang, "manage_active_locks", &[&escape_html(&active.join(", "))])
             };
             say(bot, reply_chat, text).await?;
         }
@@ -1358,7 +1739,7 @@ pub async fn handle_manage_command(
                 parse_on_off(args).unwrap_or(true)
             };
             if !args.trim().is_empty() && cmd == "nightmode" && parse_on_off(args).is_none() {
-                return usage(bot, reply_chat, "/nightmode [on|off]").await;
+                return usage(bot, reply_chat, state, &lang, &tr(state, &lang, "manage_usage_nightmode")).await;
             }
             match set_chat_lockdown_perms(bot, state, chat_id, target_chat, "nightmode", on).await {
                 Ok(()) => {
@@ -1367,16 +1748,23 @@ pub async fn handle_manage_command(
                         bot,
                         reply_chat,
                         format!(
-                            "{} Nightmode <b>{}</b>{}.",
+                            "{} {}",
                             pe("CHECK_CIRCLE"),
-                            if on { "ON" } else { "OFF" },
-                            if on { " — group messaging locked hai, /rmnight se khulega" } else { " — messaging wapas normal" }
+                            tr(
+                                state,
+                                &lang,
+                                if on {
+                                    "manage_nightmode_on"
+                                } else {
+                                    "manage_nightmode_off"
+                                },
+                            )
                         ),
                     )
                     .await?;
                 }
                 Err(e) => {
-                    say(bot, reply_chat, format!("🚫 Nightmode change failed: {}", escape_html(&e))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_nightmode_failed", &[&escape_html(&e)])).await?;
                 }
             }
         }
@@ -1386,22 +1774,22 @@ pub async fn handle_manage_command(
             let a = args.trim().to_ascii_lowercase();
             if a.is_empty() {
                 let limit = state.db.setting_i64(chat_id, "flood_limit", 0);
-                say(bot, reply_chat, format!("{} Flood limit: <b>{}</b> (set: <code>/setflood &lt;count|off&gt;</code>)", pe("CHECK"), if limit > 0 { limit.to_string() } else { "off".to_string() })).await?;
+                say(bot, reply_chat, format!("{} {}", pe("CHECK"), trf(state, &lang, "manage_flood_limit", &[&if limit > 0 { limit.to_string() } else { tr(state, &lang, "manage_off_lower") }]))).await?;
             } else if matches!(a.as_str(), "off" | "0" | "disable") {
                 state.db.set_setting(chat_id, "flood_limit", "0");
-                say(bot, reply_chat, format!("{} Anti-flood <b>OFF</b>.", pe("CHECK_CIRCLE"))).await?;
+                say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), tr(state, &lang, "manage_antiflood_off"))).await?;
             } else {
                 match a.parse::<i64>() {
                     Ok(n) if (2..=100).contains(&n) => {
                         state.db.set_setting(chat_id, "flood_limit", &n.to_string());
-                        say(bot, reply_chat, format!("{} Flood limit set: <b>{n}</b> consecutive messages.", pe("CHECK_CIRCLE"))).await?;
+                        say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "manage_flood_limit_set", &[&n.to_string()]))).await?;
                     }
-                    _ => return usage(bot, reply_chat, "/setflood <2-100|off>").await,
+                    _ => return usage(bot, reply_chat, state, &lang, &tr(state, &lang, "manage_usage_setflood")).await,
                 }
             }
         }
         "setfloodmode" => {
-            return handle_mode(bot, reply_chat, state, chat_id, "flood_mode", "setfloodmode", args, &["mute", "kick", "ban"], "mute").await;
+            return handle_mode(bot, reply_chat, state, &lang, chat_id, "flood_mode", "setfloodmode", args, &["mute", "kick", "ban"], "mute").await;
         }
         "flood" => {
             let limit = state.db.setting_i64(chat_id, "flood_limit", 0);
@@ -1409,23 +1797,28 @@ pub async fn handle_manage_command(
             say(
                 bot,
                 reply_chat,
-                format!(
-                    "🌊 <b>Anti-flood</b>: {}\nMode: <code>{mode}</code>",
-                    if limit > 0 {
-                        format!("<b>ON</b> — {limit} consecutive messages par action")
-                    } else {
-                        "<b>OFF</b>".to_string()
-                    }
+                trf(
+                    state,
+                    &lang,
+                    "manage_flood_status",
+                    &[
+                        &if limit > 0 {
+                            trf(state, &lang, "manage_flood_on", &[&limit.to_string()])
+                        } else {
+                            tr(state, &lang, "manage_flood_off")
+                        },
+                        &mode,
+                    ],
                 ),
             )
             .await?;
         }
         "biolink" => {
-            return handle_toggle(bot, reply_chat, state, chat_id, "biolink", "biolink", args, false).await;
+            return handle_toggle(bot, reply_chat, state, &lang, chat_id, "biolink", "biolink", args, false).await;
         }
         "biofree" | "biounfree" => {
             let Some((target, _)) = resolve_target(bot, msg, args).await else {
-                return usage(bot, reply_chat, &format!("/{cmd} <user|@username|reply>")).await;
+                return usage(bot, reply_chat, state, &lang, &trf(state, &lang, "manage_usage_user_reply", &[cmd])).await;
             };
             let current = state.db.get_setting(chat_id, "biofree");
             let (value, changed) = if cmd == "biofree" {
@@ -1442,15 +1835,19 @@ pub async fn handle_manage_command(
                 bot,
                 reply_chat,
                 format!(
-                    "{} User <code>{}</code> {}.",
+                    "{} {}",
                     pe("CHECK_CIRCLE"),
-                    target.0,
-                    match (cmd == "biofree", changed) {
-                        (true, true) => "biolink se exempt hai",
-                        (true, false) => "pehle se exempt tha",
-                        (false, true) => "biolink exempt list se hataya gaya",
-                        (false, false) => "exempt list me tha hi nahi",
-                    }
+                    trf(
+                        state,
+                        &lang,
+                        match (cmd == "biofree", changed) {
+                            (true, true) => "manage_biofree_added",
+                            (true, false) => "manage_biofree_already",
+                            (false, true) => "manage_biofree_removed",
+                            (false, false) => "manage_biofree_not_present",
+                        },
+                        &[&target.0.to_string()],
+                    )
                 ),
             )
             .await?;
@@ -1458,17 +1855,17 @@ pub async fn handle_manage_command(
         "biofreelist" => {
             let users = parse_csv(state.db.get_setting(chat_id, "biofree").as_deref());
             if users.is_empty() {
-                say(bot, reply_chat, "Biolink exempt list khaali hai.".to_string()).await?;
+                say(bot, reply_chat, tr(state, &lang, "manage_biofree_empty")).await?;
             } else {
                 let lines: Vec<String> = users.iter().map(|u| format!("• <code>{}</code>", escape_html(u))).collect();
-                say(bot, reply_chat, truncate_lines(&lines, &format!("<b>{}</b> ({})", to_small_caps("BIOLINK EXEMPT"), users.len()))).await?;
+                say(bot, reply_chat, truncate_lines(state, &lang, &lines, &trf(state, &lang, "manage_list_header", &[&to_small_caps(&tr(state, &lang, "manage_title_biolink_exempt")), &users.len().to_string()]))).await?;
             }
         }
         "antiedit" => {
-            return handle_toggle(bot, reply_chat, state, chat_id, "antiedit", "antiedit", args, false).await;
+            return handle_toggle(bot, reply_chat, state, &lang, chat_id, "antiedit", "antiedit", args, false).await;
         }
         "abuse" => {
-            return handle_toggle(bot, reply_chat, state, chat_id, "abuse", "abuse", args, false).await;
+            return handle_toggle(bot, reply_chat, state, &lang, chat_id, "abuse", "abuse", args, false).await;
         }
         "abusestats" => {
             let on = state.db.setting_bool(chat_id, "abuse", false);
@@ -1476,16 +1873,24 @@ pub async fn handle_manage_command(
             say(
                 bot,
                 reply_chat,
-                format!("🧹 <b>Anti-abuse</b>: <b>{}</b>\nAb tak delete hue abusive messages: <b>{count}</b>", if on { "ON" } else { "OFF" }),
+                trf(
+                    state,
+                    &lang,
+                    "manage_abuse_stats",
+                    &[
+                        &tr(state, &lang, if on { "manage_on" } else { "manage_off" }),
+                        &count.to_string(),
+                    ],
+                ),
             )
             .await?;
         }
         "nsfw" => {
-            return handle_toggle(bot, reply_chat, state, chat_id, "nsfw", "nsfw", args, false).await;
+            return handle_toggle(bot, reply_chat, state, &lang, chat_id, "nsfw", "nsfw", args, false).await;
         }
         "nsfwfree" | "nsfwunfree" => {
             let Some((target, _)) = resolve_target(bot, msg, args).await else {
-                return usage(bot, reply_chat, &format!("/{cmd} <user|@username|reply>")).await;
+                return usage(bot, reply_chat, state, &lang, &trf(state, &lang, "manage_usage_user_reply", &[cmd])).await;
             };
             let current = state.db.get_setting(chat_id, "nsfwfree");
             let (value, changed) = if cmd == "nsfwfree" {
@@ -1502,15 +1907,19 @@ pub async fn handle_manage_command(
                 bot,
                 reply_chat,
                 format!(
-                    "{} User <code>{}</code> {}.",
+                    "{} {}",
                     pe("CHECK_CIRCLE"),
-                    target.0,
-                    match (cmd == "nsfwfree", changed) {
-                        (true, true) => "NSFW guard se exempt hai",
-                        (true, false) => "pehle se exempt tha",
-                        (false, true) => "NSFW exempt list se hataya gaya",
-                        (false, false) => "exempt list me tha hi nahi",
-                    }
+                    trf(
+                        state,
+                        &lang,
+                        match (cmd == "nsfwfree", changed) {
+                            (true, true) => "manage_nsfwfree_added",
+                            (true, false) => "manage_nsfwfree_already",
+                            (false, true) => "manage_nsfwfree_removed",
+                            (false, false) => "manage_nsfwfree_not_present",
+                        },
+                        &[&target.0.to_string()],
+                    )
                 ),
             )
             .await?;
@@ -1518,17 +1927,17 @@ pub async fn handle_manage_command(
         "nsfwlist" => {
             let users = parse_csv(state.db.get_setting(chat_id, "nsfwfree").as_deref());
             if users.is_empty() {
-                say(bot, reply_chat, "NSFW exempt list khaali hai.".to_string()).await?;
+                say(bot, reply_chat, tr(state, &lang, "manage_nsfwfree_empty")).await?;
             } else {
                 let lines: Vec<String> = users.iter().map(|u| format!("• <code>{}</code>", escape_html(u))).collect();
-                say(bot, reply_chat, truncate_lines(&lines, &format!("<b>{}</b> ({})", to_small_caps("NSFW EXEMPT"), users.len()))).await?;
+                say(bot, reply_chat, truncate_lines(state, &lang, &lines, &trf(state, &lang, "manage_list_header", &[&to_small_caps(&tr(state, &lang, "manage_title_nsfw_exempt")), &users.len().to_string()]))).await?;
             }
         }
         "autodemote" | "setautodemote" => {
-            return handle_toggle(bot, reply_chat, state, chat_id, "autodemote", "autodemote", args, false).await;
+            return handle_toggle(bot, reply_chat, state, &lang, chat_id, "autodemote", "autodemote", args, false).await;
         }
         "cleanblue" => {
-            return handle_toggle(bot, reply_chat, state, chat_id, "cleanblue", "cleanblue", args, false).await;
+            return handle_toggle(bot, reply_chat, state, &lang, chat_id, "cleanblue", "cleanblue", args, false).await;
         }
         "ignoreblue" | "unignoreblue" => {
             // Python: <cmd> exempt; plan.md blue_ignore me user ids bhi ho
@@ -1536,7 +1945,7 @@ pub async fn handle_manage_command(
             // roop me store hota hai, dono ek hi CSV me.
             let item = args.trim().trim_start_matches('/').to_ascii_lowercase();
             if item.is_empty() || item.contains(char::is_whitespace) {
-                return usage(bot, reply_chat, &format!("/{cmd} <command|user_id>")).await;
+                return usage(bot, reply_chat, state, &lang, &trf(state, &lang, "manage_usage_ignoreblue", &[cmd])).await;
             }
             let current = state.db.get_setting(chat_id, "blue_ignore");
             let (value, changed) = if cmd == "ignoreblue" {
@@ -1553,15 +1962,19 @@ pub async fn handle_manage_command(
                 bot,
                 reply_chat,
                 format!(
-                    "{} <code>{}</code> {}.",
+                    "{} {}",
                     pe("CHECK_CIRCLE"),
-                    escape_html(&item),
-                    match (cmd == "ignoreblue", changed) {
-                        (true, true) => "cleanblue se ignore hoga",
-                        (true, false) => "pehle se ignored tha",
-                        (false, true) => "ignore list se hataya gaya",
-                        (false, false) => "ignore list me tha hi nahi",
-                    }
+                    trf(
+                        state,
+                        &lang,
+                        match (cmd == "ignoreblue", changed) {
+                            (true, true) => "manage_ignoreblue_added",
+                            (true, false) => "manage_ignoreblue_already",
+                            (false, true) => "manage_ignoreblue_removed",
+                            (false, false) => "manage_ignoreblue_not_present",
+                        },
+                        &[&escape_html(&item)],
+                    )
                 ),
             )
             .await?;
@@ -1570,21 +1983,21 @@ pub async fn handle_manage_command(
             let on = state.db.setting_bool(chat_id, "cleanblue", false);
             let ignored = parse_csv(state.db.get_setting(chat_id, "blue_ignore").as_deref());
             let list = if ignored.is_empty() {
-                "koi nahi".to_string()
+                tr(state, &lang, "manage_none")
             } else {
                 format!("<code>{}</code>", escape_html(&ignored.join(", ")))
             };
-            say(bot, reply_chat, format!("🧹 <b>Cleanblue</b>: <b>{}</b>\nIgnored: {list}", if on { "ON" } else { "OFF" })).await?;
+            say(bot, reply_chat, trf(state, &lang, "manage_listblue", &[&tr(state, &lang, if on { "manage_on" } else { "manage_off" }), &list])).await?;
         }
         "lockdown" => {
             // Owner/sudo only (gate upar). Bina arg = status.
             if args.trim().is_empty() {
                 let on = state.db.setting_bool(chat_id, "lockdown", false);
-                say(bot, reply_chat, format!("🔒 <b>Lockdown</b>: <b>{}</b> (set: <code>/lockdown &lt;on|off&gt;</code>)", if on { "ON" } else { "OFF" })).await?;
+                say(bot, reply_chat, trf(state, &lang, "manage_lockdown_status", &[&tr(state, &lang, if on { "manage_on" } else { "manage_off" })])).await?;
                 return Ok(true);
             }
             let Some(on) = parse_on_off(args) else {
-                return usage(bot, reply_chat, "/lockdown <on|off>").await;
+                return usage(bot, reply_chat, state, &lang, &tr(state, &lang, "manage_usage_lockdown")).await;
             };
             match set_chat_lockdown_perms(bot, state, chat_id, target_chat, "lockdown", on).await {
                 Ok(()) => {
@@ -1593,17 +2006,42 @@ pub async fn handle_manage_command(
                         bot,
                         reply_chat,
                         format!(
-                            "{} Lockdown <b>{}</b>{}.",
+                            "{} {}",
                             pe("CHECK_CIRCLE"),
-                            if on { "ON" } else { "OFF" },
-                            if on { " — sabki messaging band hai" } else { " — messaging wapas normal" }
+                            tr(
+                                state,
+                                &lang,
+                                if on {
+                                    "manage_lockdown_on"
+                                } else {
+                                    "manage_lockdown_off"
+                                },
+                            )
                         ),
                     )
                     .await?;
-                    log_action(bot, state, chat_id, &format!("Lockdown {} by <code>{uid}</code>", if on { "ON" } else { "OFF" })).await;
+                    log_action(
+                        bot,
+                        state,
+                        chat_id,
+                        &trf(
+                            state,
+                            &group_lang,
+                            "manage_log_lockdown",
+                            &[
+                                &tr(
+                                    state,
+                                    &group_lang,
+                                    if on { "manage_on" } else { "manage_off" },
+                                ),
+                                &uid.to_string(),
+                            ],
+                        ),
+                    )
+                    .await;
                 }
                 Err(e) => {
-                    say(bot, reply_chat, format!("🚫 Lockdown change failed: {}", escape_html(&e))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_lockdown_failed", &[&escape_html(&e)])).await?;
                 }
             }
         }
@@ -1611,7 +2049,7 @@ pub async fn handle_manage_command(
         // ── Purge & auto-delete ──
         "del" => {
             if via_connect {
-                say(bot, reply_chat, "ℹ️ /del group me reply karke chalao.".to_string()).await?;
+                say(bot, reply_chat, tr(state, &lang, "manage_del_pm_hint")).await?;
                 return Ok(true);
             }
             if let Some(reply) = msg.reply_to_message() {
@@ -1621,15 +2059,15 @@ pub async fn handle_manage_command(
         }
         "purge" => {
             if via_connect {
-                say(bot, reply_chat, "ℹ️ /purge group me reply karke chalao — PM ke message ids group se match nahi karte.".to_string()).await?;
+                say(bot, reply_chat, tr(state, &lang, "manage_purge_pm_hint")).await?;
                 return Ok(true);
             }
             let Some(reply) = msg.reply_to_message() else {
-                return usage(bot, reply_chat, "/purge (reply to the first message to delete from)").await;
+                return usage(bot, reply_chat, state, &lang, &tr(state, &lang, "manage_usage_purge")).await;
             };
             let ids = purge_id_range(reply.id.0, msg.id.0);
             if ids.is_empty() {
-                say(bot, reply_chat, "ℹ️ Purge range khaali hai.".to_string()).await?;
+                say(bot, reply_chat, tr(state, &lang, "manage_purge_empty")).await?;
                 return Ok(true);
             }
             const MAX_PURGE: usize = 10_000;
@@ -1643,48 +2081,53 @@ pub async fn handle_manage_command(
                     Err(_) => failed_chunks += 1,
                 }
             }
-            let mut text = format!("🧹 Purged <b>{deleted}</b> message(s).");
+            let mut text = trf(state, &lang, "manage_purged", &[&deleted.to_string()]);
             if ids.len() > MAX_PURGE {
-                text.push_str(&format!("\n⚠️ Range bahut bada tha — sirf pehle {MAX_PURGE} try kiye."));
+                text.push_str(&trf(
+                    state,
+                    &lang,
+                    "manage_purge_truncated",
+                    &[&MAX_PURGE.to_string()],
+                ));
             }
             if failed_chunks > 0 {
-                text.push_str("\n⚠️ Kuch purane messages delete nahi hue (48 ghante se purane messages Bot API delete nahi karta).");
+                text.push_str(&tr(state, &lang, "manage_purge_failed_old"));
             }
             say(bot, reply_chat, text).await?;
         }
         "mediadelete" => {
-            return handle_toggle(bot, reply_chat, state, chat_id, "mediadelete", "mediadelete", args, false).await;
+            return handle_toggle(bot, reply_chat, state, &lang, chat_id, "mediadelete", "mediadelete", args, false).await;
         }
         "setmediadelay" => {
             match args.trim().parse::<i64>() {
                 Ok(n) if (5..=3600).contains(&n) => {
                     state.db.set_setting(chat_id, "mediadelay", &n.to_string());
-                    say(bot, reply_chat, format!("{} Media auto-delete delay: <b>{n}s</b>.", pe("CHECK_CIRCLE"))).await?;
+                    say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "manage_media_delay_set", &[&n.to_string()]))).await?;
                 }
-                _ => return usage(bot, reply_chat, "/setmediadelay <5-3600 seconds>").await,
+                _ => return usage(bot, reply_chat, state, &lang, &tr(state, &lang, "manage_usage_setmediadelay")).await,
             }
         }
         "mediastatus" => {
             let on = state.db.setting_bool(chat_id, "mediadelete", false);
             let delay = state.db.setting_i64(chat_id, "mediadelay", 60);
-            say(bot, reply_chat, format!("🗑️ <b>Media auto-delete</b>: <b>{}</b>\nDelay: <b>{delay}s</b>", if on { "ON" } else { "OFF" })).await?;
+            say(bot, reply_chat, trf(state, &lang, "manage_media_status", &[&tr(state, &lang, if on { "manage_on" } else { "manage_off" }), &delay.to_string()])).await?;
         }
         "msgdelete" => {
-            return handle_toggle(bot, reply_chat, state, chat_id, "msgdelete", "msgdelete", args, false).await;
+            return handle_toggle(bot, reply_chat, state, &lang, chat_id, "msgdelete", "msgdelete", args, false).await;
         }
         "setmsgdelay" => {
             match args.trim().parse::<i64>() {
                 Ok(n) if (5..=3600).contains(&n) => {
                     state.db.set_setting(chat_id, "msgdelay", &n.to_string());
-                    say(bot, reply_chat, format!("{} Message auto-delete delay: <b>{n}s</b>.", pe("CHECK_CIRCLE"))).await?;
+                    say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "manage_msg_delay_set", &[&n.to_string()]))).await?;
                 }
-                _ => return usage(bot, reply_chat, "/setmsgdelay <5-3600 seconds>").await,
+                _ => return usage(bot, reply_chat, state, &lang, &tr(state, &lang, "manage_usage_setmsgdelay")).await,
             }
         }
         "msgstatus" => {
             let on = state.db.setting_bool(chat_id, "msgdelete", false);
             let delay = state.db.setting_i64(chat_id, "msgdelay", 60);
-            say(bot, reply_chat, format!("🗑️ <b>Message auto-delete</b> (non-admin): <b>{}</b>\nDelay: <b>{delay}s</b>", if on { "ON" } else { "OFF" })).await?;
+            say(bot, reply_chat, trf(state, &lang, "manage_msg_status", &[&tr(state, &lang, if on { "manage_on" } else { "manage_off" }), &delay.to_string()])).await?;
         }
 
         // ── Rules, notes, filters ──
@@ -1694,7 +2137,7 @@ pub async fn handle_manage_command(
                 .rules_cache
                 .get(&chat_id)
                 .map(|v| v.clone())
-                .unwrap_or_else(|| "No rules have been set for this group yet.".to_string());
+                .unwrap_or_else(|| tr(state, &lang, "manage_no_rules"));
             say(bot, reply_chat, escape_html(&rules)).await?;
         }
         "setrules" => {
@@ -1706,22 +2149,22 @@ pub async fn handle_manage_command(
                 String::new()
             };
             if text.is_empty() {
-                return usage(bot, reply_chat, "/setrules <rules text> (ya text par reply)").await;
+                return usage(bot, reply_chat, state, &lang, &tr(state, &lang, "manage_usage_setrules")).await;
             }
             let _ = state.db.set_rules(chat_id, text).await;
-            say(bot, reply_chat, format!("{} Rules updated.", pe("CHECK_CIRCLE"))).await?;
+            say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), tr(state, &lang, "manage_rules_updated"))).await?;
         }
         "clearrules" => {
             state.db.rules_cache.remove(&chat_id);
             if let Some(col) = state.db.collection(crate::core::database::collections::MGMT_RULES) {
                 let _ = col.delete_one(mongodb::bson::doc! { "chat_id": chat_id }).await;
             }
-            say(bot, reply_chat, format!("{} Rules cleared.", pe("CHECK_CIRCLE"))).await?;
+            say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), tr(state, &lang, "manage_rules_cleared"))).await?;
         }
         "save" => {
             let mut split = args.trim().splitn(2, char::is_whitespace);
             let Some(name) = split.next().filter(|n| !n.is_empty()) else {
-                return usage(bot, reply_chat, "/save <name> <text> (ya /save <name> reply karke)").await;
+                return usage(bot, reply_chat, state, &lang, &tr(state, &lang, "manage_usage_save")).await;
             };
             let name = name.trim_start_matches('#').to_ascii_lowercase();
             let explicit = split.next().unwrap_or("").trim();
@@ -1731,58 +2174,58 @@ pub async fn handle_manage_command(
                 reply_note_content(msg)
             };
             let Some(content) = content else {
-                return usage(bot, reply_chat, "/save <name> <text> (ya /save <name> reply karke)").await;
+                return usage(bot, reply_chat, state, &lang, &tr(state, &lang, "manage_usage_save")).await;
             };
             let is_media = decode_media_note(&content).is_some();
             match state.db.save_note(chat_id, &name, content).await {
                 Ok(()) => {
-                    say(bot, reply_chat, format!("{} Saved {} note <code>#{}</code>.", pe("CHECK_CIRCLE"), if is_media { "media" } else { "text" }, escape_html(&name))).await?;
+                    say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "manage_note_saved", &[&tr(state, &lang, if is_media { "manage_media_word" } else { "manage_text_word" }), &escape_html(&name)]))).await?;
                 }
                 Err(e) => {
-                    say(bot, reply_chat, format!("🚫 Note save failed: {}", escape_html(&e.to_string()))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_note_save_failed", &[&escape_html(&e.to_string())])).await?;
                 }
             }
         }
         "get" => {
             let key = args.trim().trim_start_matches('#').to_ascii_lowercase();
             if key.is_empty() {
-                return usage(bot, reply_chat, "/get <note name>").await;
+                return usage(bot, reply_chat, state, &lang, &tr(state, &lang, "manage_usage_get")).await;
             }
             match state.db.get_note(chat_id, &key) {
-                Some(content) => send_note(bot, reply_chat, &content).await?,
+                Some(content) => send_note(bot, reply_chat, state, &lang, &content).await?,
                 None => {
-                    say(bot, reply_chat, format!("Note <code>#{}</code> not found. /notes se list dekho.", escape_html(&key))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_note_not_found", &[&escape_html(&key)])).await?;
                 }
             }
         }
         "notes" | "saved" => {
             let names = state.db.list_notes(chat_id);
             if names.is_empty() {
-                say(bot, reply_chat, "📝 Koi saved note nahi hai. Save: <code>/save &lt;name&gt; &lt;text&gt;</code>".to_string()).await?;
+                say(bot, reply_chat, tr(state, &lang, "manage_no_notes")).await?;
             } else {
                 let lines: Vec<String> = names.iter().map(|n| format!("• <code>#{}</code>", escape_html(n))).collect();
-                say(bot, reply_chat, truncate_lines(&lines, &format!("<b>{}</b> ({})", to_small_caps("SAVED NOTES"), names.len()))).await?;
+                say(bot, reply_chat, truncate_lines(state, &lang, &lines, &trf(state, &lang, "manage_list_header", &[&to_small_caps(&tr(state, &lang, "manage_title_saved_notes")), &names.len().to_string()]))).await?;
             }
         }
         "clear" => {
             let name = args.trim().trim_start_matches('#').to_ascii_lowercase();
             if name.is_empty() {
-                return usage(bot, reply_chat, "/clear <note name>").await;
+                return usage(bot, reply_chat, state, &lang, &tr(state, &lang, "manage_usage_clear")).await;
             }
             if state.db.delete_note(chat_id, &name).await {
-                say(bot, reply_chat, format!("{} Note <code>#{}</code> deleted.", pe("CHECK_CIRCLE"), escape_html(&name))).await?;
+                say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "manage_note_deleted", &[&escape_html(&name)]))).await?;
             } else {
-                say(bot, reply_chat, format!("Note <code>#{}</code> mila hi nahi.", escape_html(&name))).await?;
+                say(bot, reply_chat, trf(state, &lang, "manage_note_not_found_short", &[&escape_html(&name)])).await?;
             }
         }
         "removeallnotes" => {
             let n = state.db.clear_notes(chat_id).await;
-            say(bot, reply_chat, format!("{} Deleted <b>{n}</b> note(s).", pe("CHECK_CIRCLE"))).await?;
+            say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "manage_notes_deleted", &[&n.to_string()]))).await?;
         }
         "filter" => {
             let mut split = args.trim().splitn(2, char::is_whitespace);
             let Some(trigger) = split.next().filter(|t| !t.is_empty()) else {
-                return usage(bot, reply_chat, "/filter <keyword> <reply text> (ya reply karke)").await;
+                return usage(bot, reply_chat, state, &lang, &tr(state, &lang, "manage_usage_filter")).await;
             };
             let explicit = split.next().unwrap_or("").trim();
             let reply_text = if !explicit.is_empty() {
@@ -1793,48 +2236,48 @@ pub async fn handle_manage_command(
                     .map(|t| t.to_string())
             };
             let Some(reply_text) = reply_text else {
-                return usage(bot, reply_chat, "/filter <keyword> <reply text> (ya reply karke)").await;
+                return usage(bot, reply_chat, state, &lang, &tr(state, &lang, "manage_usage_filter")).await;
             };
             match state.db.save_filter(chat_id, trigger, reply_text).await {
                 Ok(()) => {
-                    say(bot, reply_chat, format!("{} Saved filter <code>{}</code>.", pe("CHECK_CIRCLE"), escape_html(trigger))).await?;
+                    say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "manage_filter_saved", &[&escape_html(trigger)]))).await?;
                 }
                 Err(e) => {
-                    say(bot, reply_chat, format!("🚫 Filter save failed: {}", escape_html(&e.to_string()))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_filter_save_failed", &[&escape_html(&e.to_string())])).await?;
                 }
             }
         }
         "filters" => {
             let triggers = state.db.list_filters(chat_id);
             if triggers.is_empty() {
-                say(bot, reply_chat, "🔍 Koi filter nahi hai. Add: <code>/filter &lt;keyword&gt; &lt;reply&gt;</code>".to_string()).await?;
+                say(bot, reply_chat, tr(state, &lang, "manage_no_filters")).await?;
             } else {
                 let lines: Vec<String> = triggers.iter().map(|t| format!("• <code>{}</code>", escape_html(t))).collect();
-                say(bot, reply_chat, truncate_lines(&lines, &format!("<b>{}</b> ({})", to_small_caps("FILTERS"), triggers.len()))).await?;
+                say(bot, reply_chat, truncate_lines(state, &lang, &lines, &trf(state, &lang, "manage_list_header", &[&to_small_caps(&tr(state, &lang, "manage_title_filters")), &triggers.len().to_string()]))).await?;
             }
         }
         "stopfilter" | "delfilter" => {
             let trigger = args.trim().to_ascii_lowercase();
             if trigger.is_empty() {
-                return usage(bot, reply_chat, &format!("/{cmd} <keyword>")).await;
+                return usage(bot, reply_chat, state, &lang, &trf(state, &lang, "manage_usage_keyword", &[cmd])).await;
             }
             if state.db.delete_filter(chat_id, &trigger).await {
-                say(bot, reply_chat, format!("{} Filter <code>{}</code> deleted.", pe("CHECK_CIRCLE"), escape_html(&trigger))).await?;
+                say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "manage_filter_deleted", &[&escape_html(&trigger)]))).await?;
             } else {
-                say(bot, reply_chat, format!("Filter <code>{}</code> mila hi nahi.", escape_html(&trigger))).await?;
+                say(bot, reply_chat, trf(state, &lang, "manage_filter_not_found", &[&escape_html(&trigger)])).await?;
             }
         }
         "removeallfilters" => {
             let n = state.db.clear_filters(chat_id).await;
-            say(bot, reply_chat, format!("{} Deleted <b>{n}</b> filter(s).", pe("CHECK_CIRCLE"))).await?;
+            say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "manage_filters_deleted", &[&n.to_string()]))).await?;
         }
 
         // ── Welcome / goodbye (settings; enforcement group D) ──
         "welcome" => {
-            return handle_toggle(bot, reply_chat, state, chat_id, "welcome_on", "welcome", args, true).await;
+            return handle_toggle(bot, reply_chat, state, &lang, chat_id, "welcome_on", "welcome", args, true).await;
         }
         "goodbye" => {
-            return handle_toggle(bot, reply_chat, state, chat_id, "goodbye_on", "goodbye", args, true).await;
+            return handle_toggle(bot, reply_chat, state, &lang, chat_id, "goodbye_on", "goodbye", args, true).await;
         }
         "setwelcome" | "setgoodbye" => {
             let text = if !args.trim().is_empty() {
@@ -1845,54 +2288,61 @@ pub async fn handle_manage_command(
                 String::new()
             };
             if text.is_empty() {
-                return usage(bot, reply_chat, &format!("/{cmd} <text> — vars: {{first}} {{mention}} {{chatname}} {{id}}")).await;
+                return usage(bot, reply_chat, state, &lang, &trf(state, &lang, "manage_usage_setwelcome", &[cmd])).await;
             }
             let (text_key, on_key, label) = if cmd == "setwelcome" {
-                ("welcome_text", "welcome_on", "Welcome")
+                ("welcome_text", "welcome_on", tr(state, &lang, "manage_welcome_label"))
             } else {
-                ("goodbye_text", "goodbye_on", "Goodbye")
+                ("goodbye_text", "goodbye_on", tr(state, &lang, "manage_goodbye_label"))
             };
             state.db.set_setting(chat_id, text_key, &text);
             state.db.set_setting(chat_id, on_key, "1");
-            say(bot, reply_chat, format!("{} {label} message set (aur ON kar diya):\n{}", pe("CHECK_CIRCLE"), escape_html(&text))).await?;
+            say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "manage_welcome_set", &[&label, &escape_html(&text)]))).await?;
         }
         "resetwelcome" | "resetgoodbye" => {
             let (text_key, label) = if cmd == "resetwelcome" {
-                ("welcome_text", "Welcome")
+                ("welcome_text", tr(state, &lang, "manage_welcome_label"))
             } else {
-                ("goodbye_text", "Goodbye")
+                ("goodbye_text", tr(state, &lang, "manage_goodbye_label"))
             };
             state.db.del_setting(chat_id, text_key);
-            say(bot, reply_chat, format!("{} {label} message default par reset ho gaya.", pe("CHECK_CIRCLE"))).await?;
+            say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "manage_welcome_reset", &[&label]))).await?;
         }
         "cleanwelcome" => {
-            return handle_toggle(bot, reply_chat, state, chat_id, "cleanwelcome", "cleanwelcome", args, false).await;
+            return handle_toggle(bot, reply_chat, state, &lang, chat_id, "cleanwelcome", "cleanwelcome", args, false).await;
         }
         "cleanservice" => {
-            return handle_toggle(bot, reply_chat, state, chat_id, "cleanservice", "cleanservice", args, false).await;
+            return handle_toggle(bot, reply_chat, state, &lang, chat_id, "cleanservice", "cleanservice", args, false).await;
         }
         "welcomemute" => {
-            return handle_toggle(bot, reply_chat, state, chat_id, "welcomemute", "welcomemute", args, false).await;
+            return handle_toggle(bot, reply_chat, state, &lang, chat_id, "welcomemute", "welcomemute", args, false).await;
         }
         "joinrequest" => {
-            return handle_toggle(bot, reply_chat, state, chat_id, "joinrequest", "joinrequest", args, false).await;
+            return handle_toggle(bot, reply_chat, state, &lang, chat_id, "joinrequest", "joinrequest", args, false).await;
         }
 
         // ── Approve ──
         "approve" | "unapprove" => {
             let Some((target, _)) = resolve_target(bot, msg, args).await else {
-                return usage(bot, reply_chat, &format!("/{cmd} <user|@username|reply>")).await;
+                return usage(bot, reply_chat, state, &lang, &trf(state, &lang, "manage_usage_user_reply", &[cmd])).await;
             };
             state.db.set_approved(chat_id, target.0, cmd == "approve");
             say(
                 bot,
                 reply_chat,
                 format!(
-                    "{} {} user <code>{}</code>{}.",
+                    "{} {}",
                     pe("CHECK_CIRCLE"),
-                    if cmd == "approve" { "Approved" } else { "Unapproved" },
-                    target.0,
-                    if cmd == "approve" { " — locks/filters/blacklist se exempt" } else { "" }
+                    trf(
+                        state,
+                        &lang,
+                        if cmd == "approve" {
+                            "manage_approved"
+                        } else {
+                            "manage_unapproved"
+                        },
+                        &[&target.0.to_string()],
+                    )
                 ),
             )
             .await?;
@@ -1901,10 +2351,14 @@ pub async fn handle_manage_command(
             let mut users = state.db.approved_users(chat_id);
             users.sort_unstable();
             if users.is_empty() {
-                say(bot, reply_chat, "✅ Koi approved user nahi hai.".to_string()).await?;
+                say(bot, reply_chat, tr(state, &lang, "manage_no_approved")).await?;
             } else {
-                let lines: Vec<String> = users.iter().map(|u| format!("• {} (<code>{u}</code>)", mention_html(*u, "user"))).collect();
-                say(bot, reply_chat, truncate_lines(&lines, &format!("<b>{}</b> ({})", to_small_caps("APPROVED USERS"), users.len()))).await?;
+                let user_label = tr(state, &lang, "manage_user_label");
+                let lines: Vec<String> = users
+                    .iter()
+                    .map(|u| format!("• {} (<code>{u}</code>)", mention_html(*u, &user_label, &user_label)))
+                    .collect();
+                say(bot, reply_chat, truncate_lines(state, &lang, &lines, &trf(state, &lang, "manage_list_header", &[&to_small_caps(&tr(state, &lang, "manage_title_approved_users")), &users.len().to_string()]))).await?;
             }
         }
         "approval" => {
@@ -1916,22 +2370,38 @@ pub async fn handle_manage_command(
             say(
                 bot,
                 reply_chat,
-                format!("User <code>{}</code> is <b>{}</b> in this chat.", target.0, if approved { "approved ✅" } else { "not approved" }),
+                trf(
+                    state,
+                    &lang,
+                    "manage_approval_status",
+                    &[
+                        &target.0.to_string(),
+                        &tr(
+                            state,
+                            &lang,
+                            if approved {
+                                "manage_approved_word"
+                            } else {
+                                "manage_not_approved_word"
+                            },
+                        ),
+                    ],
+                ),
             )
             .await?;
         }
         "unapproveall" => {
             let n = state.db.clear_approved(chat_id);
-            say(bot, reply_chat, format!("{} Removed <b>{n}</b> approved user(s).", pe("CHECK_CIRCLE"))).await?;
+            say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "manage_approved_removed", &[&n.to_string()]))).await?;
         }
 
         // ── Reports ──
         "reports" => {
-            return handle_toggle(bot, reply_chat, state, chat_id, "reports", "reports", args, true).await;
+            return handle_toggle(bot, reply_chat, state, &lang, chat_id, "reports", "reports", args, true).await;
         }
         "report" => {
             if !state.db.setting_bool(chat_id, "reports", true) {
-                say(bot, reply_chat, "ℹ️ Is group me reports OFF hain (admin <code>/reports on</code> kar sakta hai).".to_string()).await?;
+                say(bot, reply_chat, tr(state, &lang, "manage_reports_off")).await?;
                 return Ok(true);
             }
             match bot.get_chat_administrators(target_chat).await {
@@ -1939,23 +2409,40 @@ pub async fn handle_manage_command(
                     let mentions: Vec<String> = members
                         .iter()
                         .filter(|m| !m.user.is_bot && m.user.id.0 != uid)
-                        .map(|m| mention_html(m.user.id.0, &m.user.full_name()))
+                        .map(|m| {
+                            mention_html(
+                                m.user.id.0,
+                                &m.user.full_name(),
+                                &tr(state, &group_lang, "manage_user_label"),
+                            )
+                        })
                         .collect();
                     if mentions.is_empty() {
-                        say(bot, reply_chat, "ℹ️ Report karne ke liye koi human admin nahi mila.".to_string()).await?;
+                        say(bot, reply_chat, tr(state, &lang, "manage_report_no_admin")).await?;
                         return Ok(true);
                     }
                     let reporter = msg
                         .from
                         .as_ref()
-                        .map(|u| mention_html(u.id.0, &u.full_name()))
-                        .unwrap_or_else(|| "Someone".to_string());
+                        .map(|u| {
+                            mention_html(
+                                u.id.0,
+                                &u.full_name(),
+                                &tr(state, &group_lang, "manage_user_label"),
+                            )
+                        })
+                        .unwrap_or_else(|| tr(state, &group_lang, "manage_someone"));
                     let reason = if args.trim().is_empty() {
                         String::new()
                     } else {
-                        format!("\nReason: {}", escape_html(args.trim()))
+                        trf(state, &group_lang, "manage_reason", &[&escape_html(args.trim())])
                     };
-                    let text = format!("🚨 <b>Report</b> by {reporter}{reason}\nAdmins: {}", mentions.join(" "));
+                    let text = trf(
+                        state,
+                        &group_lang,
+                        "manage_report_body",
+                        &[&reporter, &reason, &mentions.join(" ")],
+                    );
                     // Report group me jata hai (connected PM se bhi), warna
                     // admins ko mention notification hi nahi milega.
                     let dest = if via_connect { target_chat } else { reply_chat };
@@ -1968,16 +2455,16 @@ pub async fn handle_manage_command(
                     match req.await {
                         Ok(_) => {
                             if via_connect {
-                                say(bot, reply_chat, format!("{} Report group admins ko bhej diya.", pe("CHECK_CIRCLE"))).await?;
+                                say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), tr(state, &lang, "manage_report_sent"))).await?;
                             }
                         }
                         Err(e) => {
-                            say(bot, reply_chat, format!("🚫 Report bhej nahi paya: {}", escape_html(&e.to_string()))).await?;
+                            say(bot, reply_chat, trf(state, &lang, "manage_report_failed", &[&escape_html(&e.to_string())])).await?;
                         }
                     }
                 }
                 Err(e) => {
-                    say(bot, reply_chat, format!("🚫 Admin list nahi mili: {}", escape_html(&e.to_string()))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_admin_list_failed", &[&escape_html(&e.to_string())])).await?;
                 }
             }
         }
@@ -1992,34 +2479,37 @@ pub async fn handle_manage_command(
                 .collect();
             if members.is_empty() {
                 state.db.set_setting(chat_id, "tagging", "0");
-                say(bot, reply_chat, "ℹ️ Tag karne ke liye koi member nahi mila (assistant group me hai?).".to_string()).await?;
+                say(bot, reply_chat, tr(state, &lang, "manage_tagall_no_members")).await?;
                 return Ok(true);
             }
             let note = if from_userbot {
                 String::new()
             } else {
-                "\n⚠️ Assistant se member list nahi mili — Bot API full member list nahi deta, isliye sirf admins/auth users tag honge.".to_string()
+                tr(state, &lang, "manage_tagall_note")
             };
             say(
                 bot,
                 reply_chat,
-                format!("📣 Tagging <b>{}</b> members in batches of 5… Stop: <code>/canceltag</code>{note}", members.len()),
+                trf(state, &lang, "manage_tagging", &[&members.len().to_string(), &note]),
             )
             .await?;
             let text = if args.trim().is_empty() {
-                "📣 Attention everyone!".to_string()
+                tr(state, &group_lang, "manage_tagall_attention")
             } else {
                 escape_html(args.trim())
             };
             let bot2 = bot.clone();
             let state2 = Arc::clone(state);
+            let user_label = tr(state, &group_lang, "manage_user_label");
             tokio::spawn(async move {
                 for batch in members.chunks(5) {
                     if !state2.db.setting_bool(chat_id, "tagging", false) {
                         break;
                     }
-                    let mentions: Vec<String> =
-                        batch.iter().map(|(id, name)| mention_html(*id, name)).collect();
+                    let mentions: Vec<String> = batch
+                        .iter()
+                        .map(|(id, name)| mention_html(*id, name, &user_label))
+                        .collect();
                     let _ = bot2
                         .send_message(target_chat, format!("{text}\n{}", mentions.join(" ")))
                         .parse_mode(ParseMode::Html)
@@ -2035,11 +2525,15 @@ pub async fn handle_manage_command(
             say(
                 bot,
                 reply_chat,
-                if was {
-                    "🛑 Tagging band kar diya — agla batch nahi jayega.".to_string()
-                } else {
-                    "ℹ️ Koi tagging session chal hi nahi raha tha.".to_string()
-                },
+                tr(
+                    state,
+                    &lang,
+                    if was {
+                        "manage_tagging_stopped"
+                    } else {
+                        "manage_no_tagging_session"
+                    },
+                ),
             )
             .await?;
         }
@@ -2047,33 +2541,44 @@ pub async fn handle_manage_command(
         // ── Log channel ──
         "setlog" => {
             let Some(log_chat) = args.trim().parse::<i64>().ok().filter(|id| *id != 0) else {
-                return usage(bot, reply_chat, "/setlog <channel_id> (bot ko us channel/group me admin banao pehle)").await;
+                return usage(bot, reply_chat, state, &lang, &tr(state, &lang, "manage_usage_setlog")).await;
             };
             match bot.get_chat(ChatId(log_chat)).await {
                 Ok(chat) => {
                     state.db.set_setting(chat_id, "log_channel", &log_chat.to_string());
-                    let title = chat.title().unwrap_or("log chat").to_string();
+                    let title = chat
+                        .title()
+                        .map(|t| t.to_string())
+                        .unwrap_or_else(|| tr(state, &lang, "manage_log_chat_fallback"));
                     let _ = bot
-                        .send_message(ChatId(log_chat), format!("📋 Mod-log channel set for chat <code>{chat_id}</code>."))
+                        .send_message(
+                            ChatId(log_chat),
+                            trf(
+                                state,
+                                &group_lang,
+                                "manage_modlog_set_announce",
+                                &[&chat_id.to_string()],
+                            ),
+                        )
                         .parse_mode(ParseMode::Html)
                         .await;
-                    say(bot, reply_chat, format!("{} Log channel set: <b>{}</b> (<code>{log_chat}</code>). Ban/kick/mute/warn yahan log honge.", pe("CHECK_CIRCLE"), escape_html(&title))).await?;
+                    say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "manage_log_channel_set", &[&escape_html(&title), &log_chat.to_string()]))).await?;
                 }
                 Err(e) => {
-                    say(bot, reply_chat, format!("🚫 Us chat tak bot ki pahunch nahi hai (bot ko wahan add/admin karo): {}", escape_html(&e.to_string()))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_log_channel_unreachable", &[&escape_html(&e.to_string())])).await?;
                 }
             }
         }
         "unsetlog" => {
             state.db.del_setting(chat_id, "log_channel");
-            say(bot, reply_chat, format!("{} Log channel unset.", pe("CHECK_CIRCLE"))).await?;
+            say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), tr(state, &lang, "manage_log_channel_unset"))).await?;
         }
         "logchannel" => {
             let log_chat = state.db.setting_i64(chat_id, "log_channel", 0);
             if log_chat == 0 {
-                say(bot, reply_chat, "📋 Koi log channel set nahi hai. Set: <code>/setlog &lt;channel_id&gt;</code>".to_string()).await?;
+                say(bot, reply_chat, tr(state, &lang, "manage_no_log_channel")).await?;
             } else {
-                say(bot, reply_chat, format!("📋 Log channel: <code>{log_chat}</code>")).await?;
+                say(bot, reply_chat, trf(state, &lang, "manage_log_channel", &[&log_chat.to_string()])).await?;
             }
         }
 
@@ -2087,10 +2592,10 @@ pub async fn handle_manage_command(
                 None
             };
             let Some(target_id) = target_id else {
-                return usage(bot, reply_chat, "/connect <chat_id> (group me bina arg ke wahi group connect hota hai)").await;
+                return usage(bot, reply_chat, state, &lang, &tr(state, &lang, "manage_usage_connect")).await;
             };
             if !state.can_moderate(bot, target_id, uid).await {
-                say(bot, reply_chat, "🚫 Tum us group ke admin nahi ho (ya bot wahan nahi hai) — connect nahi ho sakta.".to_string()).await?;
+                say(bot, reply_chat, tr(state, &lang, "manage_connect_not_admin")).await?;
                 return Ok(true);
             }
             state.db.set_setting(0, &format!("connect:{uid}"), &target_id.to_string());
@@ -2104,9 +2609,14 @@ pub async fn handle_manage_command(
                 bot,
                 reply_chat,
                 format!(
-                    "{} Connected to <b>{}</b> (<code>{target_id}</code>).\nAb PM se manage commands (notes, filters, rules, ban, settings…) isi group par chalenge. Disconnect: <code>/disconnect</code>",
+                    "{} {}",
                     pe("CHECK_CIRCLE"),
-                    escape_html(&title)
+                    trf(
+                        state,
+                        &lang,
+                        "manage_connected",
+                        &[&escape_html(&title), &target_id.to_string()],
+                    )
                 ),
             )
             .await?;
@@ -2118,8 +2628,12 @@ pub async fn handle_manage_command(
                 bot,
                 reply_chat,
                 match had {
-                    Some(id) => format!("{} Disconnected from chat <code>{}</code>.", pe("CHECK_CIRCLE"), escape_html(&id)),
-                    None => "ℹ️ Tum kisi group se connected hi nahi the.".to_string(),
+                    Some(id) => format!(
+                        "{} {}",
+                        pe("CHECK_CIRCLE"),
+                        trf(state, &lang, "manage_disconnected", &[&escape_html(&id)])
+                    ),
+                    None => tr(state, &lang, "manage_not_connected"),
                 },
             )
             .await?;
@@ -2138,17 +2652,22 @@ pub async fn handle_manage_command(
                     say(
                         bot,
                         reply_chat,
-                        format!(
-                            "🔗 Connected to {} (<code>{}</code>).",
-                            name.map(|n| format!("<b>{}</b>", escape_html(&n)))
-                                .unwrap_or_else(|| "a group".to_string()),
-                            escape_html(&id)
+                        trf(
+                            state,
+                            &lang,
+                            "manage_connection",
+                            &[
+                                &name
+                                    .map(|n| format!("<b>{}</b>", escape_html(&n)))
+                                    .unwrap_or_else(|| tr(state, &lang, "manage_a_group")),
+                                &escape_html(&id),
+                            ],
                         ),
                     )
                     .await?;
                 }
                 None => {
-                    say(bot, reply_chat, "🔗 Kisi group se connected nahi ho. Connect: <code>/connect &lt;chat_id&gt;</code>".to_string()).await?;
+                    say(bot, reply_chat, tr(state, &lang, "manage_no_connection")).await?;
                 }
             }
         }
@@ -2191,13 +2710,18 @@ pub async fn handle_manage_command(
                 blacklist: state.db.blacklist_words(chat_id),
             };
             let json = build_export_json(&data);
-            let caption = format!(
-                "📦 Backup of chat {chat_id}: {} settings, {} notes, {} filters, {} locks, {} blacklist words.\nRestore: is file par reply karke /import",
-                data.settings.len(),
-                data.notes.len(),
-                data.filters.len(),
-                data.locks.len(),
-                data.blacklist.len()
+            let caption = trf(
+                state,
+                &lang,
+                "manage_export_caption",
+                &[
+                    &chat_id.to_string(),
+                    &data.settings.len().to_string(),
+                    &data.notes.len().to_string(),
+                    &data.filters.len().to_string(),
+                    &data.locks.len().to_string(),
+                    &data.blacklist.len().to_string(),
+                ],
             );
             match bot
                 .send_document(
@@ -2209,16 +2733,16 @@ pub async fn handle_manage_command(
             {
                 Ok(_) => {}
                 Err(e) => {
-                    say(bot, reply_chat, format!("🚫 Export bhej nahi paya: {}", escape_html(&e.to_string()))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_export_failed", &[&escape_html(&e.to_string())])).await?;
                 }
             }
         }
         "import" => {
             let Some(doc) = msg.reply_to_message().and_then(|r| r.document()) else {
-                return usage(bot, reply_chat, "/import (reply to a backup JSON document)").await;
+                return usage(bot, reply_chat, state, &lang, &tr(state, &lang, "manage_usage_import")).await;
             };
             if doc.file.size > 5 * 1024 * 1024 {
-                say(bot, reply_chat, "🚫 Backup file bahut badi hai (max 5 MB).".to_string()).await?;
+                say(bot, reply_chat, tr(state, &lang, "manage_import_too_big")).await?;
                 return Ok(true);
             }
             let downloaded = async {
@@ -2231,12 +2755,12 @@ pub async fn handle_manage_command(
             let bytes = match downloaded {
                 Ok(b) => b,
                 Err(e) => {
-                    say(bot, reply_chat, format!("🚫 Backup download failed: {}", escape_html(&e.to_string()))).await?;
+                    say(bot, reply_chat, trf(state, &lang, "manage_import_download_failed", &[&escape_html(&e.to_string())])).await?;
                     return Ok(true);
                 }
             };
             let Some(data) = std::str::from_utf8(&bytes).ok().and_then(parse_export_json) else {
-                say(bot, reply_chat, "🚫 Ye valid backup JSON nahi hai (/export wali file par reply karo).".to_string()).await?;
+                say(bot, reply_chat, tr(state, &lang, "manage_import_invalid")).await?;
                 return Ok(true);
             };
             // Settings (runtime/global keys chhodkar), notes, filters,
@@ -2271,11 +2795,29 @@ pub async fn handle_manage_command(
                 bot,
                 reply_chat,
                 format!(
-                    "{} Import done: <b>{applied_settings}</b> settings, <b>{}</b> notes, <b>{}</b> filters, rules {}, <b>{applied_locks}</b> locks, <b>{applied_blacklist}</b> blacklist words.",
+                    "{} {}",
                     pe("CHECK_CIRCLE"),
-                    data.notes.len(),
-                    data.filters.len(),
-                    if data.rules.is_some() { "restored" } else { "unchanged" }
+                    trf(
+                        state,
+                        &lang,
+                        "manage_import_done",
+                        &[
+                            &applied_settings.to_string(),
+                            &data.notes.len().to_string(),
+                            &data.filters.len().to_string(),
+                            &tr(
+                                state,
+                                &lang,
+                                if data.rules.is_some() {
+                                    "manage_rules_restored"
+                                } else {
+                                    "manage_rules_unchanged"
+                                },
+                            ),
+                            &applied_locks.to_string(),
+                            &applied_blacklist.to_string(),
+                        ],
+                    )
                 ),
             )
             .await?;
@@ -2303,40 +2845,49 @@ pub async fn handle_manage_command(
             let user = member.as_ref().map(|m| m.user.clone()).or(reply_user);
             let mut lines: Vec<String> = Vec::new();
             if let Some(u) = &user {
-                lines.push(format!("<b>Name:</b> {}", escape_html(&u.full_name())));
+                lines.push(trf(state, &lang, "manage_info_name", &[&escape_html(&u.full_name())]));
                 if let Some(uname) = &u.username {
-                    lines.push(format!("<b>Username:</b> @{}", escape_html(uname)));
+                    lines.push(trf(state, &lang, "manage_info_username", &[&escape_html(uname)]));
                 }
-                lines.push(format!("<b>Bot:</b> {}", if u.is_bot { "yes 🤖" } else { "no" }));
-                if let Some(lang) = &u.language_code {
-                    lines.push(format!("<b>Language:</b> {}", escape_html(lang)));
+                lines.push(trf(
+                    state,
+                    &lang,
+                    "manage_info_bot",
+                    &[&tr(state, &lang, if u.is_bot { "manage_yes_bot" } else { "manage_no" })],
+                ));
+                if let Some(code) = &u.language_code {
+                    lines.push(trf(state, &lang, "manage_info_language", &[&escape_html(code)]));
                 }
             }
-            lines.push(format!("<b>User ID:</b> <code>{}</code>", target.0));
-            lines.push(format!("<b>Chat ID:</b> <code>{chat_id}</code>"));
+            lines.push(trf(state, &lang, "manage_info_user_id", &[&target.0.to_string()]));
+            lines.push(trf(state, &lang, "manage_info_chat_id", &[&chat_id.to_string()]));
             if let Some(m) = &member {
-                let status = match m.status() {
-                    ChatMemberStatus::Owner => "owner 👑",
-                    ChatMemberStatus::Administrator => "admin",
-                    ChatMemberStatus::Member => "member",
-                    ChatMemberStatus::Restricted => "restricted",
-                    ChatMemberStatus::Left => "left",
-                    ChatMemberStatus::Banned => "banned",
-                };
-                lines.push(format!("<b>Status in chat:</b> {status}"));
+                let status = tr(
+                    state,
+                    &lang,
+                    match m.status() {
+                        ChatMemberStatus::Owner => "manage_status_owner",
+                        ChatMemberStatus::Administrator => "manage_status_admin",
+                        ChatMemberStatus::Member => "manage_status_member",
+                        ChatMemberStatus::Restricted => "manage_status_restricted",
+                        ChatMemberStatus::Left => "manage_status_left",
+                        ChatMemberStatus::Banned => "manage_status_banned",
+                    },
+                );
+                lines.push(trf(state, &lang, "manage_info_status", &[&status]));
                 if let Some(title) = m.custom_title() {
-                    lines.push(format!("<b>Admin title:</b> {}", escape_html(title)));
+                    lines.push(trf(state, &lang, "manage_info_admin_title", &[&escape_html(title)]));
                 }
             }
             if let Ok(chat) = bot.get_chat(ChatId(target.0 as i64)).await {
                 if let Some(bio) = chat.bio() {
                     if !bio.is_empty() {
-                        lines.push(format!("<b>Bio:</b> {}", escape_html(bio)));
+                        lines.push(trf(state, &lang, "manage_info_bio", &[&escape_html(bio)]));
                     }
                 }
             }
             if user.is_none() && member.is_none() {
-                lines.push("ℹ️ Is user ki profile Bot API se nahi mili (bot ne use kabhi dekha nahi hoga) — sirf ID upar hai.".to_string());
+                lines.push(tr(state, &lang, "manage_info_no_profile"));
             }
             say(bot, reply_chat, lines.join("\n")).await?;
         }
@@ -2354,7 +2905,12 @@ pub async fn handle_manage_command(
                 say(
                     bot,
                     reply_chat,
-                    format!("<b>{}</b> is now AFK: {}", escape_html(&u.first_name), escape_html(&reason)),
+                    trf(
+                        state,
+                        &lang,
+                        "manage_afk",
+                        &[&escape_html(&u.first_name), &escape_html(&reason)],
+                    ),
                 )
                 .await?;
             }
@@ -2373,6 +2929,7 @@ async fn tagall_members(
     chat_id: i64,
     target_chat: ChatId,
 ) -> (Vec<(u64, String)>, bool) {
+    let lang = state.db.get_lang(chat_id).await;
     #[cfg(feature = "mtproto")]
     {
         if let Some(inst) = state.assistants.assign_for_chat(chat_id) {
@@ -2395,7 +2952,7 @@ async fn tagall_members(
                                 p.user
                                     .first_name
                                     .clone()
-                                    .unwrap_or_else(|| "user".to_string()),
+                                    .unwrap_or_else(|| tr(state, &lang, "manage_user_label")),
                             )
                         })
                         .collect();
@@ -2416,7 +2973,7 @@ async fn tagall_members(
     if let Some(auth) = state.db.auth_users_cache.get(&chat_id) {
         for id in auth.iter() {
             if !members.iter().any(|(m, _)| m == id) {
-                members.push((*id, "user".to_string()));
+                members.push((*id, tr(state, &lang, "manage_user_label")));
             }
         }
     }
@@ -2547,10 +3104,10 @@ mod tests {
     #[test]
     fn mention_escapes_html() {
         assert_eq!(
-            mention_html(42, "<b>x</b>"),
+            mention_html(42, "<b>x</b>", "user"),
             "<a href=\"tg://user?id=42\">&lt;b&gt;x&lt;/b&gt;</a>"
         );
-        assert!(mention_html(42, "").contains(">user</a>"));
+        assert!(mention_html(42, "", "user").contains(">user</a>"));
     }
 
     #[test]
@@ -2560,7 +3117,7 @@ mod tests {
             assert!(seen.insert(c), "duplicate cmd {c}");
         }
         for c in PUBLIC_CMDS.iter().chain(SUDO_ONLY_CMDS.iter()) {
-            assert!(ALL_MANAGE_CMDS.contains(c), "{c} ALL list me nahi hai");
+            assert!(ALL_MANAGE_CMDS.contains(c), "{c} not in ALL list");
         }
     }
 }

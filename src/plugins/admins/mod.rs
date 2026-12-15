@@ -11,6 +11,16 @@ use crate::utils::rich_panels::fmt_secs;
 use std::sync::Arc;
 use teloxide::prelude::*;
 
+/// i18n shortcut: `state.i18n.get(lang, key)`.
+fn tr(state: &Arc<AppState>, lang: &str, key: &str) -> String {
+    state.i18n.get(lang, key)
+}
+
+/// i18n shortcut with `{0}`/`{1}` placeholders via `format_lang`.
+fn trf(state: &Arc<AppState>, lang: &str, key: &str, args: &[&str]) -> String {
+    format_lang(&state.i18n.get(lang, key), args)
+}
+
 pub async fn handle_admin_music_command(
     bot: &Bot,
     msg: &Message,
@@ -29,7 +39,7 @@ pub async fn handle_admin_music_command(
         .from
         .as_ref()
         .map(|u| u.full_name())
-        .unwrap_or_else(|| "Admin".into());
+        .unwrap_or_else(|| tr(state, &lang, "admin_default_name"));
     let autoplay = state.db.is_autoplay(target_chat);
 
     // Permission gate — previously ANY member could pause/skip/stop and
@@ -56,13 +66,13 @@ pub async fn handle_admin_music_command(
     };
     if !allowed {
         let text = if sudo_only {
-            "🚫 Ye command sirf sudo/owner ke liye hai."
+            tr(state, &lang, "sudo_only")
         } else {
-            "🚫 Only admins / auth users can control playback."
+            tr(state, &lang, "admin_playback_only")
         };
         let _ = state
             .tg_rich
-            .send_message(chat_id, text, None, Some(msg.id.0), true)
+            .send_message(chat_id, &text, None, Some(msg.id.0), true)
             .await;
         return Ok(());
     }
@@ -70,7 +80,7 @@ pub async fn handle_admin_music_command(
     match base_cmd {
         "pause" => {
             if let Err(e) = state.voice.pause_stream(target_chat).await {
-                let _ = state.tg_rich.send_message(chat_id, &format!("🚫 {}", escape_html(&e.to_string())), None, Some(msg.id.0), true).await;
+                let _ = state.tg_rich.send_message(chat_id, &trf(state, &lang, "admin_error", &[&escape_html(&e.to_string())]), None, Some(msg.id.0), true).await;
                 return Ok(());
             }
             state.queue.set_paused(target_chat, true);
@@ -89,7 +99,7 @@ pub async fn handle_admin_music_command(
         }
         "resume" => {
             if let Err(e) = state.voice.resume_stream(target_chat).await {
-                let _ = state.tg_rich.send_message(chat_id, &format!("🚫 {}", escape_html(&e.to_string())), None, Some(msg.id.0), true).await;
+                let _ = state.tg_rich.send_message(chat_id, &trf(state, &lang, "admin_error", &[&escape_html(&e.to_string())]), None, Some(msg.id.0), true).await;
                 return Ok(());
             }
             state.queue.set_paused(target_chat, false);
@@ -205,9 +215,14 @@ pub async fn handle_admin_music_command(
             };
             state.queue.set_loop(target_chat, mode);
             let text = format!(
-                "{} <b>ʟᴏᴏᴘ ᴍᴏᴅᴇ :</b> <code>{mode:?}</code> — {}",
+                "{} {}",
                 pe("REPEAT"),
-                escape_html(&user_name)
+                trf(
+                    state,
+                    &lang,
+                    "admin_loop_mode",
+                    &[&format!("{mode:?}"), &escape_html(&user_name)]
+                )
             );
             let _ = state
                 .tg_rich
@@ -222,12 +237,18 @@ pub async fn handle_admin_music_command(
                     // Actually seek the stream (was only moving a counter).
                     match state.voice.seek_stream(target_chat, pos).await {
                         Ok(()) => format!(
-                            "{} <b>sᴇᴇᴋᴇᴅ</b> ᴛᴏ <code>{}</code> — {}",
+                            "{} {}",
                             pe("FORWARD_ARROW"),
-                            fmt_secs(pos),
-                            escape_html(&user_name)
+                            trf(
+                                state,
+                                &lang,
+                                "admin_seeked",
+                                &[&fmt_secs(pos), &escape_html(&user_name)]
+                            )
                         ),
-                        Err(e) => format!("🚫 Seek failed: {}", escape_html(&e.to_string())),
+                        Err(e) => {
+                            trf(state, &lang, "admin_seek_failed", &[&escape_html(&e.to_string())])
+                        }
                     }
                 }
                 None => rich_md(&state.i18n.get(&lang, "admin_23")),
@@ -243,7 +264,7 @@ pub async fn handle_admin_music_command(
         }
         "vcmute" | "mute" => {
             if let Err(e) = state.voice.mute_stream(target_chat, true).await {
-                let _ = state.tg_rich.send_message(chat_id, &format!("🚫 {}", escape_html(&e.to_string())), None, Some(msg.id.0), true).await;
+                let _ = state.tg_rich.send_message(chat_id, &trf(state, &lang, "admin_error", &[&escape_html(&e.to_string())]), None, Some(msg.id.0), true).await;
                 return Ok(());
             }
             state.queue.set_muted(target_chat, true);
@@ -258,7 +279,7 @@ pub async fn handle_admin_music_command(
         }
         "vcunmute" | "unmute" => {
             if let Err(e) = state.voice.mute_stream(target_chat, false).await {
-                let _ = state.tg_rich.send_message(chat_id, &format!("🚫 {}", escape_html(&e.to_string())), None, Some(msg.id.0), true).await;
+                let _ = state.tg_rich.send_message(chat_id, &trf(state, &lang, "admin_error", &[&escape_html(&e.to_string())]), None, Some(msg.id.0), true).await;
                 return Ok(());
             }
             state.queue.set_muted(target_chat, false);
@@ -298,7 +319,7 @@ pub async fn handle_admin_music_command(
                         .tg_rich
                         .send_message(
                             chat_id,
-                            &format!("{} Vote skip passed ({count}/{required}) — queue ended.", pe("CHECK_CIRCLE")),
+                            &format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "admin_voteskip_passed_ended", &[&count.to_string(), &required.to_string()])),
                             None,
                             Some(msg.id.0),
                             true,
@@ -310,7 +331,7 @@ pub async fn handle_admin_music_command(
                     .tg_rich
                     .send_message(
                         chat_id,
-                        &format!("{} Vote skip recorded: <code>{count}/{required}</code>", pe("USERS_GROUP")),
+                        &format!("{} {}", pe("USERS_GROUP"), trf(state, &lang, "admin_voteskip_recorded", &[&count.to_string(), &required.to_string()])),
                         None,
                         Some(msg.id.0),
                         true,
@@ -326,14 +347,14 @@ pub async fn handle_admin_music_command(
                 .or_else(|| args.trim().parse::<u64>().ok())
             {
                 if let Err(e) = state.db.add_auth_user(chat_id, target_uid).await {
-                    let _ = state.tg_rich.send_message(chat_id, &format!("🚫 Could not save auth user: {}", escape_html(&e.to_string())), None, Some(msg.id.0), true).await;
+                    let _ = state.tg_rich.send_message(chat_id, &trf(state, &lang, "admin_auth_save_failed", &[&escape_html(&e.to_string())]), None, Some(msg.id.0), true).await;
                     return Ok(());
                 }
                 let _ = state
                     .tg_rich
                     .send_message(
                         chat_id,
-                        &format!("{} Added <code>{target_uid}</code> to authorized users.", pe("CHECK_CIRCLE")),
+                        &format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "admin_auth_added", &[&target_uid.to_string()])),
                         None,
                         Some(msg.id.0),
                         true,
@@ -359,7 +380,7 @@ pub async fn handle_admin_music_command(
                     .tg_rich
                     .send_message(
                         chat_id,
-                        &format!("{} Removed <code>{target_uid}</code> from authorized users.", pe("CHECK_CIRCLE")),
+                        &format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "admin_auth_removed", &[&target_uid.to_string()])),
                         None,
                         Some(msg.id.0),
                         true,
@@ -374,14 +395,15 @@ pub async fn handle_admin_music_command(
                 .get(&chat_id)
                 .map(|s| s.iter().map(|id| format!("• <code>{id}</code>")).collect())
                 .unwrap_or_default();
+            let title = tr(state, &lang, "admin_auth_users_title");
             let text = if users.is_empty() {
-                format!("{} <b>ᴀᴜᴛʜ ᴜsᴇʀs</b>\n\nNo authorized users yet.", pe("SHIELD_ADMIN"))
-            } else {
                 format!(
-                    "{} <b>ᴀᴜᴛʜ ᴜsᴇʀs</b>\n\n{}",
+                    "{} {title}\n\n{}",
                     pe("SHIELD_ADMIN"),
-                    users.join("\n")
+                    tr(state, &lang, "admin_no_auth_users")
                 )
+            } else {
+                format!("{} {title}\n\n{}", pe("SHIELD_ADMIN"), users.join("\n"))
             };
             let _ = state
                 .tg_rich
@@ -407,9 +429,9 @@ pub async fn handle_admin_music_command(
                 }
             }
             let text = format!(
-                "{} <b>ʀᴇʙᴏᴏᴛᴇᴅ</b> — stream stopped, queue cleared, assistant left the voice chat. Next /play will rejoin fresh. — {}",
+                "{} {}",
                 pe("CHECK_CIRCLE"),
-                escape_html(&user_name)
+                trf(state, &lang, "admin_rebooted", &[&escape_html(&user_name)])
             );
             let _ = state
                 .tg_rich
@@ -425,30 +447,51 @@ pub async fn handle_admin_music_command(
             };
             calls.sort_by_key(|c| c.chat_id);
             let title = if video_only {
-                "ᴀᴄᴛɪᴠᴇ ᴠɪᴅᴇᴏ ᴄʜᴀᴛs"
+                tr(state, &lang, "admin_active_video_title")
             } else {
-                "ᴀᴄᴛɪᴠᴇ ᴠᴏɪᴄᴇ ᴄʜᴀᴛs"
+                tr(state, &lang, "admin_active_voice_title")
             };
             let text = if calls.is_empty() {
-                format!("{} <b>{title}</b>\n\nNo active {} chats right now.", pe("SHIELD_ADMIN"), if video_only { "video" } else { "voice" })
+                format!(
+                    "{} <b>{title}</b>\n\n{}",
+                    pe("SHIELD_ADMIN"),
+                    trf(
+                        state,
+                        &lang,
+                        "admin_no_active_chats",
+                        &[&tr(
+                            state,
+                            &lang,
+                            if video_only { "admin_video" } else { "admin_voice" }
+                        )]
+                    )
+                )
             } else {
                 let total = calls.len();
                 let lines: Vec<String> = calls
                     .iter()
                     .take(50)
                     .map(|c| {
-                        format!(
-                            "• <code>{}</code> — {} (assistant #{}, {:?}{})",
-                            c.chat_id,
-                            escape_html(&c.current_track.title),
-                            c.assistant_index,
-                            c.status,
-                            if c.is_video { ", video" } else { "" }
+                        trf(
+                            state,
+                            &lang,
+                            "admin_active_chat_line",
+                            &[
+                                &c.chat_id.to_string(),
+                                &escape_html(&c.current_track.title),
+                                &c.assistant_index.to_string(),
+                                &format!("{:?}", c.status),
+                                &if c.is_video {
+                                    tr(state, &lang, "admin_video_suffix")
+                                } else {
+                                    String::new()
+                                },
+                            ],
                         )
                     })
                     .collect();
                 let more = if total > 50 {
-                    format!("\n…aur {} more.", total - 50)
+                    trf(state, &lang, "admin_more_chats", &[&(total - 50).to_string()])
                 } else {
                     String::new()
                 };
@@ -481,6 +524,7 @@ pub async fn handle_admin_callback(
         return Ok(());
     };
     let msg_chat_id = msg.chat.id.0;
+    let lang = state.db.get_lang(msg_chat_id).await;
     let msg_id = msg.id.0;
     let user_name = q.from.full_name();
 
@@ -501,7 +545,7 @@ pub async fn handle_admin_callback(
         } else {
             let _ = state
                 .tg_rich
-                .answer_callback(&q.id.0, Some("Nothing playing."), false)
+                .answer_callback(&q.id.0, Some(&tr(state, &lang, "admin_nothing_playing")), false)
                 .await;
         }
         return Ok(());
@@ -563,9 +607,9 @@ pub async fn handle_admin_callback(
             .db
             .add_to_playlist(q.from.id.0, vidid.to_string(), title.clone());
         let msg_txt = if added {
-            format!("✅ Added `{title}` to your playlist!")
+            trf(state, &lang, "admin_playlist_added", &[&title])
         } else {
-            "ℹ️ Already in your playlist.".to_string()
+            tr(state, &lang, "admin_playlist_already")
         };
         let _ = state
             .tg_rich
@@ -582,7 +626,7 @@ pub async fn handle_admin_callback(
         if passed {
             let _ = state
                 .tg_rich
-                .answer_callback(&q.id.0, Some("✅ Vote-skip passed!"), false)
+                .answer_callback(&q.id.0, Some(&tr(state, &lang, "admin_voteskip_passed")), false)
                 .await;
             let seed = state.queue.current(chat_id);
             let mut next = state.queue.advance(chat_id);
@@ -608,7 +652,7 @@ pub async fn handle_admin_callback(
                 .tg_rich
                 .answer_callback(
                     &q.id.0,
-                    Some(&format!("Vote-skip: {count}/{required}")),
+                    Some(&trf(state, &lang, "admin_voteskip_count", &[&count.to_string(), &required.to_string()])),
                     false,
                 )
                 .await;
@@ -625,7 +669,7 @@ pub async fn handle_admin_callback(
         if !state.can_control_playback(bot, chat_id, q.from.id.0).await {
             let _ = state
                 .tg_rich
-                .answer_callback(&q.id.0, Some("🚫 Admins / auth users only"), true)
+                .answer_callback(&q.id.0, Some(&tr(state, &lang, "admin_playback_only_alert")), true)
                 .await;
             return Ok(());
         }
@@ -641,9 +685,9 @@ pub async fn handle_admin_callback(
                     let _ = state.voice.resume_stream(chat_id).await;
                 }
                 let alert = if paused {
-                    format!("⏸ Paused by {user_name}")
+                    trf(state, &lang, "admin_paused_by", &[&user_name])
                 } else {
-                    format!("▶️ Resumed by {user_name}")
+                    trf(state, &lang, "admin_resumed_by", &[&user_name])
                 };
                 let _ = state.tg_rich.answer_callback(&q.id.0, Some(&alert), false).await;
                 state
@@ -656,7 +700,7 @@ pub async fn handle_admin_callback(
                 let _ = state.voice.pause_stream(chat_id).await;
                 let _ = state
                     .tg_rich
-                    .answer_callback(&q.id.0, Some("⏸ Paused"), false)
+                    .answer_callback(&q.id.0, Some(&tr(state, &lang, "admin_paused")), false)
                     .await;
                 state
                     .panels
@@ -668,7 +712,7 @@ pub async fn handle_admin_callback(
                 let _ = state.voice.resume_stream(chat_id).await;
                 let _ = state
                     .tg_rich
-                    .answer_callback(&q.id.0, Some("▶️ Resumed"), false)
+                    .answer_callback(&q.id.0, Some(&tr(state, &lang, "admin_resumed")), false)
                     .await;
                 state
                     .panels
@@ -680,7 +724,7 @@ pub async fn handle_admin_callback(
                     let _ = crate::plugins::play::start_playback(bot, state, chat_id, &track).await;
                     let _ = state
                         .tg_rich
-                        .answer_callback(&q.id.0, Some("🔁 Replaying track"), false)
+                        .answer_callback(&q.id.0, Some(&tr(state, &lang, "admin_replaying")), false)
                         .await;
                     state
                         .panels
@@ -689,14 +733,14 @@ pub async fn handle_admin_callback(
                 } else {
                     let _ = state
                         .tg_rich
-                        .answer_callback(&q.id.0, Some("Nothing to replay"), false)
+                        .answer_callback(&q.id.0, Some(&tr(state, &lang, "admin_nothing_to_replay")), false)
                         .await;
                 }
             }
             "Skip" => {
                 let _ = state
                     .tg_rich
-                    .answer_callback(&q.id.0, Some("⏭ Skipped"), false)
+                    .answer_callback(&q.id.0, Some(&tr(state, &lang, "admin_skipped")), false)
                     .await;
                 let seed = state.queue.current(chat_id);
                 let mut next = state.queue.advance(chat_id);
@@ -729,7 +773,7 @@ pub async fn handle_admin_callback(
                 }
                 let _ = state
                     .tg_rich
-                    .answer_callback(&q.id.0, Some("⏹ Stopped & cleared queue"), false)
+                    .answer_callback(&q.id.0, Some(&tr(state, &lang, "admin_stopped")), false)
                     .await;
             }
             "Mute" => {
@@ -737,7 +781,7 @@ pub async fn handle_admin_callback(
                 state.queue.set_muted(chat_id, true);
                 let _ = state
                     .tg_rich
-                    .answer_callback(&q.id.0, Some("🔇 Muted"), false)
+                    .answer_callback(&q.id.0, Some(&tr(state, &lang, "admin_muted")), false)
                     .await;
             }
             "Unmute" => {
@@ -745,14 +789,14 @@ pub async fn handle_admin_callback(
                 state.queue.set_muted(chat_id, false);
                 let _ = state
                     .tg_rich
-                    .answer_callback(&q.id.0, Some("🔊 Unmuted"), false)
+                    .answer_callback(&q.id.0, Some(&tr(state, &lang, "admin_unmuted")), false)
                     .await;
             }
             "Shuffle" => {
                 let n = state.queue.shuffle(chat_id);
                 let _ = state
                     .tg_rich
-                    .answer_callback(&q.id.0, Some(&format!("🔀 Shuffled {n} tracks")), false)
+                    .answer_callback(&q.id.0, Some(&trf(state, &lang, "admin_shuffled", &[&n.to_string()])), false)
                     .await;
                 state
                     .panels
@@ -768,7 +812,7 @@ pub async fn handle_admin_callback(
                 state.queue.set_loop(chat_id, next_mode);
                 let _ = state
                     .tg_rich
-                    .answer_callback(&q.id.0, Some(&format!("🔁 Loop: {next_mode:?}")), false)
+                    .answer_callback(&q.id.0, Some(&trf(state, &lang, "admin_loop_alert", &[&format!("{next_mode:?}")])), false)
                     .await;
             }
             "1" => {
@@ -776,7 +820,7 @@ pub async fn handle_admin_callback(
                 let _ = state.voice.seek_stream(chat_id, pos).await;
                 let _ = state
                     .tg_rich
-                    .answer_callback(&q.id.0, Some(&format!("⏪ -10s ({})", fmt_secs(pos))), false)
+                    .answer_callback(&q.id.0, Some(&trf(state, &lang, "admin_seek_back_10", &[&fmt_secs(pos)])), false)
                     .await;
                 state
                     .panels
@@ -788,7 +832,7 @@ pub async fn handle_admin_callback(
                 let _ = state.voice.seek_stream(chat_id, pos).await;
                 let _ = state
                     .tg_rich
-                    .answer_callback(&q.id.0, Some(&format!("⏩ +10s ({})", fmt_secs(pos))), false)
+                    .answer_callback(&q.id.0, Some(&trf(state, &lang, "admin_seek_fwd_10", &[&fmt_secs(pos)])), false)
                     .await;
                 state
                     .panels
@@ -800,7 +844,7 @@ pub async fn handle_admin_callback(
                 let _ = state.voice.seek_stream(chat_id, pos).await;
                 let _ = state
                     .tg_rich
-                    .answer_callback(&q.id.0, Some(&format!("⏪ -30s ({})", fmt_secs(pos))), false)
+                    .answer_callback(&q.id.0, Some(&trf(state, &lang, "admin_seek_back_30", &[&fmt_secs(pos)])), false)
                     .await;
                 state
                     .panels
@@ -812,7 +856,7 @@ pub async fn handle_admin_callback(
                 let _ = state.voice.seek_stream(chat_id, pos).await;
                 let _ = state
                     .tg_rich
-                    .answer_callback(&q.id.0, Some(&format!("⏩ +30s ({})", fmt_secs(pos))), false)
+                    .answer_callback(&q.id.0, Some(&trf(state, &lang, "admin_seek_fwd_30", &[&fmt_secs(pos)])), false)
                     .await;
                 state
                     .panels

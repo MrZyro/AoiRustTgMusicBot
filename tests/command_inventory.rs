@@ -31,12 +31,19 @@ fn every_help_command_has_a_handler() {
     // helpers; management help is hardcoded in tools/mod.rs. Collect
     // /command mentions from both help sources.
     let mut help = slash_commands(&read("strings/helpers/en.yml"));
-    // Management help text lives in management_modules() in tools/mod.rs;
-    // restrict to that function body so handler arms don't self-certify.
-    let tools = read("src/plugins/tools/mod.rs");
-    let start = tools.find("fn management_modules").expect("management_modules");
-    let end = tools[start..].find("\nfn ").map(|i| start + i).unwrap_or(tools.len());
-    help.extend(slash_commands(&tools[start..end]));
+    // Management/music help texts live in strings/langs/en.yml under
+    // help_mgmt_* / help_play_body / help_plist_body / help_extra_* keys
+    // (i18n audit moved them out of tools/mod.rs).
+    for line in read("strings/langs/en.yml").lines() {
+        let key = line.split(':').next().unwrap_or("").trim();
+        if key.starts_with("help_mgmt_")
+            || key.starts_with("help_extra_")
+            || key == "help_play_body"
+            || key == "help_plist_body"
+        {
+            help.extend(slash_commands(line));
+        }
+    }
     // Music help is rendered from cmds/en.yml aliases; every alias listed
     // there for a HELP category must route. Dead Python entries that are
     // intentionally not implemented are excluded explicitly.

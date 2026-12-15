@@ -18,7 +18,11 @@ Admin: |
   <b>✧ {7}</b> - သီချင်းအချိန် ရှေ့သို့ရွှေ့ရန်။
   <b>✧ {8}</b> - သီချင်းအချိန် နောက်သို့ရွှေ့ရန်။
   <b>✧ {9}</b> - Group အတွက် Bot ကို Reboot လုပ်ရန်။
-  <b>✧ {10}</b> [Enable/Disable သို့မဟုတ် 1-10] - သီချင်းကို ထပ်ခါတလဲလဲ Loop ဖွင့်ရန်။
+
+  <b>✧ {4}</b> [Number (ဥပမာ: 3)] - သတ်မှတ်ထားသော နံပါတ်သို့ ကျော်ရန်။ ဥပမာ: <b>/skip 3</b> သည် တတိယသီချင်းသို့ ကျော်ပြီး 1 နှင့် 2 ကို ကျော်သွားမည်။
+
+  <b>✧ {10}</b> [Enable/Disable] သို့မဟုတ် [1-10 နံပါတ်] - ဖွင့်ထားပါက Bot သည် လက်ရှိသီချင်းကို Voice Chat တွင် 1-10 ကြိမ် Loop ဖွင့်ပေးမည်။ Default Loop တန်ဖိုးမှာ 10 ကြိမ် ဖြစ်သည်။
+
 
 Active: |
   <b>✧ {0}</b> - Bot တွင် ဖွင့်နေသော Voice Chat များ စစ်ဆေးရန်။
@@ -33,8 +37,21 @@ Play: |
   <b>✧ {3}</b> - Direct URL သို့မဟုတ် m3u8 လင့်ခ်များကို တိုက်ရိုက် Stream လုပ်ရန်။
 
 G-cast: |
-  <b>{0} [မက်ဆေ့ချ် သို့မဟုတ် Reply]</b> » Group/User များသို့ Broadcast ပို့ရန်။
-  <u>Modes:</u> <code>-pin</code>, <code>-pinloud</code>, <code>-user</code>, <code>-assistant</code>, <code>-nobot</code>
+  <b>{0} [မက်ဆေ့ချ် သို့မဟုတ် Reply ပြန်ပါ]</b> » Bot ၏ Chat များသို့ Broadcast ပို့ရန်
+  <u>Broadcast ပုံစံများ:</u>
+
+  <b><code>-pin</code></b> » Broadcast မက်ဆေ့ချ်ကို Chat များတွင် Pin လုပ်ရန်
+
+  <b><code>-pinloud</code></b> » Broadcast မက်ဆေ့ချ်ကို Pin လုပ်ပြီး အဖွဲ့ဝင်များကို Notification ပို့ရန်
+
+  <b><code>-user</code></b> » Bot ကို စတင်ထားသော User များသို့ Broadcast ပို့ရန် [မက်ဆေ့ချ်ကို Pin လည်း လုပ်နိုင်သည်]
+
+  <b><code>-assistant</code></b> » Bot ၏ Assistant အားလုံးမှ Broadcast ပို့ရန်
+
+  <b><code>-nobot</code></b> » **Bot** မှ မက်ဆေ့ချ်ကို Broadcast မလုပ်စေရန် [Group များသို့ မပို့လိုသောအခါ အသုံးဝင်သည်]
+
+  > <b>ဥပမာ:</b> <code>/{0} -user -assistant -pin Testing broadcast</code>
+
 
 Bot: |
   <b>★ {0}</b> - Top 10 Tracks, Users နှင့် Chats Global Stats ကြည့်ရန်။
@@ -42,6 +59,9 @@ Bot: |
   <b>★ {2} [သီချင်းအမည်]</b> - သီချင်းစာသား (Lyrics) ရှာဖွေရန်။
   <b>★ {3} [သီချင်းအမည်/YouTube Link]</b> - MP3/MP4 ဒေါင်းလုဒ်ဆွဲရန်။
   <b>★ {4}</b> - လက်ရှိ Queue စာရင်းကြည့်ရန်။
+
+  <u><b>⚡️Private Bot:</b></u>
+
   <b>✧ {5} [CHAT_ID]</b> - Private Mode တွင် Group ခွင့်ပြုရန်။
   <b>✧ {6} [CHAT_ID]</b> - Group ခွင့်ပြုချက် ပယ်ဖျက်ရန်။
   <b>✧ {7}</b> - ခွင့်ပြုထားသော Group များ စစ်ဆေးရန်။
@@ -64,15 +84,25 @@ B-list: |
   <b>✧ {8}</b> - Gbanned Users စာရင်းကြည့်ရန်။
 
 Dev: |
-  <b>{0}</b> - Sudo User ထည့်ရန်။
-  <b>{1}</b> - Sudo User ဖယ်ရှားရန်။
-  <b>{2}</b> - Sudo Users စာရင်းကြည့်ရန်။
-  <b>{3}</b> - Heroku Dyno Usage ကြည့်ရန်။
-  <b>{4}</b> / <b>{5}</b> / <b>{6}</b> - Config Vars ကြည့်ရန်/ဖျက်ရန်/ပြင်ရန်။
-  <b>{7}</b> - Bot Restart လုပ်ရန်။
-  <b>{8}</b> - Bot Update လုပ်ရန်။
-  <b>{9}</b> - Server Speedtest စစ်ရန်။
-  <b>{10}</b> - Maintenance Mode ဖွင့်/ပိတ်ရန်။
-  <b>{11}</b> - Logger ဖွင့်/ပိတ်ရန်။
-  <b>{12}</b> - Server Logs ရယူရန်။
-  <b>{13}</b> - Auto-End Stream ဖွင့်/ပိတ်ရန်။
+  <b><u>Sudoer ထည့်ရန်/ဖယ်ရှားရန်:</u></b>
+
+  <b>{0} [Username သို့မဟုတ် Reply] - Bot တွင် Sudo ထည့်ရန်</b>
+  <b>{1} [Username သို့မဟုတ် User ID သို့မဟုတ် Reply] - Sudoer ဖယ်ရှားရန်</b>
+  <b>{2} - Sudoer စာရင်းကြည့်ရန်</b>
+
+  <b><u>Heroku:</u></b>
+
+  <b>{3}</b> - Dyno အသုံးပြုမှု
+  <b>{4} [Var Name]</b> - Config Var ရယူရန်
+  <b>{5} [Var Name]</b> - Config Var ဖျက်ရန်
+  <b>{6} [Var Name] [Value]</b> - Config Var ထည့်ရန် သို့မဟုတ် ပြင်ရန်။ Var နှင့် Value ကို Space ခြားပါ
+
+  <b><u>Bot Command:</u></b>
+
+  <b>{7}</b> - Bot Restart လုပ်ရန် (SUDOER သာ)
+  <b>{8}</b> - Bot Update လုပ်ရန်
+  <b>{9}</b> - Server Speed စစ်ရန်
+  <b>{10} [enable / disable]</b> - Bot Maintenance Mode ဖွင့်/ပိတ်ရန်
+  <b>{11} [enable / disable]</b> - ရှာဖွေမှုများကို Log Group သို့ မှတ်တမ်းတင်ခြင်း ဖွင့်/ပိတ်ရန်
+  <b>{12} [Line အရေအတွက်]</b> - Server Logs ရယူရန်
+  <b>{13} [enable / disable]</b> - နားထောင်သူမရှိပါက 30s အကြာတွင် Stream အလိုအလျောက် ရပ်ရန်

@@ -14,6 +14,7 @@
 use crate::core::database::collections;
 use crate::core::AppState;
 use crate::utils::premium_emoji::{escape_html, pe, to_small_caps};
+use crate::utils::rich_msg::format_lang;
 use futures::StreamExt;
 use mongodb::bson::doc;
 use std::sync::atomic::Ordering;
@@ -46,6 +47,16 @@ const SECRET_NAME_PARTS: &[&str] = &[
     "DSN", "COOKIE",
 ];
 
+/// i18n shortcut: `state.i18n.get(lang, key)`.
+fn tr(state: &Arc<AppState>, lang: &str, key: &str) -> String {
+    state.i18n.get(lang, key)
+}
+
+/// i18n shortcut with `{0}`/`{1}` placeholders via `format_lang`.
+fn trf(state: &Arc<AppState>, lang: &str, key: &str, args: &[&str]) -> String {
+    format_lang(&state.i18n.get(lang, key), args)
+}
+
 pub fn is_secret_var_name(name: &str) -> bool {
     let up = name.to_ascii_uppercase();
     SECRET_NAME_PARTS.iter().any(|p| up.contains(p))
@@ -68,11 +79,23 @@ fn toggle_arg(arg: &str) -> Option<Option<bool>> {
     }
 }
 
-fn format_id_list(title: &str, mut ids: Vec<i64>, empty_text: &str) -> String {
+fn format_id_list(
+    state: &Arc<AppState>,
+    lang: &str,
+    title_key: &str,
+    mut ids: Vec<i64>,
+    empty_key: &str,
+) -> String {
+    let title = tr(state, lang, title_key);
     ids.sort_unstable();
     ids.dedup();
     if ids.is_empty() {
-        return format!("{} <b>{}</b>\n\n{empty_text}", pe("CHECK_CIRCLE"), to_small_caps(title));
+        return format!(
+            "{} <b>{}</b>\n\n{}",
+            pe("CHECK_CIRCLE"),
+            to_small_caps(&title),
+            tr(state, lang, empty_key)
+        );
     }
     let total = ids.len();
     let body = ids
@@ -82,14 +105,14 @@ fn format_id_list(title: &str, mut ids: Vec<i64>, empty_text: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     let more = if total > 100 {
-        format!("\n…aur {} more.", total - 100)
+        trf(state, lang, "sudo_more", &[&(total - 100).to_string()])
     } else {
         String::new()
     };
     format!(
         "{} <b>{}</b> ({total})\n{body}{more}",
         pe("CHECK_CIRCLE"),
-        to_small_caps(title)
+        to_small_caps(&title)
     )
 }
 
@@ -248,6 +271,7 @@ async fn do_broadcast(
     bot: &Bot,
     msg: &Message,
     state: &Arc<AppState>,
+    lang: &str,
     args: &str,
 ) -> ResponseResult<()> {
     let (flags, mut text) = parse_broadcast(args);
@@ -262,10 +286,7 @@ async fn do_broadcast(
         }
     }
     if text.trim().is_empty() {
-        bot.send_message(
-            msg.chat.id,
-            "Usage: <code>/broadcast [-pin|-pinloud] [-user] [-assistant] [-nobot] &lt;message&gt;</code>\nYa kisi message ko reply karke flags do.\nBina flag = served chats, <code>-user</code> = served users (PM), <code>-assistant</code> = assistant dialogs bhi, <code>-nobot</code> = sirf assistant.",
-        )
+        bot.send_message(msg.chat.id, tr(state, lang, "sudo_broadcast_usage"))
         .parse_mode(ParseMode::Html)
         .await?;
         return Ok(());
@@ -276,7 +297,7 @@ async fn do_broadcast(
     if flags.wants_assistant() && !assistant_broadcast_available(state) {
         bot.send_message(
             msg.chat.id,
-            "🚫 Assistant broadcast abhi possible nahi hai — koi assistant MTProto se connected nahi hai (ya build bina voice-native ke hai). Broadcast bheja hi nahi gaya.",
+            tr(state, lang, "sudo_assistant_broadcast_unavailable"),
         )
         .await?;
         return Ok(());
@@ -307,12 +328,27 @@ async fn do_broadcast(
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        let mut line = format!("Chats: <b>{sent}</b> sent, <b>{failed}</b> failed");
+        let mut line = trf(
+            state,
+            lang,
+            "sudo_broadcast_chats",
+            &[&sent.to_string(), &failed.to_string()],
+        );
         if flags.pin {
-            line.push_str(&format!(", <b>{pinned}</b> pinned, <b>{pin_failed}</b> pin failed"));
+            line.push_str(&trf(
+                state,
+                lang,
+                "sudo_broadcast_pinned",
+                &[&pinned.to_string(), &pin_failed.to_string()],
+            ));
         }
         if total > 500 {
-            line.push_str(&format!(" (pehle 500/{total} chats tak cap)"));
+            line.push_str(&trf(
+                state,
+                lang,
+                "sudo_broadcast_chats_cap",
+                &[&total.to_string()],
+            ));
         }
         parts.push(line);
     }
@@ -328,27 +364,44 @@ async fn do_broadcast(
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        let mut line = format!("Users: <b>{sent}</b> sent, <b>{failed}</b> failed");
+        let mut line = trf(
+            state,
+            lang,
+            "sudo_broadcast_users",
+            &[&sent.to_string(), &failed.to_string()],
+        );
         if total > 500 {
-            line.push_str(&format!(" (pehle 500/{total} users tak cap)"));
+            line.push_str(&trf(
+                state,
+                lang,
+                "sudo_broadcast_users_cap",
+                &[&total.to_string()],
+            ));
         }
         parts.push(line);
     }
 
     if flags.pin && !flags.wants_chats() {
-        parts.push("Note: pin sirf chat broadcast par lagta hai, is mode me pin nahi hua.".to_string());
+        parts.push(tr(state, lang, "sudo_broadcast_pin_note"));
     }
 
     if flags.wants_assistant() {
         let (sent, failed, used) = assistant_broadcast(state, &text).await;
-        parts.push(format!(
-            "Assistant ({used} account): <b>{sent}</b> sent, <b>{failed}</b> failed"
+        parts.push(trf(
+            state,
+            lang,
+            "sudo_broadcast_assistant",
+            &[&used.to_string(), &sent.to_string(), &failed.to_string()],
         ));
     }
 
     bot.send_message(
         msg.chat.id,
-        format!("{} Broadcast done:\n{}", pe("CHECK_CIRCLE"), parts.join("\n")),
+        format!(
+            "{} {}",
+            pe("CHECK_CIRCLE"),
+            trf(state, lang, "sudo_broadcast_done", &[&parts.join("\n")])
+        ),
     )
     .parse_mode(ParseMode::Html)
     .await?;
@@ -359,7 +412,7 @@ async fn do_broadcast(
 
 /// Check the latest GitHub release, report it, then exit so the hosting
 /// start script pulls/starts the new binary (same contract as /restart).
-async fn do_gitpull(bot: &Bot, msg: &Message) -> ResponseResult<()> {
+async fn do_gitpull(bot: &Bot, msg: &Message, state: &Arc<AppState>, lang: &str) -> ResponseResult<()> {
     let url = "https://api.github.com/repos/MrZyro/AoiRustTgMusicBot/releases/latest";
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
@@ -368,7 +421,10 @@ async fn do_gitpull(bot: &Bot, msg: &Message) -> ResponseResult<()> {
     {
         Ok(c) => c,
         Err(e) => {
-            bot.send_message(msg.chat.id, format!("🚫 Update check fail: {}", escape_html(&e.to_string())))
+            bot.send_message(
+                msg.chat.id,
+                trf(state, lang, "sudo_update_check_failed", &[&escape_html(&e.to_string())]),
+            )
                 .parse_mode(ParseMode::Html)
                 .await?;
             return Ok(());
@@ -384,7 +440,12 @@ async fn do_gitpull(bot: &Bot, msg: &Message) -> ResponseResult<()> {
             .json::<serde_json::Value>()
             .await
             .map_err(|e| e.to_string()),
-        Ok(r) => Err(format!("GitHub API HTTP {}", r.status())),
+        Ok(r) => Err(trf(
+            state,
+            lang,
+            "sudo_github_http_error",
+            &[&r.status().to_string()],
+        )),
         Err(e) => Err(e.to_string()),
     };
     match json {
@@ -399,17 +460,24 @@ async fn do_gitpull(bot: &Bot, msg: &Message) -> ResponseResult<()> {
             bot.send_message(
                 msg.chat.id,
                 format!(
-                    "{} Latest release: <b>{}</b> (<code>{}</code>){}\n{}\nCurrent build: <code>v{}</code>\n♻️ Restart kar raha hoon — hosting start script naya binary le lega. (Agar start script auto-update nahi karta, to sirf restart hoga.)",
+                    "{} {}",
                     pe("CHECK_CIRCLE"),
-                    escape_html(name),
-                    escape_html(tag),
-                    if published.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" · {}", escape_html(published))
-                    },
-                    escape_html(html_url),
-                    env!("CARGO_PKG_VERSION"),
+                    trf(
+                        state,
+                        lang,
+                        "sudo_latest_release",
+                        &[
+                            &escape_html(name),
+                            &escape_html(tag),
+                            &if published.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" · {}", escape_html(published))
+                            },
+                            &escape_html(html_url),
+                            env!("CARGO_PKG_VERSION"),
+                        ],
+                    )
                 ),
             )
             .parse_mode(ParseMode::Html)
@@ -423,9 +491,11 @@ async fn do_gitpull(bot: &Bot, msg: &Message) -> ResponseResult<()> {
             // Check hi fail ho gaya to blind restart nahi karte.
             bot.send_message(
                 msg.chat.id,
-                format!(
-                    "🚫 Update check fail ({}). Restart nahi kiya — GitHub release check ke bina update ka pata nahi chalega.",
-                    escape_html(&e)
+                trf(
+                    state,
+                    lang,
+                    "sudo_update_check_failed_no_restart",
+                    &[&escape_html(&e)],
                 ),
             )
             .parse_mode(ParseMode::Html)
@@ -445,6 +515,7 @@ pub async fn handle_sudo_command(
     args: &str,
 ) -> ResponseResult<bool> {
     let uid = msg.from.as_ref().map(|u| u.id.0).unwrap_or(0);
+    let lang = state.db.get_lang(msg.chat.id.0).await;
     let is_owner = state.config.is_owner(uid);
     let is_sudo = is_owner || state.db.sudoers_cache.contains_key(&uid);
 
@@ -452,7 +523,7 @@ pub async fn handle_sudo_command(
     let public = matches!(cmd, "sudolist" | "blacklistedchat");
     if !is_sudo && !public {
         if SUDO_KNOWN.contains(&cmd) {
-            bot.send_message(msg.chat.id, "🚫 Ye command sirf sudo/owner ke liye hai.")
+            bot.send_message(msg.chat.id, tr(state, &lang, "sudo_only"))
                 .await?;
             return Ok(true);
         }
@@ -460,7 +531,7 @@ pub async fn handle_sudo_command(
         return Ok(false);
     }
     if is_sudo && !is_owner && OWNER_ONLY.contains(&cmd) {
-        bot.send_message(msg.chat.id, "🚫 Ye command sirf owner ke liye hai.")
+        bot.send_message(msg.chat.id, tr(state, &lang, "owner_only"))
             .await?;
         return Ok(true);
     }
@@ -482,16 +553,16 @@ pub async fn handle_sudo_command(
             match target_uid(args) {
                 Some(target) => match state.db.add_sudo(target).await {
                     Ok(()) => {
-                        bot.send_message(msg.chat.id, format!("{} Added <code>{target}</code> to sudoers.", pe("CHECK_CIRCLE")))
+                        bot.send_message(msg.chat.id, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "sudo_added_sudoer", &[&target.to_string()])))
                             .parse_mode(ParseMode::Html).await?;
                     }
                     Err(e) => {
-                        bot.send_message(msg.chat.id, format!("🚫 Failed: {}", escape_html(&e.to_string())))
+                        bot.send_message(msg.chat.id, trf(state, &lang, "sudo_failed", &[&escape_html(&e.to_string())]))
                             .parse_mode(ParseMode::Html).await?;
                     }
                 },
                 None => {
-                    bot.send_message(msg.chat.id, "Usage: <code>/addsudo &lt;user_id&gt;</code> or reply to a user.")
+                    bot.send_message(msg.chat.id, trf(state, &lang, "sudo_usage_user_reply", &["addsudo"]))
                         .parse_mode(ParseMode::Html).await?;
                 }
             }
@@ -501,16 +572,16 @@ pub async fn handle_sudo_command(
             match target_uid(args) {
                 Some(target) => match state.db.remove_sudo(target).await {
                     Ok(()) => {
-                        bot.send_message(msg.chat.id, format!("{} Removed <code>{target}</code> from sudoers.", pe("CHECK_CIRCLE")))
+                        bot.send_message(msg.chat.id, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "sudo_removed_sudoer", &[&target.to_string()])))
                             .parse_mode(ParseMode::Html).await?;
                     }
                     Err(e) => {
-                        bot.send_message(msg.chat.id, format!("🚫 Failed: {}", escape_html(&e.to_string())))
+                        bot.send_message(msg.chat.id, trf(state, &lang, "sudo_failed", &[&escape_html(&e.to_string())]))
                             .parse_mode(ParseMode::Html).await?;
                     }
                 },
                 None => {
-                    bot.send_message(msg.chat.id, "Usage: <code>/delsudo &lt;user_id&gt;</code> or reply to a user.")
+                    bot.send_message(msg.chat.id, trf(state, &lang, "sudo_usage_user_reply", &["delsudo"]))
                         .parse_mode(ParseMode::Html).await?;
                 }
             }
@@ -520,7 +591,10 @@ pub async fn handle_sudo_command(
             let mut list = state.config.owner_ids.clone();
             list.extend(state.db.get_sudoers());
             let ids: Vec<i64> = list.into_iter().map(|id| id as i64).collect();
-            bot.send_message(msg.chat.id, format_id_list("SUDO USERS", ids, "No sudo users."))
+            bot.send_message(
+                msg.chat.id,
+                format_id_list(state, &lang, "sudo_title_sudo_users", ids, "sudo_no_sudo_users"),
+            )
                 .parse_mode(ParseMode::Html)
                 .await?;
             return Ok(true);
@@ -528,20 +602,21 @@ pub async fn handle_sudo_command(
         "gban" => {
             match target_uid(args) {
                 Some(target) if state.config.is_owner(target) => {
-                    bot.send_message(msg.chat.id, "🚫 Owner ko gban nahi kar sakte.").await?;
+                    bot.send_message(msg.chat.id, tr(state, &lang, "sudo_cannot_gban_owner"))
+                        .await?;
                 }
                 Some(target) => match state.db.add_gban(target).await {
                     Ok(()) => {
-                        bot.send_message(msg.chat.id, format!("{} Globally banned <code>{target}</code>.", pe("CHECK_CIRCLE")))
+                        bot.send_message(msg.chat.id, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "sudo_gbanned", &[&target.to_string()])))
                             .parse_mode(ParseMode::Html).await?;
                     }
                     Err(e) => {
-                        bot.send_message(msg.chat.id, format!("🚫 Failed: {}", escape_html(&e.to_string())))
+                        bot.send_message(msg.chat.id, trf(state, &lang, "sudo_failed", &[&escape_html(&e.to_string())]))
                             .parse_mode(ParseMode::Html).await?;
                     }
                 },
                 None => {
-                    bot.send_message(msg.chat.id, "Usage: <code>/gban &lt;user_id&gt;</code> or reply to a user.")
+                    bot.send_message(msg.chat.id, trf(state, &lang, "sudo_usage_user_reply", &["gban"]))
                         .parse_mode(ParseMode::Html).await?;
                 }
             }
@@ -550,20 +625,21 @@ pub async fn handle_sudo_command(
         "ungban" => {
             match target_uid(args) {
                 Some(target) if state.config.is_owner(target) => {
-                    bot.send_message(msg.chat.id, "🚫 Owner ko gban nahi kar sakte.").await?;
+                    bot.send_message(msg.chat.id, tr(state, &lang, "sudo_cannot_gban_owner"))
+                        .await?;
                 }
                 Some(target) => match state.db.remove_gban(target).await {
                     Ok(()) => {
-                        bot.send_message(msg.chat.id, format!("{} Removed global ban for <code>{target}</code>.", pe("CHECK_CIRCLE")))
+                        bot.send_message(msg.chat.id, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "sudo_ungbanned", &[&target.to_string()])))
                             .parse_mode(ParseMode::Html).await?;
                     }
                     Err(e) => {
-                        bot.send_message(msg.chat.id, format!("🚫 Failed: {}", escape_html(&e.to_string())))
+                        bot.send_message(msg.chat.id, trf(state, &lang, "sudo_failed", &[&escape_html(&e.to_string())]))
                             .parse_mode(ParseMode::Html).await?;
                     }
                 },
                 None => {
-                    bot.send_message(msg.chat.id, "Usage: <code>/ungban &lt;user_id&gt;</code> or reply to a user.")
+                    bot.send_message(msg.chat.id, trf(state, &lang, "sudo_usage_user_reply", &["ungban"]))
                         .parse_mode(ParseMode::Html).await?;
                 }
             }
@@ -575,7 +651,7 @@ pub async fn handle_sudo_command(
                 "disable" | "off" => false,
                 "" => !state.db.maintenance_mode.load(Ordering::Relaxed),
                 _ => {
-                    bot.send_message(msg.chat.id, "Usage: <code>/maintenance on|off</code>")
+                    bot.send_message(msg.chat.id, tr(state, &lang, "sudo_usage_maintenance"))
                         .parse_mode(ParseMode::Html).await?;
                     return Ok(true);
                 }
@@ -588,7 +664,16 @@ pub async fn handle_sudo_command(
                 .set_setting(0, "maintenance", if next { "true" } else { "false" });
             bot.send_message(
                 msg.chat.id,
-                format!("{} Maintenance mode: <b>{}</b>", pe("SLIDERS_EQ"), if next { "ON" } else { "OFF" }),
+                format!(
+                    "{} {}",
+                    pe("SLIDERS_EQ"),
+                    trf(
+                        state,
+                        &lang,
+                        "sudo_maintenance_mode",
+                        &[&tr(state, &lang, if next { "sudo_on" } else { "sudo_off" })],
+                    )
+                ),
             )
             .parse_mode(ParseMode::Html)
             .await?;
@@ -598,17 +683,25 @@ pub async fn handle_sudo_command(
             let current = state.db.setting_bool(0, cmd, false);
             match toggle_arg(args) {
                 None => {
-                    bot.send_message(msg.chat.id, format!("Usage: <code>/{cmd} on|off</code>"))
+                    bot.send_message(msg.chat.id, trf(state, &lang, "sudo_usage_toggle", &[cmd]))
                         .parse_mode(ParseMode::Html).await?;
                 }
                 Some(None) => {
                     bot.send_message(
                         msg.chat.id,
                         format!(
-                            "{} <b>{}</b>: <b>{}</b>\nUsage: <code>/{cmd} on|off</code>",
+                            "{} {}",
                             pe("SLIDERS_EQ"),
-                            to_small_caps(&cmd.to_ascii_uppercase()),
-                            if current { "ON" } else { "OFF" }
+                            trf(
+                                state,
+                                &lang,
+                                "sudo_toggle_status",
+                                &[
+                                    &to_small_caps(&cmd.to_ascii_uppercase()),
+                                    &tr(state, &lang, if current { "sudo_on" } else { "sudo_off" }),
+                                    cmd,
+                                ],
+                            )
                         ),
                     )
                     .parse_mode(ParseMode::Html)
@@ -623,18 +716,30 @@ pub async fn handle_sudo_command(
                         // restart par autoend_fn wiring se lagti hai.
                         state.voice.set_autoend(next);
                     }
-                    let note = if cmd == "autoend" {
-                        "\nON ho to VC me sirf assistant bache par stream band karke assistant leave kar dega."
-                    } else {
-                        "\nON ho to searched queries log group me bheji jati hain."
-                    };
+                    let note = tr(
+                        state,
+                        &lang,
+                        if cmd == "autoend" {
+                            "sudo_autoend_note"
+                        } else {
+                            "sudo_logger_note"
+                        },
+                    );
                     bot.send_message(
                         msg.chat.id,
                         format!(
-                            "{} <b>{}</b>: <b>{}</b>{note}",
+                            "{} {}",
                             pe("SLIDERS_EQ"),
-                            to_small_caps(&cmd.to_ascii_uppercase()),
-                            if next { "ON" } else { "OFF" }
+                            trf(
+                                state,
+                                &lang,
+                                "sudo_toggle_set",
+                                &[
+                                    &to_small_caps(&cmd.to_ascii_uppercase()),
+                                    &tr(state, &lang, if next { "sudo_on" } else { "sudo_off" }),
+                                    &note,
+                                ],
+                            )
                         ),
                     )
                     .parse_mode(ParseMode::Html)
@@ -653,22 +758,34 @@ pub async fn handle_sudo_command(
                         bot.send_message(
                             msg.chat.id,
                             format!(
-                                "{} Blacklisted chat <code>{cid}</code>.{}",
+                                "{} {}",
                                 pe("CHECK_CIRCLE"),
-                                if left { " Bot ne chat leave kar di." } else { "" }
+                                trf(
+                                    state,
+                                    &lang,
+                                    "sudo_blacklisted_chat",
+                                    &[
+                                        &cid.to_string(),
+                                        &if left {
+                                            tr(state, &lang, "sudo_bot_left_chat")
+                                        } else {
+                                            String::new()
+                                        },
+                                    ],
+                                )
                             ),
                         )
                         .parse_mode(ParseMode::Html)
                         .await?;
                     } else {
                         let _ = state.db.unblacklist_chat(cid).await;
-                        bot.send_message(msg.chat.id, format!("{} Whitelisted chat <code>{cid}</code>.", pe("CHECK_CIRCLE")))
+                        bot.send_message(msg.chat.id, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "sudo_whitelisted_chat", &[&cid.to_string()])))
                             .parse_mode(ParseMode::Html)
                             .await?;
                     }
                 }
                 Err(_) => {
-                    bot.send_message(msg.chat.id, format!("Usage: <code>/{cmd} &lt;chat_id&gt;</code>"))
+                    bot.send_message(msg.chat.id, trf(state, &lang, "sudo_usage_chat_id", &[cmd]))
                         .parse_mode(ParseMode::Html)
                         .await?;
                 }
@@ -684,7 +801,13 @@ pub async fn handle_sudo_command(
                 .collect();
             bot.send_message(
                 msg.chat.id,
-                format_id_list("BLACKLISTED CHATS", ids, "No blacklisted chats."),
+                format_id_list(
+                    state,
+                    &lang,
+                    "sudo_title_blacklisted_chats",
+                    ids,
+                    "sudo_no_blacklisted_chats",
+                ),
             )
             .parse_mode(ParseMode::Html)
             .await?;
@@ -699,7 +822,13 @@ pub async fn handle_sudo_command(
                 .collect();
             bot.send_message(
                 msg.chat.id,
-                format_id_list("AUTHORIZED CHATS", ids, "No authorized chats (private-bot mode list khaali hai)."),
+                format_id_list(
+                    state,
+                    &lang,
+                    "sudo_title_authorized_chats",
+                    ids,
+                    "sudo_no_authorized_chats",
+                ),
             )
             .parse_mode(ParseMode::Html)
             .await?;
@@ -714,7 +843,13 @@ pub async fn handle_sudo_command(
                 .collect();
             bot.send_message(
                 msg.chat.id,
-                format_id_list("BLOCKED USERS", ids, "No blocked users."),
+                format_id_list(
+                    state,
+                    &lang,
+                    "sudo_title_blocked_users",
+                    ids,
+                    "sudo_no_blocked_users",
+                ),
             )
             .parse_mode(ParseMode::Html)
             .await?;
@@ -722,7 +857,7 @@ pub async fn handle_sudo_command(
         }
         "sh" => {
             if args.trim().is_empty() {
-                bot.send_message(msg.chat.id, "Usage: <code>/sh &lt;command&gt;</code>")
+                bot.send_message(msg.chat.id, tr(state, &lang, "sudo_usage_sh"))
                     .parse_mode(ParseMode::Html)
                     .await?;
                 return Ok(true);
@@ -733,7 +868,7 @@ pub async fn handle_sudo_command(
             )
             .await;
             let text = match out {
-                Err(_) => "<code>⏱️ Command timed out after 30s.</code>".to_string(),
+                Err(_) => tr(state, &lang, "sudo_sh_timeout"),
                 Ok(out) => match out {
                 Ok(o) => {
                     let combined = format!(
@@ -742,9 +877,14 @@ pub async fn handle_sudo_command(
                         String::from_utf8_lossy(&o.stderr)
                     );
                     let clipped: String = combined.chars().take(3500).collect();
-                    format!("<pre>{}</pre>", escape_html(if clipped.is_empty() { "(no output)" } else { &clipped }))
+                    let shown = if clipped.is_empty() {
+                        tr(state, &lang, "sudo_sh_no_output")
+                    } else {
+                        clipped
+                    };
+                    format!("<pre>{}</pre>", escape_html(&shown))
                 }
-                    Err(e) => format!("<code>Error: {}</code>", escape_html(&e.to_string())),
+                    Err(e) => trf(state, &lang, "sudo_sh_error", &[&escape_html(&e.to_string())]),
                 },
             };
             bot.send_message(msg.chat.id, text)
@@ -759,7 +899,16 @@ pub async fn handle_sudo_command(
                 .iter()
                 .map(|e| *e.key() as i64)
                 .collect();
-            bot.send_message(msg.chat.id, format_id_list("GBANNED USERS", ids, "No gbanned users."))
+            bot.send_message(
+                msg.chat.id,
+                format_id_list(
+                    state,
+                    &lang,
+                    "sudo_title_gbanned_users",
+                    ids,
+                    "sudo_no_gbanned_users",
+                ),
+            )
                 .parse_mode(ParseMode::Html).await?;
             return Ok(true);
         }
@@ -772,13 +921,22 @@ pub async fn handle_sudo_command(
                         state.db.unblock_user(target).await
                     };
                     let text = match res {
-                        Ok(()) => format!("{} {} <code>{target}</code>.", pe("CHECK_CIRCLE"), if cmd == "block" { "Blocked" } else { "Unblocked" }),
-                        Err(e) => format!("🚫 Failed: {}", escape_html(&e.to_string())),
+                        Ok(()) => format!(
+                            "{} {}",
+                            pe("CHECK_CIRCLE"),
+                            trf(
+                                state,
+                                &lang,
+                                if cmd == "block" { "sudo_blocked" } else { "sudo_unblocked" },
+                                &[&target.to_string()],
+                            )
+                        ),
+                        Err(e) => trf(state, &lang, "sudo_failed", &[&escape_html(&e.to_string())]),
                     };
                     bot.send_message(msg.chat.id, text).parse_mode(ParseMode::Html).await?;
                 }
                 None => {
-                    bot.send_message(msg.chat.id, format!("Usage: <code>/{cmd} &lt;user_id&gt;</code>"))
+                    bot.send_message(msg.chat.id, trf(state, &lang, "sudo_usage_user_id", &[cmd]))
                         .parse_mode(ParseMode::Html).await?;
                 }
             }
@@ -792,14 +950,27 @@ pub async fn handle_sudo_command(
                 state.db.unauthorize_chat(cid).await
             };
             let text = match res {
-                Ok(()) => format!("{} Chat <code>{cid}</code> {}.", pe("CHECK_CIRCLE"), if cmd == "authorize" { "authorized" } else { "unauthorized" }),
-                Err(e) => format!("🚫 Failed: {}", escape_html(&e.to_string())),
+                Ok(()) => format!(
+                    "{} {}",
+                    pe("CHECK_CIRCLE"),
+                    trf(
+                        state,
+                        &lang,
+                        if cmd == "authorize" {
+                            "sudo_chat_authorized"
+                        } else {
+                            "sudo_chat_unauthorized"
+                        },
+                        &[&cid.to_string()],
+                    )
+                ),
+                Err(e) => trf(state, &lang, "sudo_failed", &[&escape_html(&e.to_string())]),
             };
             bot.send_message(msg.chat.id, text).parse_mode(ParseMode::Html).await?;
             return Ok(true);
         }
         "broadcast" | "gcast" => {
-            do_broadcast(bot, msg, state, args).await?;
+            do_broadcast(bot, msg, state, &lang, args).await?;
             return Ok(true);
         }
         "get_var" | "getvar" | "set_var" | "setvar" | "del_var" | "delvar" => {
@@ -809,17 +980,19 @@ pub async fn handle_sudo_command(
             if !valid_var_name(name) {
                 bot.send_message(
                     msg.chat.id,
-                    format!("Usage: <code>/{cmd} &lt;VAR_NAME&gt;{}</code>", if cmd.starts_with("set") { " &lt;value&gt;" } else { "" }),
+                    trf(
+                        state,
+                        &lang,
+                        "sudo_usage_var",
+                        &[cmd, if cmd.starts_with("set") { " &lt;value&gt;" } else { "" }],
+                    ),
                 )
                 .parse_mode(ParseMode::Html)
                 .await?;
                 return Ok(true);
             }
             if is_secret_var_name(name) {
-                bot.send_message(
-                    msg.chat.id,
-                    "🚫 Secret-type var (TOKEN/KEY/SECRET/PASSWORD/SESSION/URI/API_HASH jaisa naam) chat se na dikhaya jata hai, na set/delete hota hai. Hosting panel ke env vars me badlo.",
-                )
+                bot.send_message(msg.chat.id, tr(state, &lang, "sudo_secret_var"))
                 .await?;
                 return Ok(true);
             }
@@ -827,33 +1000,43 @@ pub async fn handle_sudo_command(
             let text = match cmd {
                 "get_var" | "getvar" => match state.db.get_var(name) {
                     Some(v) => format!(
-                        "{} <code>{}</code> = <code>{}</code>",
+                        "{} {}",
                         pe("CHECK_CIRCLE"),
-                        escape_html(&upper),
-                        escape_html(&v)
+                        trf(
+                            state,
+                            &lang,
+                            "sudo_var_value",
+                            &[&escape_html(&upper), &escape_html(&v)],
+                        )
                     ),
-                    None => format!(
-                        "ℹ️ <code>{}</code> set nahi hai. (Sirf /set_var se set kiye gaye runtime vars dikhte hain; env/config vars security ke liye nahi dikhaye jate.)",
-                        escape_html(&upper)
+                    None => trf(
+                        state,
+                        &lang,
+                        "sudo_var_not_set",
+                        &[&escape_html(&upper)],
                     ),
                 },
                 "set_var" | "setvar" => {
                     if value.is_empty() {
-                        format!("Usage: <code>/{cmd} &lt;VAR_NAME&gt; &lt;value&gt;</code>")
+                        trf(state, &lang, "sudo_usage_set_var", &[cmd])
                     } else {
                         state.db.set_var(name, value);
                         format!(
-                            "{} <code>{}</code> set kar diya (runtime var, DB me save). Note: env-based config isse nahi badalti.",
+                            "{} {}",
                             pe("CHECK_CIRCLE"),
-                            escape_html(&upper)
+                            trf(state, &lang, "sudo_var_set", &[&escape_html(&upper)])
                         )
                     }
                 }
                 _ => {
                     if state.db.del_var(name) {
-                        format!("{} <code>{}</code> delete kar diya.", pe("CHECK_CIRCLE"), escape_html(&upper))
+                        format!(
+                            "{} {}",
+                            pe("CHECK_CIRCLE"),
+                            trf(state, &lang, "sudo_var_deleted", &[&escape_html(&upper)])
+                        )
                     } else {
-                        format!("ℹ️ <code>{}</code> set hi nahi tha.", escape_html(&upper))
+                        trf(state, &lang, "sudo_var_was_not_set", &[&escape_html(&upper)])
                     }
                 }
             };
@@ -870,10 +1053,7 @@ pub async fn handle_sudo_command(
                 .clamp(1, crate::utils::logbuf::CAPACITY);
             let recent = crate::utils::logbuf::recent(lines);
             if recent.is_empty() {
-                bot.send_message(
-                    msg.chat.id,
-                    "ℹ️ Log buffer abhi khaali hai (bot restart ke baad se koi log line capture nahi hui).",
-                )
+                bot.send_message(msg.chat.id, tr(state, &lang, "sudo_log_empty"))
                 .await?;
                 return Ok(true);
             }
@@ -882,11 +1062,18 @@ pub async fn handle_sudo_command(
                 bot.send_message(
                     msg.chat.id,
                     format!(
-                        "{} <b>{}</b> (last {} lines)\n<pre>{}</pre>",
+                        "{} {}",
                         pe("CHECK_CIRCLE"),
-                        to_small_caps("BOT LOGS"),
-                        recent.len(),
-                        escape_html(&body)
+                        trf(
+                            state,
+                            &lang,
+                            "sudo_bot_logs",
+                            &[
+                                &to_small_caps(&tr(state, &lang, "sudo_title_bot_logs")),
+                                &recent.len().to_string(),
+                                &escape_html(&body),
+                            ],
+                        )
                     ),
                 )
                 .parse_mode(ParseMode::Html)
@@ -896,7 +1083,12 @@ pub async fn handle_sudo_command(
                     msg.chat.id,
                     InputFile::memory(body.into_bytes()).file_name("bot.log"),
                 )
-                .caption(format!("Bot logs — last {} lines", recent.len()))
+                .caption(trf(
+                    state,
+                    &lang,
+                    "sudo_bot_logs_caption",
+                    &[&recent.len().to_string()],
+                ))
                 .await?;
             }
             return Ok(true);
@@ -904,21 +1096,33 @@ pub async fn handle_sudo_command(
         "usage" => {
             let snap = crate::utils::sysinfo::collect_snapshot(state.started_at);
             let text = format!(
-                "{} <b>USAGE</b>\nCPU: <code>{:.1}%</code> · RAM: <code>{:.1}%</code> · Disk: <code>{:.1}%</code>\nUptime: <code>{}</code> · Active VC: <code>{}</code>\nAssistants connected: <code>{}/{}</code>",
-                pe("CPU_SERVER"), snap.cpu_percent, snap.ram_percent, snap.disk_percent,
-                crate::utils::sysinfo::format_uptime(snap.uptime_secs),
-                state.voice.active_count(),
-                state.assistants.healthy_count(), state.assistants.total_count(),
+                "{} {}",
+                pe("CPU_SERVER"),
+                trf(
+                    state,
+                    &lang,
+                    "sudo_usage_stats",
+                    &[
+                        &format!("{:.1}", snap.cpu_percent),
+                        &format!("{:.1}", snap.ram_percent),
+                        &format!("{:.1}", snap.disk_percent),
+                        &crate::utils::sysinfo::format_uptime(snap.uptime_secs),
+                        &state.voice.active_count().to_string(),
+                        &state.assistants.healthy_count().to_string(),
+                        &state.assistants.total_count().to_string(),
+                    ],
+                )
             );
             bot.send_message(msg.chat.id, text).parse_mode(ParseMode::Html).await?;
             return Ok(true);
         }
         "gitpull" | "up" | "update" => {
-            do_gitpull(bot, msg).await?;
+            do_gitpull(bot, msg, state, &lang).await?;
             return Ok(true);
         }
         "restart" => {
-            bot.send_message(msg.chat.id, "♻️ Restarting… (hosting/supervisor will bring the bot back)").await?;
+            bot.send_message(msg.chat.id, tr(state, &lang, "sudo_restarting"))
+                .await?;
             tokio::spawn(async {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 std::process::exit(0);

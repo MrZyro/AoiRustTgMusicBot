@@ -2,9 +2,11 @@
 //!
 //! 1:1 port of `AoiMusic/utils/rich_panels.py`.
 
+use crate::core::database::Database;
 use crate::core::music::{QueueManager, QueuedTrack, StreamKind};
+use crate::utils::i18n::I18n;
 use crate::utils::premium_emoji::{escape_html, pe};
-use crate::utils::rich_msg::{pbtn, pbtn_icon, BtnStyle, RichKeyboard, TgRichClient};
+use crate::utils::rich_msg::{format_lang, pbtn, pbtn_icon, BtnStyle, RichKeyboard, TgRichClient};
 use crate::utils::thumbnails::build_now_playing_card;
 use dashmap::DashMap;
 use std::sync::Arc;
@@ -23,6 +25,47 @@ pub struct ActivePanel {
 #[derive(Clone, Default)]
 pub struct PanelManager {
     pub active: Arc<DashMap<i64, ActivePanel>>,
+    /// Wired from main (`with_i18n`); without it panels render the
+    /// built-in English defaults below.
+    i18n: Option<Arc<I18n>>,
+    db: Option<Database>,
+}
+
+/// Localized panel strings for one chat. `get`/`fmt` look the key up in
+/// `strings/langs/<lang>.yml` and fall back to the built-in English
+/// default when the key is not translated yet, so panels never show a
+/// raw key name.
+#[derive(Clone, Default)]
+pub struct PanelTexts {
+    i18n: Option<Arc<I18n>>,
+    lang: String,
+}
+
+impl PanelTexts {
+    pub fn english() -> Self {
+        Self {
+            i18n: None,
+            lang: "en".to_string(),
+        }
+    }
+
+    fn get(&self, key: &str, default: &str) -> String {
+        match &self.i18n {
+            Some(i18n) => {
+                let v = i18n.get(&self.lang, key);
+                if v == key {
+                    default.to_string()
+                } else {
+                    v
+                }
+            }
+            None => default.to_string(),
+        }
+    }
+
+    fn fmt(&self, key: &str, default: &str, args: &[&str]) -> String {
+        format_lang(&self.get(key, default), args)
+    }
 }
 
 /// Format seconds into `MM:SS` or `HH:MM:SS`.
@@ -62,28 +105,34 @@ pub fn xeno_bar(pct: f64) -> &'static str {
     }
 }
 
-pub fn source_label(kind: StreamKind) -> &'static str {
+pub fn source_label(kind: StreamKind, texts: &PanelTexts) -> String {
     match kind {
-        StreamKind::Audio => "ʏᴏᴜᴛᴜʙᴇ ᴀᴜᴅɪᴏ",
-        StreamKind::Video => "ʏᴏᴜᴛᴜʙᴇ ᴠɪᴅᴇᴏ",
-        StreamKind::LiveRadio => "ʟɪᴠᴇ sᴛʀᴇᴀᴍ",
-        StreamKind::TelegramAudio => "ᴛᴇʟᴇɢʀᴀᴍ ᴀᴜᴅɪᴏ",
-        StreamKind::TelegramVideo => "ᴛᴇʟᴇɢʀᴀᴍ ᴠɪᴅᴇᴏ",
+        StreamKind::Audio => texts.get("panel_source_youtube_audio", "ʏᴏᴜᴛᴜʙᴇ ᴀᴜᴅɪᴏ"),
+        StreamKind::Video => texts.get("panel_source_youtube_video", "ʏᴏᴜᴛᴜʙᴇ ᴠɪᴅᴇᴏ"),
+        StreamKind::LiveRadio => texts.get("panel_source_live_stream", "ʟɪᴠᴇ sᴛʀᴇᴀᴍ"),
+        StreamKind::TelegramAudio => {
+            texts.get("panel_source_telegram_audio", "ᴛᴇʟᴇɢʀᴀᴍ ᴀᴜᴅɪᴏ")
+        }
+        StreamKind::TelegramVideo => {
+            texts.get("panel_source_telegram_video", "ᴛᴇʟᴇɢʀᴀᴍ ᴠɪᴅᴇᴏ")
+        }
     }
 }
 
 /// Build the Up Next block matching `rich_panels.py:_next_html`.
-pub fn next_html(tracks: &[QueuedTrack], autoplay: bool) -> String {
+pub fn next_html(tracks: &[QueuedTrack], autoplay: bool, texts: &PanelTexts) -> String {
     if tracks.len() <= 1 {
         if autoplay {
-            format!(
-                "{} <i>ᴜᴘ ɴᴇxᴛ : ᴀᴜᴛᴏᴘʟᴀʏ ᴡɪʟʟ ᴀᴅᴅ ᴀ sɪᴍɪʟᴀʀ sᴏɴɢ</i>",
-                pe("MUSIC_SINGLE")
+            texts.fmt(
+                "panel_up_next_autoplay",
+                "{0} <i>ᴜᴘ ɴᴇxᴛ : ᴀᴜᴛᴏᴘʟᴀʏ ᴡɪʟʟ ᴀᴅᴅ ᴀ sɪᴍɪʟᴀʀ sᴏɴɢ</i>",
+                &[&pe("MUSIC_SINGLE")],
             )
         } else {
-            format!(
-                "{} <i>ᴜᴘ ɴᴇxᴛ : ǫᴜᴇᴜᴇ ɪs ᴇᴍᴘᴛʏ — ᴜsᴇ /play ᴏʀ ᴛᴜʀɴ ᴏɴ ᴀᴜᴛᴏᴘʟᴀʏ</i>",
-                pe("MUSIC_SINGLE")
+            texts.fmt(
+                "panel_up_next_empty",
+                "{0} <i>ᴜᴘ ɴᴇxᴛ : ǫᴜᴇᴜᴇ ɪs ᴇᴍᴘᴛʏ — ᴜsᴇ /play ᴏʀ ᴛᴜʀɴ ᴏɴ ᴀᴜᴛᴏᴘʟᴀʏ</i>",
+                &[&pe("MUSIC_SINGLE")],
             )
         }
     } else {
@@ -93,17 +142,26 @@ pub fn next_html(tracks: &[QueuedTrack], autoplay: bool) -> String {
             Some(u) if !u.is_empty() => format!("<a href=\"{}\">{safe_title}</a>", escape_html(u)),
             _ => safe_title,
         };
-        format!(
-            "{} <b>ᴜᴘ ɴᴇxᴛ :</b> {link}\n⏱ {}  ·  👤 {}",
-            pe("NEXT_TRACK"),
-            escape_html(&next.duration_label),
-            escape_html(&next.requested_by)
+        texts.fmt(
+            "panel_up_next",
+            "{0} <b>ᴜᴘ ɴᴇxᴛ :</b> {1}\n⏱ {2}  ·  👤 {3}",
+            &[
+                &pe("NEXT_TRACK"),
+                &link,
+                &escape_html(&next.duration_label),
+                &escape_html(&next.requested_by),
+            ],
         )
     }
 }
 
 /// Build the exact Now Playing HTML caption matching `rich_panels.py:_body`.
-pub fn now_playing_body(track: &QueuedTrack, tracks: &[QueuedTrack], autoplay: bool) -> String {
+pub fn now_playing_body(
+    track: &QueuedTrack,
+    tracks: &[QueuedTrack],
+    autoplay: bool,
+    texts: &PanelTexts,
+) -> String {
     let safe_title = escape_html(&track.title);
     let title_link = match track.source_url.as_deref() {
         Some(u) if !u.is_empty() => format!("<a href=\"{}\">{safe_title}</a>", escape_html(u)),
@@ -111,22 +169,28 @@ pub fn now_playing_body(track: &QueuedTrack, tracks: &[QueuedTrack], autoplay: b
     };
     let dur = escape_html(&track.duration_label);
     let user = escape_html(&track.requested_by);
-    let src = source_label(track.kind);
-    let up_next = next_html(tracks, autoplay);
+    let src = source_label(track.kind, texts);
+    let up_next = next_html(tracks, autoplay, texts);
 
     format!(
-        "<blockquote>{eq} <b>sᴛᴀʀᴛᴇᴅ sᴛʀᴇᴀᴍɪɴɢ</b> {notes}\n\n\
-         {note} <b>ᴛɪᴛʟᴇ :</b> {title_link}\n\
-         {clk} <b>ᴅᴜʀᴀᴛɪᴏɴ :</b> {dur} ᴍɪɴᴜᴛᴇs\n\
-         {usr} <b>ʀᴇǫᴜᴇsᴛᴇᴅ ʙʏ :</b> {user}\n\
-         {bolt} <b>sᴏᴜʀᴄᴇ :</b> {src}</blockquote>\n\n\
+        "<blockquote>{eq} <b>{started}</b> {notes}\n\n\
+         {note} <b>{title_lbl}</b> {title_link}\n\
+         {clk} <b>{dur_lbl}</b> {dur} {minutes}\n\
+         {usr} <b>{req_lbl}</b> {user}\n\
+         {bolt} <b>{src_lbl}</b> {src}</blockquote>\n\n\
          {up_next}",
         eq = pe("EQUALIZER"),
+        started = texts.get("panel_started_streaming", "sᴛᴀʀᴛᴇᴅ sᴛʀᴇᴀᴍɪɴɢ"),
         notes = pe("DOUBLE_MUSIC_NOTES"),
         note = pe("MUSIC_NOTE"),
+        title_lbl = texts.get("panel_title_label", "ᴛɪᴛʟᴇ :"),
         clk = pe("CLOCK_DURATION"),
+        dur_lbl = texts.get("panel_duration_label", "ᴅᴜʀᴀᴛɪᴏɴ :"),
+        minutes = texts.get("panel_minutes", "ᴍɪɴᴜᴛᴇs"),
         usr = pe("USER"),
+        req_lbl = texts.get("panel_requested_by_label", "ʀᴇǫᴜᴇsᴛᴇᴅ ʙʏ :"),
         bolt = pe("BOLT_FAST"),
+        src_lbl = texts.get("panel_source_label", "sᴏᴜʀᴄᴇ :"),
     )
 }
 
@@ -139,12 +203,17 @@ pub fn main_rows(
     pct: f64,
     paused: bool,
     autoplay: bool,
+    texts: &PanelTexts,
 ) -> RichKeyboard {
     let bar = xeno_bar(pct);
     let pp_style = if paused { BtnStyle::Success } else { BtnStyle::Primary };
     let pp_emoji = if paused { "PLAY" } else { "PAUSE" };
 
-    let auto_label = if autoplay { "ᴀᴜᴛᴏ : ᴏɴ" } else { "ᴀᴜᴛᴏ : ᴏғғ" };
+    let auto_label = if autoplay {
+        texts.get("panel_btn_auto_on", "ᴀᴜᴛᴏ : ᴏɴ")
+    } else {
+        texts.get("panel_btn_auto_off", "ᴀᴜᴛᴏ : ᴏғғ")
+    };
     let auto_style = if autoplay { Some(BtnStyle::Success) } else { None };
     let auto_emoji = if autoplay { "SPARKLES_AI" } else { "BAN_BLOCK" };
 
@@ -166,7 +235,7 @@ pub fn main_rows(
         // Row 3: Playlist + Autoplay toggle
         vec![
             pbtn(
-                "ᴘʟᴀʏʟɪsᴛ",
+                texts.get("panel_btn_playlist", "ᴘʟᴀʏʟɪsᴛ"),
                 format!("add_playlist {vidid}"),
                 Some(BtnStyle::Success),
                 Some("PLUS"),
@@ -181,43 +250,53 @@ pub fn main_rows(
         // Row 4: Suggest + Menu
         vec![
             pbtn(
-                "sᴜɢɢᴇsᴛ",
+                texts.get("panel_btn_suggest", "sᴜɢɢᴇsᴛ"),
                 format!("GetSuggestions|{chat_id}"),
                 None,
                 Some("SPARKLES_AI"),
             ),
             pbtn(
-                "ᴍᴇɴᴜ",
+                texts.get("panel_btn_menu", "ᴍᴇɴᴜ"),
                 format!("PanelMarkup {vidid}|{chat_id}"),
                 Some(BtnStyle::Primary),
                 Some("SLIDERS_EQ"),
             ),
         ],
         // Row 5: Close
-        vec![pbtn("ᴄʟᴏsᴇ", "close", Some(BtnStyle::Danger), Some("CLOSE"))],
+        vec![pbtn(texts.get("CLOSE_BUTTON", "ᴄʟᴏsᴇ"), "close", Some(BtnStyle::Danger), Some("CLOSE"))],
     ]
 }
 
 /// Build the 3-page Controls Menu keyboard matching `rich_panels.py:menu_pages_rows`.
-pub fn menu_pages_rows(chat_id: i64, vidid: &str, page: u8, paused: bool) -> RichKeyboard {
+pub fn menu_pages_rows(
+    chat_id: i64,
+    vidid: &str,
+    page: u8,
+    paused: bool,
+    texts: &PanelTexts,
+) -> RichKeyboard {
     let p = page % 3;
     match p {
         0 => vec![
             vec![
                 pbtn(
-                    if paused { "ʀᴇsᴜᴍᴇ" } else { "ᴘᴀᴜsᴇ" },
+                    if paused {
+                        texts.get("panel_btn_resume", "ʀᴇsᴜᴍᴇ")
+                    } else {
+                        texts.get("panel_btn_pause", "ᴘᴀᴜsᴇ")
+                    },
                     format!("ADMIN Pp|{chat_id}"),
                     Some(if paused { BtnStyle::Success } else { BtnStyle::Primary }),
                     Some(if paused { "PLAY" } else { "PAUSE" }),
                 ),
                 pbtn(
-                    "sᴋɪᴘ",
+                    texts.get("panel_btn_skip", "sᴋɪᴘ"),
                     format!("ADMIN Skip|{chat_id}"),
                     Some(BtnStyle::Primary),
                     Some("NEXT_TRACK"),
                 ),
                 pbtn(
-                    "sᴛᴏᴘ",
+                    texts.get("panel_btn_stop", "sᴛᴏᴘ"),
                     format!("ADMIN Stop|{chat_id}"),
                     Some(BtnStyle::Danger),
                     Some("STOP"),
@@ -225,13 +304,13 @@ pub fn menu_pages_rows(chat_id: i64, vidid: &str, page: u8, paused: bool) -> Ric
             ],
             vec![
                 pbtn(
-                    "ǫᴜᴇᴜᴇ",
+                    texts.get("panel_btn_queue", "ǫᴜᴇᴜᴇ"),
                     format!("GetQueued g|{vidid}"),
                     Some(BtnStyle::Primary),
                     Some("QUEUE_LIST"),
                 ),
                 pbtn(
-                    "ʟᴏᴏᴘ",
+                    texts.get("panel_btn_loop", "ʟᴏᴏᴘ"),
                     format!("ADMIN Loop|{chat_id}"),
                     Some(BtnStyle::Primary),
                     Some("REPEAT"),
@@ -239,19 +318,19 @@ pub fn menu_pages_rows(chat_id: i64, vidid: &str, page: u8, paused: bool) -> Ric
             ],
             vec![
                 pbtn(
-                    "ᴘʀᴇᴠ",
+                    texts.get("panel_btn_prev", "ᴘʀᴇᴠ"),
                     format!("Pages Back|0|{vidid}|{chat_id}"),
                     None,
                     Some("BACK_ARROW"),
                 ),
                 pbtn(
-                    "ʙᴀᴄᴋ",
+                    texts.get("BACK_BUTTON", "ʙᴀᴄᴋ"),
                     format!("MainMarkup {vidid}|{chat_id}"),
                     Some(BtnStyle::Primary),
                     Some("HOME"),
                 ),
                 pbtn(
-                    "ɴᴇxᴛ",
+                    texts.get("panel_btn_next", "ɴᴇxᴛ"),
                     format!("Pages Forw|0|{vidid}|{chat_id}"),
                     None,
                     Some("FORWARD_ARROW"),
@@ -261,13 +340,13 @@ pub fn menu_pages_rows(chat_id: i64, vidid: &str, page: u8, paused: bool) -> Ric
         1 => vec![
             vec![
                 pbtn(
-                    "ᴍᴜᴛᴇ",
+                    texts.get("panel_btn_mute", "ᴍᴜᴛᴇ"),
                     format!("ADMIN Mute|{chat_id}"),
                     Some(BtnStyle::Danger),
                     Some("VOLUME_MUTE"),
                 ),
                 pbtn(
-                    "ᴜɴᴍᴜᴛᴇ",
+                    texts.get("panel_btn_unmute", "ᴜɴᴍᴜᴛᴇ"),
                     format!("ADMIN Unmute|{chat_id}"),
                     Some(BtnStyle::Success),
                     Some("VOLUME_UP"),
@@ -275,13 +354,13 @@ pub fn menu_pages_rows(chat_id: i64, vidid: &str, page: u8, paused: bool) -> Ric
             ],
             vec![
                 pbtn(
-                    "sʜᴜғғʟᴇ",
+                    texts.get("panel_btn_shuffle", "sʜᴜғғʟᴇ"),
                     format!("ADMIN Shuffle|{chat_id}"),
                     Some(BtnStyle::Primary),
                     Some("SHUFFLE"),
                 ),
                 pbtn(
-                    "ᴠᴏᴛᴇ-sᴋɪᴘ",
+                    texts.get("panel_btn_vote_skip", "ᴠᴏᴛᴇ-sᴋɪᴘ"),
                     format!("VSkip|{chat_id}"),
                     Some(BtnStyle::Primary),
                     Some("USERS_GROUP"),
@@ -289,19 +368,19 @@ pub fn menu_pages_rows(chat_id: i64, vidid: &str, page: u8, paused: bool) -> Ric
             ],
             vec![
                 pbtn(
-                    "ᴘʀᴇᴠ",
+                    texts.get("panel_btn_prev", "ᴘʀᴇᴠ"),
                     format!("Pages Back|1|{vidid}|{chat_id}"),
                     None,
                     Some("BACK_ARROW"),
                 ),
                 pbtn(
-                    "ʙᴀᴄᴋ",
+                    texts.get("BACK_BUTTON", "ʙᴀᴄᴋ"),
                     format!("MainMarkup {vidid}|{chat_id}"),
                     Some(BtnStyle::Primary),
                     Some("HOME"),
                 ),
                 pbtn(
-                    "ɴᴇxᴛ",
+                    texts.get("panel_btn_next", "ɴᴇxᴛ"),
                     format!("Pages Forw|1|{vidid}|{chat_id}"),
                     None,
                     Some("FORWARD_ARROW"),
@@ -339,19 +418,19 @@ pub fn menu_pages_rows(chat_id: i64, vidid: &str, page: u8, paused: bool) -> Ric
             ],
             vec![
                 pbtn(
-                    "ᴘʀᴇᴠ",
+                    texts.get("panel_btn_prev", "ᴘʀᴇᴠ"),
                     format!("Pages Back|2|{vidid}|{chat_id}"),
                     None,
                     Some("BACK_ARROW"),
                 ),
                 pbtn(
-                    "ʙᴀᴄᴋ",
+                    texts.get("BACK_BUTTON", "ʙᴀᴄᴋ"),
                     format!("MainMarkup {vidid}|{chat_id}"),
                     Some(BtnStyle::Primary),
                     Some("HOME"),
                 ),
                 pbtn(
-                    "ɴᴇxᴛ",
+                    texts.get("panel_btn_next", "ɴᴇxᴛ"),
                     format!("Pages Forw|2|{vidid}|{chat_id}"),
                     None,
                     Some("FORWARD_ARROW"),
@@ -364,6 +443,25 @@ pub fn menu_pages_rows(chat_id: i64, vidid: &str, page: u8, paused: bool) -> Ric
 impl PanelManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Wire localization (main): panel texts then follow each chat's
+    /// `db.get_lang(chat_id)` language instead of English defaults.
+    pub fn with_i18n(mut self, i18n: Arc<I18n>, db: Database) -> Self {
+        self.i18n = Some(i18n);
+        self.db = Some(db);
+        self
+    }
+
+    async fn texts_for(&self, chat_id: i64) -> PanelTexts {
+        let lang = match &self.db {
+            Some(db) => db.get_lang(chat_id).await,
+            None => "en".to_string(),
+        };
+        PanelTexts {
+            i18n: self.i18n.clone(),
+            lang,
+        }
     }
 
     /// Generate thumbnail, send Now Playing photo card, replace any old panel, and track it.
@@ -380,8 +478,9 @@ impl PanelManager {
             let _ = tg.delete_message(chat_id, old.message_id).await;
         }
 
+        let texts = self.texts_for(chat_id).await;
         let tracks = queue.list(chat_id);
-        let caption = now_playing_body(track, &tracks, autoplay);
+        let caption = now_playing_body(track, &tracks, autoplay, &texts);
         let played = fmt_secs(track.position_secs);
         let pct = if track.duration_secs > 0 {
             (track.position_secs as f64 / track.duration_secs as f64) * 100.0
@@ -396,6 +495,7 @@ impl PanelManager {
             pct,
             queue.is_paused(chat_id),
             autoplay,
+            &texts,
         );
 
         let card_path = build_now_playing_card(
@@ -456,10 +556,11 @@ impl PanelManager {
         let Some(track) = queue.current(chat_id) else {
             return;
         };
+        let texts = self.texts_for(chat_id).await;
         let tracks = queue.list(chat_id);
         let paused = queue.is_paused(chat_id);
         let kb = match panel.menu_page {
-            Some(page) => menu_pages_rows(chat_id, &track.id, page, paused),
+            Some(page) => menu_pages_rows(chat_id, &track.id, page, paused, &texts),
             None => {
                 let played = fmt_secs(track.position_secs);
                 let pct = if track.duration_secs > 0 {
@@ -475,10 +576,11 @@ impl PanelManager {
                     pct,
                     paused,
                     autoplay,
+                    &texts,
                 )
             }
         };
-        let caption = now_playing_body(&track, &tracks, autoplay);
+        let caption = now_playing_body(&track, &tracks, autoplay, &texts);
         let _ = tg
             .edit_message(
                 chat_id,
@@ -505,7 +607,8 @@ impl PanelManager {
             entry.menu_page = Some(p);
         }
         let paused = queue.is_paused(chat_id);
-        let kb = menu_pages_rows(chat_id, vidid, p, paused);
+        let texts = self.texts_for(chat_id).await;
+        let kb = menu_pages_rows(chat_id, vidid, p, paused, &texts);
         let _ = tg.edit_reply_markup(chat_id, message_id, &kb).await;
     }
 
@@ -533,7 +636,8 @@ impl PanelManager {
         } else {
             ("00:00".to_string(), "00:00".to_string(), 0.0)
         };
-        let kb = main_rows(chat_id, vidid, &played, &dur, pct, paused, autoplay);
+        let texts = self.texts_for(chat_id).await;
+        let kb = main_rows(chat_id, vidid, &played, &dur, pct, paused, autoplay, &texts);
         let _ = tg.edit_reply_markup(chat_id, message_id, &kb).await;
     }
 
@@ -568,6 +672,7 @@ impl PanelManager {
                     } else {
                         0.0
                     };
+                    let texts = self.texts_for(panel.chat_id).await;
                     let kb = main_rows(
                         panel.chat_id,
                         &track.id,
@@ -576,6 +681,7 @@ impl PanelManager {
                         pct,
                         false,
                         autoplay_fn(panel.chat_id),
+                        &texts,
                     );
                     if let Err(e) = tg.edit_reply_markup(panel.chat_id, panel.message_id, &kb).await {
                         debug!("live ticker edit skipped for {}: {e}", panel.chat_id);
@@ -593,7 +699,8 @@ mod tests {
 
     #[test]
     fn builds_exact_5_row_main_panel_and_3_page_menu() {
-        let rows = main_rows(-1001, "vid123", "01:10", "04:28", 26.0, false, true);
+        let texts = PanelTexts::english();
+        let rows = main_rows(-1001, "vid123", "01:10", "04:28", 26.0, false, true, &texts);
         assert_eq!(rows.len(), 5);
         assert_eq!(rows[0][0].text, "01:10 ——◉——————— 04:28");
         assert_eq!(rows[0][0].callback_data.as_deref(), Some("GetTimer"));
@@ -606,13 +713,13 @@ mod tests {
         assert_eq!(rows[3][1].text, "ᴍᴇɴᴜ");
         assert_eq!(rows[4][0].text, "ᴄʟᴏsᴇ");
 
-        let p0 = menu_pages_rows(-1001, "vid123", 0, false);
+        let p0 = menu_pages_rows(-1001, "vid123", 0, false, &texts);
         assert_eq!(p0.len(), 3);
         assert_eq!(p0[0][0].text, "ᴘᴀᴜsᴇ");
         assert_eq!(p0[1][0].callback_data.as_deref(), Some("GetQueued g|vid123"));
-        let p1 = menu_pages_rows(-1001, "vid123", 1, false);
+        let p1 = menu_pages_rows(-1001, "vid123", 1, false, &texts);
         assert_eq!(p1[1][1].callback_data.as_deref(), Some("VSkip|-1001"));
-        let p2 = menu_pages_rows(-1001, "vid123", 2, false);
+        let p2 = menu_pages_rows(-1001, "vid123", 2, false, &texts);
         assert_eq!(p2[0][0].text, "-10s");
         assert_eq!(p2[1][1].text, "+30s");
     }
@@ -620,9 +727,10 @@ mod tests {
     #[test]
     fn next_html_respects_autoplay_state() {
         // Autoplay ON + empty queue must not say "turn on autoplay".
-        let on = next_html(&[], true);
+        let texts = PanelTexts::english();
+        let on = next_html(&[], true, &texts);
         assert!(on.contains("ᴀᴜᴛᴏᴘʟᴀʏ ᴡɪʟʟ ᴀᴅᴅ"), "{on}");
-        let off = next_html(&[], false);
+        let off = next_html(&[], false, &texts);
         assert!(off.contains("ᴛᴜʀɴ ᴏɴ ᴀᴜᴛᴏᴘʟᴀʏ"), "{off}");
     }
 }

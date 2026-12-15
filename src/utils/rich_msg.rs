@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
-use tracing::debug;
+use tracing::{debug, warn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -145,24 +145,142 @@ pub fn rich_md(input: &str) -> String {
     s.into_owned()
 }
 
-/// Direct Telegram Bot API 9.4+ client preserving `style` and `icon_custom_emoji_id`.
-/// Truncate to Telegram limits without leaving a half-open HTML tag.
+/// Truncate HTML to `limit` chars without breaking tags or entities:
+/// open tags are closed in reverse order and room is reserved for the
+/// closing tags plus the ellipsis, so the result is always valid HTML
+/// within the limit (Telegram caption limit is 1024).
 pub fn truncate_html(html: &str, limit: usize) -> String {
     if html.chars().count() <= limit {
         return html.to_string();
     }
-    let mut out: String = html.chars().take(limit.saturating_sub(1)).collect();
-    if let (Some(lt), Some(gt)) = (out.rfind('<'), out.rfind('>')) {
-        if lt > gt {
-            out.truncate(lt);
+    if limit == 0 {
+        return String::new();
+    }
+    // Tokenize into tags / entities / single chars.
+    let chars: Vec<char> = html.chars().collect();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '<' {
+            // Scan to '>' respecting quoted attribute values.
+            let mut j = i + 1;
+            let mut quote: Option<char> = None;
+            while j < chars.len() {
+                match quote {
+                    Some(q) if chars[j] == q => quote = None,
+                    Some(_) => {}
+                    None if chars[j] == '"' || chars[j] == '\'' => quote = Some(chars[j]),
+                    None if chars[j] == '>' => break,
+                    None => {}
+                }
+                j += 1;
+            }
+            if j < chars.len() {
+                tokens.push(chars[i..=j].iter().collect());
+                i = j + 1;
+                continue;
+            }
+            tokens.push(chars[i].to_string());
+            i += 1;
+        } else if chars[i] == '&' {
+            // Entity: &name; / &#123; / &#x1F600; (bounded scan).
+            let mut j = i + 1;
+            while j < chars.len() && j - i <= 10 && (chars[j].is_ascii_alphanumeric() || chars[j] == '#') {
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == ';' && j > i + 1 {
+                tokens.push(chars[i..=j].iter().collect());
+                i = j + 1;
+            } else {
+                tokens.push(chars[i].to_string());
+                i += 1;
+            }
+        } else {
+            tokens.push(chars[i].to_string());
+            i += 1;
         }
-    } else if out.contains('<') && !out.contains('>') {
-        if let Some(lt) = out.rfind('<') {
-            out.truncate(lt);
+    }
+
+    fn tag_name(tok: &str) -> Option<(bool, String, bool)> {
+        // (is_closing, lowercase name, self_closing)
+        let inner = tok.strip_prefix('<')?.strip_suffix('>')?;
+        let inner = inner.trim();
+        if inner.starts_with('!') || inner.starts_with('?') {
+            return None;
+        }
+        let (closing, rest) = match inner.strip_prefix('/') {
+            Some(r) => (true, r.trim_start()),
+            None => (false, inner),
+        };
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if name.is_empty() {
+            return None;
+        }
+        Some((closing, name, inner.ends_with('/')))
+    }
+    const VOID_TAGS: &[&str] = &["br", "hr", "img", "input", "meta", "link"];
+
+    let mut out = String::new();
+    let mut out_len = 0usize;
+    let mut stack: Vec<String> = Vec::new();
+    let closing_len = |stack: &[String]| -> usize {
+        stack.iter().map(|n| n.chars().count() + 3).sum()
+    };
+    for tok in &tokens {
+        let tok_len = tok.chars().count();
+        match tag_name(tok) {
+            Some((true, name, _)) => {
+                // Closing tag: only keep if it closes something open.
+                if let Some(pos) = stack.iter().rposition(|n| n == &name) {
+                    // Reserve: ellipsis + closers for tags below this one.
+                    let reserve = 1 + closing_len(&stack[..pos]);
+                    if out_len + tok_len + reserve > limit {
+                        break;
+                    }
+                    out.push_str(tok);
+                    out_len += tok_len;
+                    stack.truncate(pos);
+                }
+                // Unmatched closer: drop it (would be invalid HTML).
+            }
+            Some((false, name, self_closing)) => {
+                let opens = !self_closing && !VOID_TAGS.contains(&name.as_str());
+                let reserve = 1 + closing_len(&stack) + if opens { name.chars().count() + 3 } else { 0 };
+                if out_len + tok_len + reserve > limit {
+                    break;
+                }
+                out.push_str(tok);
+                out_len += tok_len;
+                if opens {
+                    stack.push(name);
+                }
+            }
+            None => {
+                let reserve = 1 + closing_len(&stack);
+                if out_len + tok_len + reserve > limit {
+                    break;
+                }
+                out.push_str(tok);
+                out_len += tok_len;
+            }
         }
     }
     out.push('…');
+    for name in stack.iter().rev() {
+        out.push_str(&format!("</{name}>"));
+    }
     out
+}
+
+/// Host part of a URL for logging (never logs path/query, which may
+/// carry signed tokens).
+fn url_host(url: &str) -> &str {
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    rest.split(['/', '?', '#']).next().unwrap_or("")
 }
 
 #[derive(Clone)]
@@ -171,6 +289,8 @@ pub struct TgRichClient {
     api_base: String,
     file_base: String,
     msg_is_photo: Arc<DashMap<(i64, i32), bool>>,
+    /// photo URL -> Telegram file_id, so repeat sends skip the host.
+    photo_file_ids: Arc<DashMap<String, String>>,
 }
 
 impl TgRichClient {
@@ -186,6 +306,7 @@ impl TgRichClient {
             api_base,
             file_base,
             msg_is_photo: Arc::new(DashMap::new()),
+            photo_file_ids: Arc::new(DashMap::new()),
         }
     }
 
@@ -246,17 +367,18 @@ impl TgRichClient {
         Ok(msg_id)
     }
 
-    pub async fn send_photo_url(
+    /// sendPhoto with `photo` = URL or file_id. Returns (message_id, file_id).
+    async fn send_photo_value(
         &self,
         chat_id: i64,
-        photo_url: &str,
+        photo: &str,
         caption_html: &str,
         keyboard: Option<&RichKeyboard>,
         reply_to_message_id: Option<i32>,
-    ) -> Result<i32> {
+    ) -> Result<(i32, Option<String>)> {
         let mut payload = json!({
             "chat_id": chat_id,
-            "photo": photo_url,
+            "photo": photo,
             "caption": truncate_html(caption_html, 1024),
             "parse_mode": "HTML",
         });
@@ -267,14 +389,187 @@ impl TgRichClient {
             payload["reply_to_message_id"] = json!(reply_id);
         }
         let res = self.post_json("sendPhoto", &payload).await?;
-        let msg_id = res
-            .get("message_id")
-            .and_then(Value::as_i64)
-            .unwrap_or(0) as i32;
+        Ok(self.photo_result(chat_id, &res))
+    }
+
+    fn photo_result(&self, chat_id: i64, res: &Value) -> (i32, Option<String>) {
+        let msg_id = res.get("message_id").and_then(Value::as_i64).unwrap_or(0) as i32;
         if msg_id > 0 {
             self.track_photo(chat_id, msg_id, true);
         }
-        Ok(msg_id)
+        let file_id = res
+            .get("photo")
+            .and_then(Value::as_array)
+            .and_then(|sizes| sizes.last())
+            .and_then(|p| p.get("file_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        (msg_id, file_id)
+    }
+
+    pub async fn send_photo_url(
+        &self,
+        chat_id: i64,
+        photo_url: &str,
+        caption_html: &str,
+        keyboard: Option<&RichKeyboard>,
+        reply_to_message_id: Option<i32>,
+    ) -> Result<i32> {
+        Ok(self
+            .send_photo_value(chat_id, photo_url, caption_html, keyboard, reply_to_message_id)
+            .await?
+            .0)
+    }
+
+    /// Send a photo by URL with a file_id cache and full retry chain:
+    /// cached file_id -> URL (Telegram fetches) -> download + multipart
+    /// upload. Every failure is warn!-logged (host only, no query/token).
+    /// Caller falls back to a text message on Err.
+    pub async fn send_photo_cached(
+        &self,
+        chat_id: i64,
+        photo_url: &str,
+        caption_html: &str,
+        keyboard: Option<&RichKeyboard>,
+        reply_to_message_id: Option<i32>,
+    ) -> Result<i32> {
+        let host = url_host(photo_url).to_string();
+        if photo_url.trim().is_empty() {
+            return Err(anyhow!("send_photo_cached: empty photo URL"));
+        }
+        // 1) Cached file_id (host-independent).
+        if let Some(fid) = self.photo_file_ids.get(photo_url).map(|v| v.clone()) {
+            match self
+                .send_photo_value(chat_id, &fid, caption_html, keyboard, reply_to_message_id)
+                .await
+            {
+                Ok((msg_id, _)) => return Ok(msg_id),
+                Err(e) => {
+                    warn!("send_photo_cached: cached file_id failed (host={host}): {e}");
+                    self.photo_file_ids.remove(photo_url);
+                }
+            }
+        }
+        // 2) URL — Telegram fetches it; cache the returned file_id.
+        let url_err = match self
+            .send_photo_value(chat_id, photo_url, caption_html, keyboard, reply_to_message_id)
+            .await
+        {
+            Ok((msg_id, file_id)) => {
+                if let Some(fid) = file_id {
+                    self.photo_file_ids.insert(photo_url.to_string(), fid);
+                }
+                return Ok(msg_id);
+            }
+            Err(e) => {
+                warn!("send_photo_cached: URL send failed (host={host}): {e}");
+                e
+            }
+        };
+        // 3) Download ourselves and upload multipart (host may block
+        //    Telegram's fetcher but allow us, or vice versa).
+        match self.download_photo(photo_url).await {
+            Ok((bytes, filename, mime)) => {
+                match self
+                    .send_photo_bytes(chat_id, bytes, &filename, &mime, caption_html, keyboard, reply_to_message_id)
+                    .await
+                {
+                    Ok((msg_id, file_id)) => {
+                        if let Some(fid) = file_id {
+                            self.photo_file_ids.insert(photo_url.to_string(), fid);
+                        }
+                        Ok(msg_id)
+                    }
+                    Err(e) => {
+                        warn!("send_photo_cached: multipart upload failed (host={host}): {e}");
+                        Err(e)
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("send_photo_cached: photo download failed (host={host}): {e}");
+                Err(url_err)
+            }
+        }
+    }
+
+    async fn download_photo(&self, photo_url: &str) -> Result<(Vec<u8>, String, String)> {
+        let resp = self
+            .http
+            .get(photo_url)
+            .send()
+            .await
+            .map_err(|e| anyhow!("photo download failed: {}", e.without_url()))?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("photo download HTTP {}", resp.status().as_u16()));
+        }
+        let mime = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| anyhow!("photo download failed: {}", e.without_url()))?;
+        if bytes.len() < 256 {
+            return Err(anyhow!("photo download too small ({} bytes)", bytes.len()));
+        }
+        if bytes.len() > 10 * 1024 * 1024 {
+            return Err(anyhow!("photo download too large ({} bytes)", bytes.len()));
+        }
+        let (ext, mime) = match mime.as_str() {
+            "image/png" => ("png", "image/png"),
+            "image/webp" => ("webp", "image/webp"),
+            "image/gif" => ("gif", "image/gif"),
+            _ => ("jpg", "image/jpeg"),
+        };
+        Ok((bytes.to_vec(), format!("photo.{ext}"), mime.to_string()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_photo_bytes(
+        &self,
+        chat_id: i64,
+        bytes: Vec<u8>,
+        filename: &str,
+        mime: &str,
+        caption_html: &str,
+        keyboard: Option<&RichKeyboard>,
+        reply_to_message_id: Option<i32>,
+    ) -> Result<(i32, Option<String>)> {
+        let part = multipart::Part::bytes(bytes)
+            .file_name(filename.to_string())
+            .mime_str(mime)?;
+        let mut form = multipart::Form::new()
+            .text("chat_id", chat_id.to_string())
+            .text("caption", truncate_html(caption_html, 1024))
+            .text("parse_mode", "HTML")
+            .part("photo", part);
+        if let Some(kb) = keyboard {
+            form = form.text("reply_markup", keyboard_to_json(kb).to_string());
+        }
+        if let Some(reply_id) = reply_to_message_id {
+            form = form.text("reply_to_message_id", reply_id.to_string());
+        }
+        let url = format!("{}/sendPhoto", self.api_base);
+        let resp = self.http.post(&url).multipart(form).send().await.map_err(|e| anyhow!("telegram request failed: {}", e.without_url()))?;
+        let val: Value = resp.json().await.map_err(|e| anyhow!("telegram response parse failed: {}", e.without_url()))?;
+        if val.get("ok").and_then(Value::as_bool) == Some(true) {
+            let res = val.get("result").cloned().unwrap_or(Value::Null);
+            Ok(self.photo_result(chat_id, &res))
+        } else {
+            let desc = val
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("sendPhoto multipart failed");
+            Err(anyhow!("Telegram API sendPhoto failed: {desc}"))
+        }
     }
 
     pub async fn send_photo_file(
@@ -291,42 +586,10 @@ impl TgRichClient {
             .and_then(|n| n.to_str())
             .unwrap_or("card.png")
             .to_string();
-
-        let part = multipart::Part::bytes(bytes)
-            .file_name(filename)
-            .mime_str("image/png")?;
-        let mut form = multipart::Form::new()
-            .text("chat_id", chat_id.to_string())
-            .text("caption", truncate_html(caption_html, 1024))
-            .text("parse_mode", "HTML")
-            .part("photo", part);
-
-        if let Some(kb) = keyboard {
-            form = form.text("reply_markup", keyboard_to_json(kb).to_string());
-        }
-        if let Some(reply_id) = reply_to_message_id {
-            form = form.text("reply_to_message_id", reply_id.to_string());
-        }
-
-        let url = format!("{}/sendPhoto", self.api_base);
-        let resp = self.http.post(&url).multipart(form).send().await.map_err(|e| anyhow!("telegram request failed: {}", e.without_url()))?;
-        let val: Value = resp.json().await.map_err(|e| anyhow!("telegram response parse failed: {}", e.without_url()))?;
-        if val.get("ok").and_then(Value::as_bool) == Some(true) {
-            let msg_id = val
-                .pointer("/result/message_id")
-                .and_then(Value::as_i64)
-                .unwrap_or(0) as i32;
-            if msg_id > 0 {
-                self.track_photo(chat_id, msg_id, true);
-            }
-            Ok(msg_id)
-        } else {
-            let desc = val
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or("sendPhoto multipart failed");
-            Err(anyhow!("Telegram API sendPhoto failed: {desc}"))
-        }
+        Ok(self
+            .send_photo_bytes(chat_id, bytes, &filename, "image/png", caption_html, keyboard, reply_to_message_id)
+            .await?
+            .0)
     }
 
     /// Edit either a photo caption or a text message, automatically falling back
@@ -396,9 +659,13 @@ impl TgRichClient {
                             Ok(())
                         }
                         Err(e2) if e2.to_string().contains("message is not modified") => Ok(()),
-                        Err(e2) => Err(e2),
+                        Err(e2) => {
+                            warn!("edit_message alt {alt_method} failed chat={chat_id} msg={message_id}: {e2}");
+                            Err(e2)
+                        }
                     }
                 } else {
+                    warn!("edit_message {primary_method} failed chat={chat_id} msg={message_id}: {e}");
                     Err(e)
                 }
             }
@@ -510,6 +777,25 @@ mod tests {
         assert_eq!(row1["text"], "ᴄʟᴏsᴇ");
         assert_eq!(row1["style"], "danger");
         assert_eq!(row1["icon_custom_emoji_id"], "6066466053754463286");
+    }
+
+    #[test]
+    fn truncate_html_closes_tags_and_keeps_entities() {
+        let html = format!("<blockquote><b>{}</b> &amp; more</blockquote>", "x".repeat(2000));
+        let out = truncate_html(&html, 1024);
+        assert!(out.chars().count() <= 1024, "len {}", out.chars().count());
+        assert!(out.ends_with("</b></blockquote>"), "{out}");
+        // Entity at the cut boundary is never split.
+        let html2 = format!("{}&amp;tail", "y".repeat(1020));
+        let out2 = truncate_html(&html2, 1024);
+        assert!(out2.chars().count() <= 1024);
+        assert!(!out2.contains("&am…") && !out2.contains("&…"), "{out2}");
+        // Short input untouched; tg-emoji tags close too.
+        assert_eq!(truncate_html("<b>hi</b>", 1024), "<b>hi</b>");
+        let html3 = format!("<tg-emoji emoji-id=\"123\">🎵</tg-emoji>{}", "z".repeat(2000));
+        let out3 = truncate_html(&html3, 100);
+        assert!(out3.chars().count() <= 100);
+        assert!(out3.contains("</tg-emoji>") || !out3.contains("<tg-emoji"), "{out3}");
     }
 
     #[test]

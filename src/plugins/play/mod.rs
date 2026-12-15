@@ -13,6 +13,14 @@ use teloxide::net::Download;
 use teloxide::types::{ChatId, ChatMemberStatus, FileId, UserId};
 use tracing::warn;
 
+fn t(state: &AppState, lang: &str, key: &str) -> String {
+    state.i18n.get(lang, key)
+}
+
+fn tf(state: &AppState, lang: &str, key: &str, args: &[&str]) -> String {
+    format_lang(&state.i18n.get(lang, key), args)
+}
+
 /// Make sure the assigned assistant is actually a member of the target
 /// group/channel. This was missing entirely: for any group the assistant
 /// had not manually joined, the voice-chat join always failed.
@@ -43,14 +51,11 @@ pub async fn ensure_assistant_in_group(
         }
     }
     // Assistant is not in the group: export an invite link and join with it.
+    let lang = state.db.get_lang(target_chat).await;
     let invite = bot
         .export_chat_invite_link(ChatId(target_chat))
         .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "assistant is not in this group and I could not create an invite link ({e}).                  Make the bot an admin with 'Invite users' permission, or add the assistant manually"
-            )
-        })?;
+        .map_err(|e| anyhow::anyhow!(tf(state, &lang, "assistant_invite_failed", &[&e.to_string()])))?;
     state
         .assistants
         .join_group_via_invite(assistant_index, &invite)
@@ -65,12 +70,11 @@ pub async fn start_playback(
     target_chat: i64,
     track: &QueuedTrack,
 ) -> anyhow::Result<()> {
+    let lang = state.db.get_lang(target_chat).await;
     let mut last_err: Option<anyhow::Error> = None;
     for attempt in 0..2 {
         let Some(assistant) = state.assistants.assign_for_chat(target_chat) else {
-            return Err(anyhow::anyhow!(
-                "no healthy assistant available — STRING_SESSIONS may be missing/revoked, check bot logs"
-            ));
+            return Err(anyhow::anyhow!(t(state, &lang, "no_healthy_assistant")));
         };
         let idx = assistant.index;
         let result = async {
@@ -102,7 +106,7 @@ pub async fn start_playback(
             }
         }
     }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("playback failed")))
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!(t(state, &lang, "playback_failed"))))
 }
 
 /// Reply-to-audio/video: download the replied Telegram media to downloads/
@@ -114,11 +118,12 @@ async fn download_replied_media(
     want_video: bool,
 ) -> Option<anyhow::Result<crate::platforms::TrackMetadata>> {
     let reply = msg.reply_to_message()?;
+    let lang = state.db.get_lang(msg.chat.id.0).await;
     let (file_id, title, duration, is_video, size): (FileId, String, u64, bool, u64) =
         if let Some(a) = reply.audio() {
             (
                 a.file.id.clone(),
-                a.title.clone().unwrap_or_else(|| "Telegram Audio".into()),
+                a.title.clone().unwrap_or_else(|| t(state, &lang, "telegram_audio_title")),
                 a.duration.seconds() as u64,
                 false,
                 a.file.size as u64,
@@ -126,7 +131,7 @@ async fn download_replied_media(
         } else if let Some(v) = reply.video() {
             (
                 v.file.id.clone(),
-                v.file_name.clone().unwrap_or_else(|| "Telegram Video".into()),
+                v.file_name.clone().unwrap_or_else(|| t(state, &lang, "telegram_video_title")),
                 v.duration.seconds() as u64,
                 true,
                 v.file.size as u64,
@@ -134,7 +139,7 @@ async fn download_replied_media(
         } else if let Some(v) = reply.voice() {
             (
                 v.file.id.clone(),
-                "Voice Message".into(),
+                t(state, &lang, "voice_message_title"),
                 v.duration.seconds() as u64,
                 false,
                 v.file.size as u64,
@@ -142,7 +147,7 @@ async fn download_replied_media(
         } else if let Some(v) = reply.video_note() {
             (
                 v.file.id.clone(),
-                "Video Note".into(),
+                t(state, &lang, "video_note_title"),
                 v.duration.seconds() as u64,
                 true,
                 v.file.size as u64,
@@ -154,7 +159,7 @@ async fn download_replied_media(
             }
             (
                 d.file.id.clone(),
-                d.file_name.clone().unwrap_or_else(|| "Telegram Media".into()),
+                d.file_name.clone().unwrap_or_else(|| t(state, &lang, "telegram_media_title")),
                 0,
                 mime.starts_with("video/"),
                 d.file.size as u64,
@@ -169,9 +174,7 @@ async fn download_replied_media(
         state.config.tg_audio_filesize_limit
     };
     if size > limit.min(20 * 1024 * 1024) {
-        return Some(Err(anyhow::anyhow!(
-            "file too large for Bot API download (max 20MB) — send a smaller file or a song name"
-        )));
+        return Some(Err(anyhow::anyhow!(t(state, &lang, "tg_file_too_large"))));
     }
     Some(
         async {
@@ -231,7 +234,7 @@ pub async fn handle_play_command(
             .tg_rich
             .send_message(
                 chat_id,
-                "🎵 <b>Use /play in a group</b> where a voice chat can be started, then add me + the assistant there.",
+                &t(state, &lang, "play_group_only"),
                 None,
                 Some(msg.id.0),
                 true,
@@ -248,7 +251,7 @@ pub async fn handle_play_command(
     {
         let _ = state
             .tg_rich
-            .send_message(chat_id, "🚫 Only admins / auth users can force-play.", None, Some(msg.id.0), true)
+            .send_message(chat_id, &t(state, &lang, "force_play_admin_only"), None, Some(msg.id.0), true)
             .await;
         return Ok(());
     }
@@ -259,7 +262,7 @@ pub async fn handle_play_command(
     {
         let _ = state
             .tg_rich
-            .send_message(chat_id, "🚫 Play is set to <b>Admins only</b> in this chat (see /playmode).", None, Some(msg.id.0), true)
+            .send_message(chat_id, &t(state, &lang, "play_admins_only"), None, Some(msg.id.0), true)
             .await;
         return Ok(());
     }
@@ -273,7 +276,7 @@ pub async fn handle_play_command(
     if video && !video_mode_allowed(state, target_chat) {
         let _ = state
             .tg_rich
-            .send_message(chat_id, "🚫 <b>Video mode is disabled</b> by sudo (<code>/videomode</code>). Use <code>/play</code> for audio.", None, Some(msg.id.0), true)
+            .send_message(chat_id, &t(state, &lang, "videomode_disabled_play"), None, Some(msg.id.0), true)
             .await;
         return Ok(());
     }
@@ -316,19 +319,19 @@ pub async fn handle_play_command(
     let resolved = if query.is_empty() && has_reply_media {
         match download_replied_media(bot, msg, state, video).await {
             Some(res) => res,
-            None => Err(anyhow::anyhow!("replied message has no playable audio/video")),
+            None => Err(anyhow::anyhow!(t(state, &lang, "replied_no_media"))),
         }
     } else if is_live {
         if !(query.starts_with("http://") || query.starts_with("https://")) {
             let _ = state
                 .tg_rich
-                .send_message(chat_id, "🚫 Usage: <code>/stream &lt;direct audio/video URL&gt;</code>", None, Some(msg.id.0), true)
+                .send_message(chat_id, &t(state, &lang, "stream_usage"), None, Some(msg.id.0), true)
                 .await;
             return Ok(());
         }
         Ok(crate::platforms::TrackMetadata {
             id: format!("live_{}", rand::random::<u32>()),
-            title: "Live Stream".into(),
+            title: t(state, &lang, "live_stream_title"),
             duration_secs: 0,
             duration_label: "LIVE".into(),
             stream_url: Some(query.to_string()),
@@ -381,10 +384,7 @@ pub async fn handle_play_command(
     }
     if !is_live && meta.stream_url.as_deref().map(|u| u.trim().is_empty()).unwrap_or(true) {
         // Never queue a webpage URL as if it were a stream.
-        let text = format!(
-            "{} <b>Could not get a direct stream</b> for this track. Try another song/link.",
-            pe("WARNING")
-        );
+        let text = tf(state, &lang, "no_direct_stream", &[&pe("WARNING")]);
         if let Some(mid) = status_msg_id {
             let _ = state.tg_rich.edit_message(chat_id, mid, &text, None, Some(false)).await;
         } else {
@@ -397,9 +397,11 @@ pub async fn handle_play_command(
     if video && !is_live {
         let limit_min = video_limit_minutes(state, target_chat);
         if limit_min > 0 && meta.duration_secs > (limit_min as u64) * 60 {
-            let text = format!(
-                "🚫 This video is <b>{} min</b> — over the video limit of <b>{limit_min} min</b> (<code>/set_video_limit</code>).",
-                meta.duration_secs / 60
+            let text = tf(
+                state,
+                &lang,
+                "video_over_limit",
+                &[&(meta.duration_secs / 60).to_string(), &limit_min.to_string()],
             );
             if let Some(mid) = status_msg_id {
                 let _ = state.tg_rich.edit_message(chat_id, mid, &text, None, Some(false)).await;
@@ -508,7 +510,7 @@ pub async fn handle_play_command(
                         .tg_rich
                         .send_message(
                             chat_id,
-                            &format!("{} Added to queue at <b>#{position}</b>: {}", pe("CHECK_CIRCLE"), escape_html(&track.title)),
+                            &tf(state, &lang, "added_to_queue", &[&pe("CHECK_CIRCLE"), &position.to_string(), &escape_html(&track.title)]),
                             None,
                             Some(msg.id.0),
                             true,
@@ -520,10 +522,11 @@ pub async fn handle_play_command(
                 // Roll back so the failed track does not poison the queue.
                 state.queue.remove_track(target_chat, &head.id);
                 warn!("playback start failed in {target_chat}: {e}");
-                let text = format!(
-                    "{} <b>Assistant could not join the voice chat</b>\n<blockquote>{}</blockquote>\nStart the voice chat in the group, make sure the bot is admin, then try /play again.",
-                    pe("WARNING"),
-                    escape_html(&e.to_string())
+                let text = tf(
+                    state,
+                    &lang,
+                    "assistant_join_failed",
+                    &[&pe("WARNING"), &escape_html(&e.to_string())],
                 );
                 let _ = state
                     .tg_rich
@@ -542,7 +545,7 @@ pub async fn handle_play_command(
                 &escape_html(&requester),
             ],
         ));
-        let kb = vec![vec![pbtn("ᴄʟᴏsᴇ", "close", Some(BtnStyle::Danger), Some("CLOSE"))]];
+        let kb = vec![vec![pbtn(t(state, &lang, "CLOSE_BUTTON"), "close", Some(BtnStyle::Danger), Some("CLOSE"))]];
         let _ = state
             .tg_rich
             .send_message(chat_id, &queued_text, Some(&kb), Some(msg.id.0), true)
@@ -570,7 +573,7 @@ pub async fn handle_channelplay(
     if !state.can_moderate(bot, chat_id, uid).await {
         let _ = state
             .tg_rich
-            .send_message(chat_id, "🚫 Only group admins can change channel play.", None, Some(msg.id.0), true)
+            .send_message(chat_id, &t(state, &lang, "channelplay_admin_only"), None, Some(msg.id.0), true)
             .await;
         return Ok(());
     }
@@ -588,26 +591,23 @@ pub async fn handle_channelplay(
         match bot.get_chat(ChatId(cid)).await {
             Ok(target) if target.is_channel() || target.is_supergroup() || target.is_group() => {}
             Ok(_) => {
-                let _ = state.tg_rich.send_message(chat_id, "🚫 That ID is not a channel/group.", None, Some(msg.id.0), true).await;
+                let _ = state.tg_rich.send_message(chat_id, &t(state, &lang, "channelplay_not_channel"), None, Some(msg.id.0), true).await;
                 return Ok(());
             }
             Err(e) => {
                 let _ = state.tg_rich.send_message(
                     chat_id,
-                    &format!("🚫 Cannot access channel <code>{cid}</code> ({}) — add the bot there as admin first.", escape_html(&e.to_string())),
+                    &tf(state, &lang, "channelplay_no_access", &[&cid.to_string(), &escape_html(&e.to_string())]),
                     None, Some(msg.id.0), true,
                 ).await;
                 return Ok(());
             }
         }
         if let Err(e) = state.db.set_cmode(chat_id, cid).await {
-            let _ = state.tg_rich.send_message(chat_id, &format!("🚫 Could not save channel link: {}", escape_html(&e.to_string())), None, Some(msg.id.0), true).await;
+            let _ = state.tg_rich.send_message(chat_id, &tf(state, &lang, "channelplay_save_failed", &[&escape_html(&e.to_string())]), None, Some(msg.id.0), true).await;
             return Ok(());
         }
-        let text = format!(
-            "{} <b>ᴄʜᴀɴɴᴇʟ ᴘʟᴀʏ</b>\n\nLinked channel: <code>{cid}</code>",
-            pe("CHECK_CIRCLE")
-        );
+        let text = tf(state, &lang, "channelplay_linked", &[&pe("CHECK_CIRCLE"), &cid.to_string()]);
         let _ = state
             .tg_rich
             .send_message(chat_id, &text, None, Some(msg.id.0), true)
@@ -622,6 +622,19 @@ pub async fn handle_channelplay(
     Ok(())
 }
 
+fn autoplay_panel_text(state: &AppState, lang: &str, enabled: bool) -> String {
+    tf(
+        state,
+        lang,
+        "autoplay_panel",
+        &[
+            &pe("SPARKLES_AI"),
+            &pe(if enabled { "CHECK_CIRCLE" } else { "BAN_BLOCK" }),
+            &t(state, lang, if enabled { "enabled_caps" } else { "disabled_caps" }),
+        ],
+    )
+}
+
 pub async fn handle_autoplay(
     bot: &Bot,
     msg: &Message,
@@ -630,6 +643,7 @@ pub async fn handle_autoplay(
     args: &str,
 ) -> ResponseResult<()> {
     let chat_id = msg.chat.id.0;
+    let lang = state.db.get_lang(chat_id).await;
     // /cautoplay controls the linked channel, not the source group.
     let target_chat = if cmd.starts_with('c') {
         state.db.get_cmode(chat_id).unwrap_or(chat_id)
@@ -638,7 +652,7 @@ pub async fn handle_autoplay(
     };
     let uid = msg.from.as_ref().map(|u| u.id.0).unwrap_or(0);
     if !state.can_control_playback(bot, target_chat, uid).await {
-        let _ = state.tg_rich.send_message(chat_id, "🚫 Only admins / auth users can change autoplay.", None, Some(msg.id.0), true).await;
+        let _ = state.tg_rich.send_message(chat_id, &t(state, &lang, "autoplay_admin_only"), None, Some(msg.id.0), true).await;
         return Ok(());
     }
     let arg = args.trim().to_ascii_lowercase();
@@ -653,20 +667,13 @@ pub async fn handle_autoplay(
         }
         "" => state.db.is_autoplay(target_chat),
         _ => {
-            let _ = state.tg_rich.send_message(chat_id, "Usage: <code>/autoplay on|off</code>", None, Some(msg.id.0), true).await;
+            let _ = state.tg_rich.send_message(chat_id, &t(state, &lang, "autoplay_usage"), None, Some(msg.id.0), true).await;
             return Ok(());
         }
     };
 
-    let status_lbl = if enabled { "ᴇɴᴀʙʟᴇᴅ" } else { "ᴅɪsᴀʙʟᴇᴅ" };
-    let text = format!(
-        "<blockquote>{} <b>ᴀᴜᴛᴏᴘʟᴀʏ</b>\n\n\
-         {} <b>sᴛᴀᴛᴜs :</b> <code>{status_lbl}</code>\n\
-         <i>ᴡʜᴇɴ ᴇɴᴀʙʟᴇᴅ, sɪᴍɪʟᴀʀ sᴏɴɢs ᴡɪʟʟ ᴀᴜᴛᴏᴍᴀᴛɪᴄᴀʟʟʏ ǫᴜᴇᴜᴇ ᴡʜᴇɴ ᴛʜᴇ ᴄᴜʀʀᴇɴᴛ ǫᴜᴇᴜᴇ ᴇɴᴅs.</i></blockquote>",
-        pe("SPARKLES_AI"),
-        pe(if enabled { "CHECK_CIRCLE" } else { "BAN_BLOCK" }),
-    );
-    let kb = inline::autoplay_markup(chat_id, enabled);
+    let text = autoplay_panel_text(state, &lang, enabled);
+    let kb = inline::autoplay_markup(&state.i18n, &lang, chat_id, enabled);
     let _ = state
         .tg_rich
         .send_message(chat_id, &text, Some(&kb), Some(msg.id.0), true)
@@ -685,7 +692,7 @@ pub async fn handle_playmode(
 ) -> ResponseResult<()> {
     let chat_id = msg.chat.id.0;
     let lang = state.db.get_lang(chat_id).await;
-    let chat_title = msg.chat.title().unwrap_or("Group");
+    let chat_title = msg.chat.title().unwrap_or("");
     let tpl = state.i18n.get(&lang, "playmode_1");
     let text = rich_md(&format_lang(&tpl, &[&escape_html(chat_title)]));
     let kb = inline::playmode_users_markup(
@@ -714,21 +721,18 @@ pub async fn handle_play_callback(
     };
     let msg_chat_id = msg.chat.id.0;
     let msg_id = msg.id.0;
+    let lang = state.db.get_lang(msg_chat_id).await;
 
     if let Some(_cid_str) = data.strip_prefix("AutoplayToggle|") {
         // Never trust the embedded chat id (cross-chat spoofing).
         let chat_id = msg_chat_id;
         if !state.can_control_playback(bot, chat_id, q.from.id.0).await {
-            let _ = state.tg_rich.answer_callback(&q.id.0, Some("🚫 Admins / auth users only"), true).await;
+            let _ = state.tg_rich.answer_callback(&q.id.0, Some(&t(state, &lang, "admin_only")), true).await;
             return Ok(true);
         }
         let enabled = state.db.toggle_autoplay(chat_id);
-        let alert = if enabled {
-            "✨ Autoplay Enabled!"
-        } else {
-            "🚫 Autoplay Disabled!"
-        };
-        let _ = state.tg_rich.answer_callback(&q.id.0, Some(alert), false).await;
+        let alert = t(state, &lang, if enabled { "autoplay_enabled_alert" } else { "autoplay_disabled_alert" });
+        let _ = state.tg_rich.answer_callback(&q.id.0, Some(&alert), false).await;
 
         // If triggered from a Now Playing panel, refresh panel; otherwise refresh /autoplay card
         let is_np_panel = state
@@ -744,15 +748,8 @@ pub async fn handle_play_callback(
                 .refresh_panel(&state.tg_rich, &state.queue, chat_id, enabled)
                 .await;
         } else {
-            let status_lbl = if enabled { "ᴇɴᴀʙʟᴇᴅ" } else { "ᴅɪsᴀʙʟᴇᴅ" };
-            let text = format!(
-                "<blockquote>{} <b>ᴀᴜᴛᴏᴘʟᴀʏ</b>\n\n\
-                 {} <b>sᴛᴀᴛᴜs :</b> <code>{status_lbl}</code>\n\
-                 <i>ᴡʜᴇɴ ᴇɴᴀʙʟᴇᴅ, sɪᴍɪʟᴀʀ sᴏɴɢs ᴡɪʟʟ ᴀᴜᴛᴏᴍᴀᴛɪᴄᴀʟʟʏ ǫᴜᴇᴜᴇ ᴡʜᴇɴ ᴛʜᴇ ᴄᴜʀʀᴇɴᴛ ǫᴜᴇᴜᴇ ᴇɴᴅs.</i></blockquote>",
-                pe("SPARKLES_AI"),
-                pe(if enabled { "CHECK_CIRCLE" } else { "BAN_BLOCK" }),
-            );
-            let kb = inline::autoplay_markup(chat_id, enabled);
+            let text = autoplay_panel_text(state, &lang, enabled);
+            let kb = inline::autoplay_markup(&state.i18n, &lang, chat_id, enabled);
             let _ = state
                 .tg_rich
                 .edit_message(msg_chat_id, msg_id, &text, Some(&kb), None)
@@ -767,12 +764,12 @@ pub async fn handle_play_callback(
         if !state.db.is_playtype_everyone(chat_id)
             && !state.can_control_playback(bot, chat_id, q.from.id.0).await
         {
-            let _ = state.tg_rich.answer_callback(&q.id.0, Some("🚫 Play is Admins only in this chat"), true).await;
+            let _ = state.tg_rich.answer_callback(&q.id.0, Some(&t(state, &lang, "play_admins_only_alert")), true).await;
             return Ok(true);
         }
         let _ = state
             .tg_rich
-            .answer_callback(&q.id.0, Some("✨ Fetching song suggestions..."), false)
+            .answer_callback(&q.id.0, Some(&t(state, &lang, "suggestions_fetching")), false)
             .await;
 
         let seed = state.queue.current(chat_id);
@@ -789,10 +786,11 @@ pub async fn handle_play_callback(
         exclude_titles.extend(state.queue.list(chat_id).into_iter().map(|t| t.title));
 
         let mut kb: RichKeyboard = Vec::new();
-        let mut lines = vec![format!(
-            "<blockquote>{} <b>sᴏɴɢ sᴜɢɢᴇsᴛɪᴏɴs</b>\n<i>ʙᴀsᴇᴅ ᴏɴ : {}</i></blockquote>\n",
-            pe("SPARKLES_AI"),
-            escape_html(&seed_title)
+        let mut lines = vec![tf(
+            state,
+            &lang,
+            "suggestions_panel",
+            &[&pe("SPARKLES_AI"), &escape_html(&seed_title)],
         )];
 
         // Metadata only — the stream is resolved when a button is tapped
@@ -803,7 +801,7 @@ pub async fn handle_play_callback(
             .related_suggestions(&seed_title, seed_id.as_deref(), &exclude_ids, &exclude_titles, 5)
             .await;
         if suggestions.is_empty() {
-            lines.push("<i>No suggestions available right now — use /play &lt;song&gt;.</i>".into());
+            lines.push(t(state, &lang, "suggestions_none"));
         } else {
             for (i, cand) in suggestions.iter().enumerate() {
                 lines.push(format!(
@@ -815,14 +813,14 @@ pub async fn handle_play_callback(
                 // Callback data is just `play_` + 11-char video id,
                 // well inside Telegram's 64-byte limit.
                 kb.push(vec![pbtn(
-                    format!("▶ {}", cand.title.chars().take(28).collect::<String>()),
+                    cand.title.chars().take(28).collect::<String>(),
                     format!("play_{}", cand.id),
                     Some(BtnStyle::Primary),
                     Some("PLAY"),
                 )]);
             }
         }
-        kb.push(vec![pbtn("ᴄʟᴏsᴇ", "close", Some(BtnStyle::Danger), Some("CLOSE"))]);
+        kb.push(vec![pbtn(t(state, &lang, "CLOSE_BUTTON"), "close", Some(BtnStyle::Danger), Some("CLOSE"))]);
 
         let _ = state
             .tg_rich
@@ -835,12 +833,12 @@ pub async fn handle_play_callback(
         if !state.db.is_playtype_everyone(msg_chat_id)
             && !state.can_control_playback(bot, msg_chat_id, q.from.id.0).await
         {
-            let _ = state.tg_rich.answer_callback(&q.id.0, Some("🚫 Play is Admins only in this chat"), true).await;
+            let _ = state.tg_rich.answer_callback(&q.id.0, Some(&t(state, &lang, "play_admins_only_alert")), true).await;
             return Ok(true);
         }
         let _ = state
             .tg_rich
-            .answer_callback(&q.id.0, Some("🎵 Queuing suggested track..."), false)
+            .answer_callback(&q.id.0, Some(&t(state, &lang, "suggestion_queuing")), false)
             .await;
         let query = if vidid.starts_with("http") {
             vidid.to_string()
@@ -876,7 +874,7 @@ pub async fn handle_play_callback(
                             state.queue.remove_track(msg_chat_id, &head.id);
                             let _ = state
                                 .tg_rich
-                                .send_message(msg_chat_id, &format!("{} Assistant could not join VC: {}", pe("WARNING"), escape_html(&e.to_string())), None, None, true)
+                                .send_message(msg_chat_id, &tf(state, &lang, "assistant_join_failed_short", &[&pe("WARNING"), &escape_html(&e.to_string())]), None, None, true)
                                 .await;
                         }
                     }
@@ -893,7 +891,7 @@ pub async fn handle_play_callback(
 
     if let Some(mode) = data.strip_prefix("plplay ") {
         // Playlist buttons act on the clicker's own playlist in this chat.
-        let _ = state.tg_rich.answer_callback(&q.id.0, Some("🎵 Loading your playlist..."), false).await;
+        let _ = state.tg_rich.answer_callback(&q.id.0, Some(&t(state, &lang, "playlist_loading_alert")), false).await;
         let is_group = msg.chat.is_group() || msg.chat.is_supergroup();
         play_own_playlist(bot, state, msg_chat_id, q.from.id.0, &q.from.full_name(), None, is_group, mode.trim() == "v").await;
         return Ok(true);
@@ -972,6 +970,7 @@ async fn reply_text(state: &Arc<AppState>, chat_id: i64, reply_to: Option<i32>, 
 async fn enqueue_and_maybe_start(
     bot: &Bot,
     state: &Arc<AppState>,
+    lang: &str,
     chat_id: i64,
     target_chat: i64,
     track: QueuedTrack,
@@ -982,7 +981,7 @@ async fn enqueue_and_maybe_start(
         let head = state.queue.current(target_chat).unwrap_or_else(|| track.clone());
         if let Err(e) = start_playback(bot, state, target_chat, &head).await {
             state.queue.remove_track(target_chat, &head.id);
-            return Err(format!("Assistant could not join the voice chat: {e}"));
+            return Err(tf(state, lang, "assistant_join_vc_error", &[&e.to_string()]));
         }
         let autoplay = state.db.is_autoplay(target_chat);
         let _ = state.panels.spawn_now_playing(&state.tg_rich, &state.queue, target_chat, &head, autoplay).await;
@@ -994,13 +993,13 @@ async fn enqueue_and_maybe_start(
     Ok(position)
 }
 
-fn playlist_keyboard() -> RichKeyboard {
+fn playlist_keyboard(state: &AppState, lang: &str) -> RichKeyboard {
     vec![
         vec![
-            pbtn("▶ ᴘʟᴀʏ ᴀᴜᴅɪᴏ", "plplay a", Some(BtnStyle::Primary), Some("PLAY")),
-            pbtn("▶ ᴘʟᴀʏ ᴠɪᴅᴇᴏ", "plplay v", Some(BtnStyle::Primary), Some("PLAY")),
+            pbtn(t(state, lang, "playlist_play_audio_btn"), "plplay a", Some(BtnStyle::Primary), Some("PLAY")),
+            pbtn(t(state, lang, "playlist_play_video_btn"), "plplay v", Some(BtnStyle::Primary), Some("PLAY")),
         ],
-        vec![pbtn("ᴄʟᴏsᴇ", "close", Some(BtnStyle::Danger), Some("CLOSE"))],
+        vec![pbtn(t(state, lang, "CLOSE_BUTTON"), "close", Some(BtnStyle::Danger), Some("CLOSE"))],
     ]
 }
 
@@ -1014,57 +1013,58 @@ pub async fn handle_playlist_command(
     args: &str,
 ) -> ResponseResult<bool> {
     let chat_id = msg.chat.id.0;
+    let lang = state.db.get_lang(chat_id).await;
     let uid = msg.from.as_ref().map(|u| u.id.0).unwrap_or(0);
     match cmd {
         "playlist" => {
             let list = state.db.get_playlist(uid);
             if list.is_empty() {
-                reply_text(state, chat_id, Some(msg.id.0), "🎵 <b>Your playlist is empty.</b>\nAdd songs with the <b>Add to Playlist</b> button on the Now Playing panel.").await;
+                reply_text(state, chat_id, Some(msg.id.0), &t(state, &lang, "playlist_empty")).await;
                 return Ok(true);
             }
-            let mut lines = vec![format!("{} <b>ʏᴏᴜʀ ᴘʟᴀʏʟɪsᴛ ({})</b>\n", pe("QUEUE_LIST"), list.len())];
+            let mut lines = vec![tf(state, &lang, "playlist_title", &[&pe("QUEUE_LIST"), &list.len().to_string()])];
             for (i, (vidid, title)) in list.iter().take(30).enumerate() {
                 lines.push(format!("<b>{}.</b> {} <code>[{}]</code>", i + 1, escape_html(title), escape_html(vidid)));
             }
             if list.len() > 30 {
-                lines.push(format!("<i>…and {} more</i>", list.len() - 30));
+                lines.push(tf(state, &lang, "playlist_more", &[&(list.len() - 30).to_string()]));
             }
-            lines.push("\n<i>Delete one: <code>/deleteplaylist &lt;number&gt;</code> · all: <code>/deleteplaylist all</code></i>".into());
-            let _ = state.tg_rich.send_message(chat_id, &lines.join("\n"), Some(&playlist_keyboard()), Some(msg.id.0), true).await;
+            lines.push(t(state, &lang, "playlist_delete_hint"));
+            let _ = state.tg_rich.send_message(chat_id, &lines.join("\n"), Some(&playlist_keyboard(state, &lang)), Some(msg.id.0), true).await;
             Ok(true)
         }
         "deleteplaylist" | "delplaylist" => {
             let list = state.db.get_playlist(uid);
             if list.is_empty() {
-                reply_text(state, chat_id, Some(msg.id.0), "🎵 Your playlist is already empty.").await;
+                reply_text(state, chat_id, Some(msg.id.0), &t(state, &lang, "playlist_already_empty")).await;
                 return Ok(true);
             }
             match parse_playlist_delete_arg(args) {
                 PlaylistDeleteArg::Usage => {
-                    reply_text(state, chat_id, Some(msg.id.0), "Usage: <code>/deleteplaylist &lt;number|video-id|all&gt;</code> — see <code>/playlist</code> for numbers.").await;
+                    reply_text(state, chat_id, Some(msg.id.0), &t(state, &lang, "deleteplaylist_usage")).await;
                 }
                 PlaylistDeleteArg::All => {
                     let n = state.db.clear_playlist(uid).await;
-                    reply_text(state, chat_id, Some(msg.id.0), &format!("🗑 Deleted your whole playlist (<b>{n}</b> songs).")).await;
+                    reply_text(state, chat_id, Some(msg.id.0), &tf(state, &lang, "playlist_deleted_all", &[&n.to_string()])).await;
                 }
                 PlaylistDeleteArg::Index(n) => match list.get(n - 1) {
                     Some((vidid, title)) => {
                         let title = title.clone();
                         if state.db.remove_from_playlist(uid, vidid).await {
-                            reply_text(state, chat_id, Some(msg.id.0), &format!("🗑 Removed <b>{}</b> from your playlist.", escape_html(&title))).await;
+                            reply_text(state, chat_id, Some(msg.id.0), &tf(state, &lang, "playlist_removed", &[&escape_html(&title)])).await;
                         } else {
-                            reply_text(state, chat_id, Some(msg.id.0), "🚫 That song was not found in your playlist.").await;
+                            reply_text(state, chat_id, Some(msg.id.0), &t(state, &lang, "playlist_song_not_found")).await;
                         }
                     }
                     None => {
-                        reply_text(state, chat_id, Some(msg.id.0), &format!("🚫 No song #{n} — your playlist has {} songs.", list.len())).await;
+                        reply_text(state, chat_id, Some(msg.id.0), &tf(state, &lang, "playlist_no_song_number", &[&n.to_string(), &list.len().to_string()])).await;
                     }
                 },
                 PlaylistDeleteArg::VidId(vidid) => {
                     if state.db.remove_from_playlist(uid, &vidid).await {
-                        reply_text(state, chat_id, Some(msg.id.0), "🗑 Removed that song from your playlist.").await;
+                        reply_text(state, chat_id, Some(msg.id.0), &t(state, &lang, "playlist_removed_song")).await;
                     } else {
-                        reply_text(state, chat_id, Some(msg.id.0), "🚫 That video-id is not in your playlist.").await;
+                        reply_text(state, chat_id, Some(msg.id.0), &t(state, &lang, "playlist_vid_not_found")).await;
                     }
                 }
             }
@@ -1091,27 +1091,28 @@ async fn play_own_playlist(
     is_group: bool,
     video: bool,
 ) {
+    let lang = state.db.get_lang(chat_id).await;
     if !is_group {
-        reply_text(state, chat_id, reply_to, "🎵 Use <code>/playplaylist</code> in a group with a voice chat.").await;
+        reply_text(state, chat_id, reply_to, &t(state, &lang, "playplaylist_group_only")).await;
         return;
     }
     if !state.db.is_playtype_everyone(chat_id) && !state.can_control_playback(bot, chat_id, uid).await {
-        reply_text(state, chat_id, reply_to, "🚫 Play is set to <b>Admins only</b> in this chat (see /playmode).").await;
+        reply_text(state, chat_id, reply_to, &t(state, &lang, "play_admins_only")).await;
         return;
     }
     if video && !video_mode_allowed(state, chat_id) {
-        reply_text(state, chat_id, reply_to, "🚫 <b>Video mode is disabled</b> by sudo. Use <code>/playplaylist</code> for audio.").await;
+        reply_text(state, chat_id, reply_to, &t(state, &lang, "videomode_disabled_playlist")).await;
         return;
     }
     let list = state.db.get_playlist(uid);
     if list.is_empty() {
-        reply_text(state, chat_id, reply_to, "🎵 <b>Your playlist is empty</b> — nothing to play. Add songs from the Now Playing panel first.").await;
+        reply_text(state, chat_id, reply_to, &t(state, &lang, "playlist_empty_nothing")).await;
         return;
     }
     let cap = state.config.playlist_fetch_limit.min(25).max(1);
     let total = list.len();
     let requester = requester.to_string();
-    reply_text(state, chat_id, reply_to, &format!("{} Loading your playlist (<b>{}</b> songs)…", pe("LOADING"), total.min(cap))).await;
+    reply_text(state, chat_id, reply_to, &tf(state, &lang, "playlist_loading", &[&pe("LOADING"), &total.min(cap).to_string()])).await;
     let (mut queued, mut failed) = (0usize, 0usize);
     for (vidid, _title) in list.iter().take(cap) {
         let query = format!("https://www.youtube.com/watch?v={vidid}");
@@ -1130,7 +1131,7 @@ async fn play_own_playlist(
                     requested_by_id: uid,
                     position_secs: 0,
                 };
-                match enqueue_and_maybe_start(bot, state, chat_id, chat_id, track, false).await {
+                match enqueue_and_maybe_start(bot, state, &lang, chat_id, chat_id, track, false).await {
                     Ok(_) => queued += 1,
                     Err(e) => {
                         failed += 1;
@@ -1144,12 +1145,21 @@ async fn play_own_playlist(
             _ => failed += 1,
         }
     }
-    let mut text = format!("{} Queued <b>{queued}</b> playlist songs{}", pe("CHECK_CIRCLE"), if video { " (video)" } else { "" });
+    let mut text = tf(
+        state,
+        &lang,
+        "playlist_queued",
+        &[
+            &pe("CHECK_CIRCLE"),
+            &queued.to_string(),
+            &if video { t(state, &lang, "playlist_queued_video_suffix") } else { String::new() },
+        ],
+    );
     if failed > 0 {
-        text.push_str(&format!(" · <b>{failed}</b> could not be resolved"));
+        text.push_str(&tf(state, &lang, "playlist_queued_failed_suffix", &[&failed.to_string()]));
     }
     if total > cap {
-        text.push_str(&format!(" · only first {cap} of {total} loaded"));
+        text.push_str(&tf(state, &lang, "playlist_queued_cap_suffix", &[&cap.to_string(), &total.to_string()]));
     }
     reply_text(state, chat_id, reply_to, &text).await;
 }
@@ -1166,12 +1176,13 @@ pub async fn handle_radio_command(
         return Ok(false);
     }
     let chat_id = msg.chat.id.0;
+    let lang = state.db.get_lang(chat_id).await;
     let uid = msg.from.as_ref().map(|u| u.id.0).unwrap_or(0);
     let target_chat = if cmd == "cradio" {
         match state.db.get_cmode(chat_id) {
             Some(cid) => cid,
             None => {
-                reply_text(state, chat_id, Some(msg.id.0), "🚫 No channel linked — use <code>/channelplay</code> first.").await;
+                reply_text(state, chat_id, Some(msg.id.0), &t(state, &lang, "radio_no_channel")).await;
                 return Ok(true);
             }
         }
@@ -1180,7 +1191,7 @@ pub async fn handle_radio_command(
     };
     let station = args.trim().to_ascii_lowercase();
     if station.is_empty() || station == "list" {
-        let mut lines = vec![format!("{} <b>ʀᴀᴅɪᴏ sᴛᴀᴛɪᴏɴs</b>\n", pe("BROADCAST_LIVE"))];
+        let mut lines = vec![tf(state, &lang, "radio_stations_title", &[&pe("BROADCAST_LIVE")])];
         for (key, name, _) in crate::platforms::radio::RadioPlatform::list_stations() {
             lines.push(format!("• <code>/radio {key}</code> — {}", escape_html(name)));
         }
@@ -1189,17 +1200,17 @@ pub async fn handle_radio_command(
     }
     let force = cmd == "radioplayforce";
     if force && !state.can_control_playback(bot, target_chat, uid).await {
-        reply_text(state, chat_id, Some(msg.id.0), "🚫 Only admins / auth users can force-play radio.").await;
+        reply_text(state, chat_id, Some(msg.id.0), &t(state, &lang, "radio_force_admin_only")).await;
         return Ok(true);
     }
     if !state.db.is_playtype_everyone(target_chat) && !state.can_control_playback(bot, target_chat, uid).await {
-        reply_text(state, chat_id, Some(msg.id.0), "🚫 Play is set to <b>Admins only</b> in this chat (see /playmode).").await;
+        reply_text(state, chat_id, Some(msg.id.0), &t(state, &lang, "play_admins_only")).await;
         return Ok(true);
     }
     let meta = match state.platforms.radio.resolve(&station) {
         Ok(m) => m,
         Err(_) => {
-            reply_text(state, chat_id, Some(msg.id.0), &format!("🚫 Unknown station <code>{}</code>. Send <code>/radio</code> for the station list.", escape_html(&station))).await;
+            reply_text(state, chat_id, Some(msg.id.0), &tf(state, &lang, "radio_unknown_station", &[&escape_html(&station)])).await;
             return Ok(true);
         }
     };
@@ -1216,9 +1227,9 @@ pub async fn handle_radio_command(
         requested_by_id: uid,
         position_secs: 0,
     };
-    match enqueue_and_maybe_start(bot, state, chat_id, target_chat, track, force).await {
-        Ok(0) => reply_text(state, chat_id, Some(msg.id.0), &format!("{} <b>{}</b> is now streaming live.", pe("BROADCAST_LIVE"), escape_html(&meta.title))).await,
-        Ok(pos) => reply_text(state, chat_id, Some(msg.id.0), &format!("{} <b>{}</b> added to queue at <b>#{pos}</b>.", pe("CHECK_CIRCLE"), escape_html(&meta.title))).await,
+    match enqueue_and_maybe_start(bot, state, &lang, chat_id, target_chat, track, force).await {
+        Ok(0) => reply_text(state, chat_id, Some(msg.id.0), &tf(state, &lang, "radio_now_streaming", &[&pe("BROADCAST_LIVE"), &escape_html(&meta.title)])).await,
+        Ok(pos) => reply_text(state, chat_id, Some(msg.id.0), &tf(state, &lang, "radio_queued", &[&pe("CHECK_CIRCLE"), &escape_html(&meta.title), &pos.to_string()])).await,
         Err(e) => reply_text(state, chat_id, Some(msg.id.0), &format!("{} {}", pe("WARNING"), escape_html(&e))).await,
     }
     Ok(true)
@@ -1236,6 +1247,7 @@ pub async fn handle_instantplay_command(
         return Ok(false);
     }
     let chat_id = msg.chat.id.0;
+    let lang = state.db.get_lang(chat_id).await;
     let uid = msg.from.as_ref().map(|u| u.id.0).unwrap_or(0);
     let arg = args.trim().to_ascii_lowercase();
     let current = state.db.is_instant_play(chat_id, state.config.instant_play);
@@ -1243,7 +1255,7 @@ pub async fn handle_instantplay_command(
         "" => current,
         "on" | "enable" | "true" | "1" | "off" | "disable" | "false" | "0" => {
             if !state.can_moderate(bot, chat_id, uid).await {
-                reply_text(state, chat_id, Some(msg.id.0), "🚫 Only group admins can change instant play.").await;
+                reply_text(state, chat_id, Some(msg.id.0), &t(state, &lang, "instantplay_admin_only")).await;
                 return Ok(true);
             }
             let want = matches!(arg.as_str(), "on" | "enable" | "true" | "1");
@@ -1253,18 +1265,22 @@ pub async fn handle_instantplay_command(
             want
         }
         _ => {
-            reply_text(state, chat_id, Some(msg.id.0), "Usage: <code>/instantplay on|off</code>").await;
+            reply_text(state, chat_id, Some(msg.id.0), &t(state, &lang, "instantplay_usage")).await;
             return Ok(true);
         }
     };
-    let text = format!(
-        "<blockquote>{} <b>ɪɴsᴛᴀɴᴛ ᴘʟᴀʏ</b>\n\n<b>sᴛᴀᴛᴜs :</b> <code>{}</code>\n<i>ON = stream starts directly without download wait. OFF = track is downloaded first, then played.</i></blockquote>",
-        pe("BOLT_FAST"),
-        if enabled { "ENABLED" } else { "DISABLED" }
+    let text = tf(
+        state,
+        &lang,
+        "instantplay_panel",
+        &[
+            &pe("BOLT_FAST"),
+            &t(state, &lang, if enabled { "enabled_caps" } else { "disabled_caps" }),
+        ],
     );
     let kb = vec![
-        vec![pbtn("ᴛᴏɢɢʟᴇ (ᴀᴅᴍɪɴ)", "INSTANTPLAYCHANGE", Some(BtnStyle::Primary), Some("BOLT_FAST"))],
-        vec![pbtn("ᴄʟᴏsᴇ", "close", Some(BtnStyle::Danger), Some("CLOSE"))],
+        vec![pbtn(t(state, &lang, "instantplay_toggle_btn"), "INSTANTPLAYCHANGE", Some(BtnStyle::Primary), Some("BOLT_FAST"))],
+        vec![pbtn(t(state, &lang, "CLOSE_BUTTON"), "close", Some(BtnStyle::Danger), Some("CLOSE"))],
     ];
     let _ = state.tg_rich.send_message(chat_id, &text, Some(&kb), Some(msg.id.0), true).await;
     Ok(true)
@@ -1282,9 +1298,10 @@ pub async fn handle_video_limit_command(
         return Ok(false);
     }
     let chat_id = msg.chat.id.0;
+    let lang = state.db.get_lang(chat_id).await;
     let uid = msg.from.as_ref().map(|u| u.id.0).unwrap_or(0);
     if !state.is_owner_or_sudo(uid) {
-        reply_text(state, chat_id, Some(msg.id.0), "🚫 This command is for owner/sudo only.").await;
+        reply_text(state, chat_id, Some(msg.id.0), &t(state, &lang, "sudo_only")).await;
         return Ok(true);
     }
     let arg = args.trim().to_ascii_lowercase();
@@ -1292,17 +1309,17 @@ pub async fn handle_video_limit_command(
         match arg.as_str() {
             "" => {
                 let on = state.db.setting_bool(0, "videomode", true);
-                reply_text(state, chat_id, Some(msg.id.0), &format!("🎬 Video mode is <b>{}</b>. Usage: <code>/videomode on|off</code>", if on { "ENABLED" } else { "DISABLED" })).await;
+                reply_text(state, chat_id, Some(msg.id.0), &tf(state, &lang, "videomode_status", &[&t(state, &lang, if on { "enabled_caps" } else { "disabled_caps" })])).await;
             }
             "on" | "enable" | "true" | "1" => {
                 state.db.set_setting(0, "videomode", "true");
-                reply_text(state, chat_id, Some(msg.id.0), "🎬 Video mode <b>enabled</b> — /vplay works again.").await;
+                reply_text(state, chat_id, Some(msg.id.0), &t(state, &lang, "videomode_enabled")).await;
             }
             "off" | "disable" | "false" | "0" => {
                 state.db.set_setting(0, "videomode", "false");
-                reply_text(state, chat_id, Some(msg.id.0), "🎬 Video mode <b>disabled</b> — /vplay will be refused (audio still works).").await;
+                reply_text(state, chat_id, Some(msg.id.0), &t(state, &lang, "videomode_disabled")).await;
             }
-            _ => reply_text(state, chat_id, Some(msg.id.0), "Usage: <code>/videomode on|off</code>").await,
+            _ => reply_text(state, chat_id, Some(msg.id.0), &t(state, &lang, "videomode_usage")).await,
         }
         return Ok(true);
     }
@@ -1310,18 +1327,18 @@ pub async fn handle_video_limit_command(
     match arg.as_str() {
         "" => {
             let cur = state.db.setting_i64(0, "video_limit_min", 0);
-            reply_text(state, chat_id, Some(msg.id.0), &format!("🎬 Video duration limit: <b>{}</b>. Usage: <code>/set_video_limit &lt;minutes|disable&gt;</code>", if cur > 0 { format!("{cur} min") } else { "off".into() })).await;
+            reply_text(state, chat_id, Some(msg.id.0), &tf(state, &lang, "video_limit_status", &[&if cur > 0 { tf(state, &lang, "video_limit_minutes", &[&cur.to_string()]) } else { t(state, &lang, "video_limit_off") }])).await;
         }
         "disable" | "off" | "0" => {
             state.db.set_setting(0, "video_limit_min", "0");
-            reply_text(state, chat_id, Some(msg.id.0), "🎬 Video duration limit <b>disabled</b>.").await;
+            reply_text(state, chat_id, Some(msg.id.0), &t(state, &lang, "video_limit_disabled")).await;
         }
         _ => match arg.parse::<i64>() {
             Ok(n) if n > 0 => {
                 state.db.set_setting(0, "video_limit_min", &n.to_string());
-                reply_text(state, chat_id, Some(msg.id.0), &format!("🎬 Video duration limit set to <b>{n} minutes</b>.")).await;
+                reply_text(state, chat_id, Some(msg.id.0), &tf(state, &lang, "video_limit_set", &[&n.to_string()])).await;
             }
-            _ => reply_text(state, chat_id, Some(msg.id.0), "Usage: <code>/set_video_limit &lt;minutes|disable&gt;</code>").await,
+            _ => reply_text(state, chat_id, Some(msg.id.0), &t(state, &lang, "video_limit_usage")).await,
         },
     }
     Ok(true)

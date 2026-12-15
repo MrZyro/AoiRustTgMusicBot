@@ -7,11 +7,14 @@
 //! - Automatic queue advance & cleanup on `tgcalls::GroupEvent::StreamEnded`
 //! - Native Telegram WebRTC transport via `tgcalls::Calls` + `ferogram` (`--features voice-native`)
 
+use crate::core::database::Database;
 use crate::core::media_api::AoiMusicApi;
 use crate::core::music::{QueueManager, QueuedTrack, StreamKind};
 use crate::core::userbot::AssistantManager;
 use crate::platforms::Platforms;
-use crate::utils::premium_emoji::{format_now_playing_card, pe, to_small_caps};
+use crate::utils::i18n::I18n;
+use crate::utils::premium_emoji::{format_now_playing_card_labels, pe, to_small_caps};
+use crate::utils::rich_msg::format_lang;
 use anyhow::{anyhow, Result};
 use dashmap::DashMap;
 use std::path::Path;
@@ -53,6 +56,10 @@ pub struct VoiceEngine {
     bot: Arc<OnceLock<Bot>>,
     platforms: Arc<OnceLock<Platforms>>,
     autoplay_fn: Arc<OnceLock<Arc<dyn Fn(i64) -> bool + Send + Sync>>>,
+    /// Wired from main (`attach_i18n`) so stream-ended notices follow
+    /// each chat's language; unset = built-in English defaults.
+    i18n: Arc<OnceLock<Arc<I18n>>>,
+    db: Arc<OnceLock<Database>>,
     /// Global /autoend toggle. `autoend_fn` (wired from main with the DB
     /// setting, so it survives restarts) wins when attached; the atomic is
     /// what the /autoend command flips for immediate effect.
@@ -106,6 +113,30 @@ impl VoiceEngine {
 
     pub fn attach_bot(&self, bot: Bot) {
         let _ = self.bot.set(bot);
+    }
+
+    /// Wire localization (main): notices use `db.get_lang(chat_id)`.
+    pub fn attach_i18n(&self, i18n: Arc<I18n>, db: Database) {
+        let _ = self.i18n.set(i18n);
+        let _ = self.db.set(db);
+    }
+
+    async fn tr(&self, chat_id: i64, key: &str, default: &str) -> String {
+        match (self.i18n.get(), self.db.get()) {
+            (Some(i18n), Some(db)) => {
+                let v = i18n.get(&db.get_lang(chat_id).await, key);
+                if v == key {
+                    default.to_string()
+                } else {
+                    v
+                }
+            }
+            _ => default.to_string(),
+        }
+    }
+
+    async fn trf(&self, chat_id: i64, key: &str, default: &str, args: &[&str]) -> String {
+        format_lang(&self.tr(chat_id, key, default).await, args)
     }
 
     /// Wire the persisted global autoend setting (DB `autoend`, chat 0).
@@ -180,15 +211,19 @@ impl VoiceEngine {
         }
         let _ = self.stop_stream(chat_id).await;
         if let Some(bot) = self.bot.get() {
-            let _ = bot
-                .send_message(
-                    ChatId(chat_id),
-                    format!(
-                        "{} <b>{}</b>\n<blockquote>◈ Auto-end: no listeners left in the voice chat, so I left.</blockquote>",
-                        pe("STOP"),
-                        to_small_caps("STREAM ENDED")
-                    ),
+            let title = self
+                .tr(chat_id, "stream_ended_title", &to_small_caps("STREAM ENDED"))
+                .await;
+            let text = self
+                .trf(
+                    chat_id,
+                    "autoend_left",
+                    "{0} <b>{1}</b>\n<blockquote>◈ Auto-end: no listeners left in the voice chat, so I left.</blockquote>",
+                    &[&pe("STOP"), &title],
                 )
+                .await;
+            let _ = bot
+                .send_message(ChatId(chat_id), text)
                 .parse_mode(ParseMode::Html)
                 .await;
         }
@@ -373,16 +408,31 @@ impl VoiceEngine {
                     }
                     if let Some(bot) = self.bot.get() {
                         let stream_type = match next_track.kind {
-                            StreamKind::Video | StreamKind::TelegramVideo => "Video",
-                            StreamKind::LiveRadio => "Radio",
-                            _ => "Audio",
+                            StreamKind::Video | StreamKind::TelegramVideo => {
+                                self.tr(chat_id, "stream_type_video", "Video").await
+                            }
+                            StreamKind::LiveRadio => {
+                                self.tr(chat_id, "stream_type_radio", "Radio").await
+                            }
+                            _ => self.tr(chat_id, "stream_type_audio", "Audio").await,
                         };
-                        let card = format_now_playing_card(
+                        let hdr = self
+                            .tr(chat_id, "panel_started_streaming", "sᴛᴀʀᴛᴇᴅ sᴛʀᴇᴀᴍɪɴɢ")
+                            .await;
+                        let t_lbl = self.tr(chat_id, "panel_title_label", "ᴛɪᴛʟᴇ :").await;
+                        let d_lbl = self
+                            .tr(chat_id, "panel_duration_label", "ᴅᴜʀᴀᴛɪᴏɴ :")
+                            .await;
+                        let r_lbl = self
+                            .tr(chat_id, "panel_requested_by_label", "ʀᴇǫᴜᴇsᴛᴇᴅ ʙʏ :")
+                            .await;
+                        let card = format_now_playing_card_labels(
                             &next_track.title,
                             &next_track.duration_label,
                             &next_track.requested_by,
-                            stream_type,
+                            &stream_type,
                             next_track.source_url.as_deref(),
+                            &[&hdr, &t_lbl, &d_lbl, &r_lbl],
                         );
                         let _ = bot
                             .send_message(ChatId(chat_id), card)
@@ -411,15 +461,19 @@ impl VoiceEngine {
         }
         let _ = self.stop_stream(chat_id).await;
         if let Some(bot) = self.bot.get() {
-            let _ = bot
-                .send_message(
-                    ChatId(chat_id),
-                    format!(
-                        "{} <b>{}</b>\n<blockquote>◈ Queue finished. Left the voice chat.</blockquote>",
-                        pe("STOP"),
-                        to_small_caps("STREAM ENDED")
-                    ),
+            let title = self
+                .tr(chat_id, "stream_ended_title", &to_small_caps("STREAM ENDED"))
+                .await;
+            let text = self
+                .trf(
+                    chat_id,
+                    "queue_finished_left",
+                    "{0} <b>{1}</b>\n<blockquote>◈ Queue finished. Left the voice chat.</blockquote>",
+                    &[&pe("STOP"), &title],
                 )
+                .await;
+            let _ = bot
+                .send_message(ChatId(chat_id), text)
                 .parse_mode(ParseMode::Html)
                 .await;
         }

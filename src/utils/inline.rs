@@ -66,14 +66,15 @@ pub fn private_panel(i18n: &I18n, lang: &str, cfg: &AppConfig, bot_username: &st
     rows
 }
 
-/// Group `/start` panel matching `AoiMusic/utils/inline/start.py:start_pannel`.
-pub fn start_pannel(i18n: &I18n, lang: &str, bot_username: &str) -> RichKeyboard {
-    vec![vec![
+/// Group `/start` panel matching `AoiMusic/utils/inline/start.py:start_pannel`:
+/// Summon-me (S_B_5/BOT) + Settings (S_B_2/SETTINGS), then support row.
+pub fn start_pannel(i18n: &I18n, lang: &str, cfg: &AppConfig, bot_username: &str) -> RichKeyboard {
+    let mut rows: RichKeyboard = vec![vec![
         pbtn_url(
-            i18n.get(lang, "S_B_1"),
-            format!("https://t.me/{bot_username}?start=help"),
+            i18n.get(lang, "S_B_5"),
+            format!("https://t.me/{bot_username}?startgroup=true"),
             Some(BtnStyle::Primary),
-            Some("HELP_SUPPORT"),
+            Some("BOT"),
         ),
         pbtn(
             i18n.get(lang, "S_B_2"),
@@ -81,7 +82,28 @@ pub fn start_pannel(i18n: &I18n, lang: &str, bot_username: &str) -> RichKeyboard
             Some(BtnStyle::Primary),
             Some("SETTINGS"),
         ),
-    ]]
+    ]];
+    let mut support: Vec<RichBtn> = Vec::new();
+    if cfg.support_channel.starts_with("http") {
+        support.push(pbtn_url(
+            i18n.get(lang, "S_B_4"),
+            &cfg.support_channel,
+            Some(BtnStyle::Success),
+            Some("MEGAPHONE"),
+        ));
+    }
+    if cfg.support_group.starts_with("http") {
+        support.push(pbtn_url(
+            i18n.get(lang, "S_B_3"),
+            &cfg.support_group,
+            Some(BtnStyle::Success),
+            Some("CHAT_BUBBLE"),
+        ));
+    }
+    if !support.is_empty() {
+        rows.push(support);
+    }
+    rows
 }
 
 /// Support group button used on `/ping` matching `support_group_markup`.
@@ -100,7 +122,7 @@ pub fn private_help_panel(i18n: &I18n, lang: &str, bot_username: &str) -> RichKe
         i18n.get(lang, "S_B_1"),
         format!("https://t.me/{bot_username}?start=help"),
         Some(BtnStyle::Primary),
-        Some("HELP_SUPPORT"),
+        Some("GRID"),
     )]]
 }
 
@@ -120,7 +142,7 @@ pub fn setting_markup(i18n: &I18n, lang: &str) -> RichKeyboard {
             pbtn(i18n.get(lang, "ST_B_7"), "CM", Some(BtnStyle::Primary), Some("TRASH_DELETE")),
         ],
         vec![pbtn(
-            i18n.get(lang, "ST_B_28"),
+            i18n.get(lang, "ST_B_32"),
             "IP",
             Some(BtnStyle::Success),
             Some("BOLT_FAST"),
@@ -135,14 +157,11 @@ pub fn setting_markup(i18n: &I18n, lang: &str) -> RichKeyboard {
 }
 
 fn quality_btn(label: impl Into<String>, cb: &str, selected: bool) -> RichBtn {
-    let label = label.into();
+    // Labels carry a "{0}" marker slot (strings ST_B_8..17); the premium
+    // icon + success style already mark the selection, so no ✅ in text.
+    let label = label.into().replace("{0}", "").trim().to_string();
     if selected {
-        pbtn(
-            format!("✅ {label}"),
-            cb,
-            Some(BtnStyle::Success),
-            Some("CHECK_CIRCLE"),
-        )
+        pbtn(label, cb, Some(BtnStyle::Success), Some("CHECK_CIRCLE"))
     } else {
         pbtn(label, cb, None, Some("SLIDERS_EQ"))
     }
@@ -170,16 +189,16 @@ pub fn audio_quality_markup(i18n: &I18n, lang: &str, current: &str) -> RichKeybo
 pub fn video_quality_markup(i18n: &I18n, lang: &str, current: &str) -> RichKeyboard {
     vec![
         vec![
-            quality_btn("360p", "SD_360p", current == "SD_360p"),
-            quality_btn("480p", "SD_480p", current == "SD_480p"),
+            quality_btn(i18n.get(lang, "ST_B_12"), "SD_360p", current == "SD_360p"),
+            quality_btn(i18n.get(lang, "ST_B_13"), "SD_480p", current == "SD_480p"),
         ],
         vec![
-            quality_btn("720p", "HD_720p", current == "HD_720p"),
-            quality_btn("1080p", "FHD_1080p", current == "FHD_1080p"),
+            quality_btn(i18n.get(lang, "ST_B_14"), "HD_720p", current == "HD_720p"),
+            quality_btn(i18n.get(lang, "ST_B_15"), "FHD_1080p", current == "FHD_1080p"),
         ],
         vec![
-            quality_btn("2K", "QHD_2K", current == "QHD_2K"),
-            quality_btn("4K", "UHD_4K", current == "UHD_4K"),
+            quality_btn(i18n.get(lang, "ST_B_16"), "QHD_2K", current == "QHD_2K"),
+            quality_btn(i18n.get(lang, "ST_B_17"), "UHD_4K", current == "UHD_4K"),
         ],
         vec![
             pbtn(i18n.get(lang, "BACK_BUTTON"), "settingsback_helper", None, Some("BACK_ARROW")),
@@ -193,16 +212,16 @@ pub fn auth_users_markup(i18n: &I18n, lang: &str, everyone_mode: bool) -> RichKe
     vec![
         vec![pbtn(
             if everyone_mode {
-                i18n.get(lang, "ST_B_14")
+                i18n.get(lang, "ST_B_21")
             } else {
-                i18n.get(lang, "ST_B_15")
+                i18n.get(lang, "ST_B_20")
             },
             "AUTH",
             Some(BtnStyle::Primary),
             Some("SHIELD_ADMIN"),
         )],
         vec![pbtn(
-            i18n.get(lang, "ST_B_16"),
+            i18n.get(lang, "ST_B_22"),
             "AUTHLIST",
             None,
             Some("USERS_GROUP"),
@@ -224,12 +243,12 @@ pub fn playmode_users_markup(
 ) -> RichKeyboard {
     vec![
         vec![
-            pbtn(i18n.get(lang, "ST_B_17"), "SEARCHANSWER", None, Some("SEARCH")),
+            pbtn(i18n.get(lang, "ST_B_23"), "SEARCHANSWER", None, Some("SEARCH")),
             pbtn(
                 if direct {
-                    i18n.get(lang, "ST_B_18")
+                    i18n.get(lang, "ST_B_24")
                 } else {
-                    i18n.get(lang, "ST_B_19")
+                    i18n.get(lang, "ST_B_25")
                 },
                 "MODECHANGE",
                 Some(BtnStyle::Primary),
@@ -237,12 +256,12 @@ pub fn playmode_users_markup(
             ),
         ],
         vec![
-            pbtn(i18n.get(lang, "ST_B_20"), "AUTHANSWER", None, Some("SHIELD_ADMIN")),
+            pbtn(i18n.get(lang, "ST_B_26"), "AUTHANSWER", None, Some("SHIELD_ADMIN")),
             pbtn(
                 if group_auth {
-                    i18n.get(lang, "ST_B_14")
+                    i18n.get(lang, "ST_B_21")
                 } else {
-                    i18n.get(lang, "ST_B_15")
+                    i18n.get(lang, "ST_B_20")
                 },
                 "CHANNELMODECHANGE",
                 Some(BtnStyle::Primary),
@@ -250,12 +269,12 @@ pub fn playmode_users_markup(
             ),
         ],
         vec![
-            pbtn(i18n.get(lang, "ST_B_21"), "PLAYTYPEANSWER", None, Some("PLAY")),
+            pbtn(i18n.get(lang, "ST_B_29"), "PLAYTYPEANSWER", None, Some("PLAY")),
             pbtn(
                 if playtype_everyone {
-                    i18n.get(lang, "ST_B_14")
+                    i18n.get(lang, "ST_B_21")
                 } else {
-                    i18n.get(lang, "ST_B_15")
+                    i18n.get(lang, "ST_B_20")
                 },
                 "PLAYTYPECHANGE",
                 Some(BtnStyle::Primary),
@@ -278,12 +297,12 @@ pub fn cleanmode_settings_markup(
 ) -> RichKeyboard {
     vec![
         vec![
-            pbtn(i18n.get(lang, "ST_B_22"), "CMANSWER", None, Some("TRASH_DELETE")),
+            pbtn(i18n.get(lang, "ST_B_7"), "CMANSWER", None, Some("TRASH_DELETE")),
             pbtn(
                 if cleanmode {
-                    i18n.get(lang, "ST_B_23")
+                    i18n.get(lang, "ST_B_18")
                 } else {
-                    i18n.get(lang, "ST_B_24")
+                    i18n.get(lang, "ST_B_19")
                 },
                 "CLEANMODE",
                 Some(if cleanmode { BtnStyle::Success } else { BtnStyle::Danger }),
@@ -291,12 +310,12 @@ pub fn cleanmode_settings_markup(
             ),
         ],
         vec![
-            pbtn(i18n.get(lang, "ST_B_25"), "COMMANDANSWER", None, Some("TERMINAL_DEV")),
+            pbtn(i18n.get(lang, "ST_B_30"), "COMMANDANSWER", None, Some("TERMINAL_DEV")),
             pbtn(
                 if commanddelete {
-                    i18n.get(lang, "ST_B_23")
+                    i18n.get(lang, "ST_B_18")
                 } else {
-                    i18n.get(lang, "ST_B_24")
+                    i18n.get(lang, "ST_B_19")
                 },
                 "COMMANDELMODE",
                 Some(if commanddelete { BtnStyle::Success } else { BtnStyle::Danger }),
@@ -314,12 +333,12 @@ pub fn cleanmode_settings_markup(
 pub fn instantplay_markup(i18n: &I18n, lang: &str, enabled: bool) -> RichKeyboard {
     vec![
         vec![
-            pbtn(i18n.get(lang, "ST_B_29"), "INSTANTPLAYANSWER", None, Some("BOLT_FAST")),
+            pbtn(i18n.get(lang, "ST_B_33"), "INSTANTPLAYANSWER", None, Some("BOLT_FAST")),
             pbtn(
                 if enabled {
-                    i18n.get(lang, "ST_B_23")
+                    i18n.get(lang, "ST_B_18")
                 } else {
-                    i18n.get(lang, "ST_B_24")
+                    i18n.get(lang, "ST_B_19")
                 },
                 "INSTANTPLAYCHANGE",
                 Some(if enabled { BtnStyle::Success } else { BtnStyle::Danger }),
@@ -374,12 +393,12 @@ pub fn languages_keyboard(i18n: &I18n, lang: &str) -> RichKeyboard {
 pub fn stats_buttons(i18n: &I18n, lang: &str, is_sudo: bool) -> RichKeyboard {
     let top_row = if is_sudo {
         vec![
-            pbtn(i18n.get(lang, "SA_B_2"), "TopOverall", Some(BtnStyle::Primary), Some("TOP_PODIUM")),
-            pbtn(i18n.get(lang, "SA_B_3"), "bot_stats_sudo", Some(BtnStyle::Primary), Some("CHART_STATS")),
+            pbtn(i18n.get(lang, "SA_B_5"), "TopOverall", Some(BtnStyle::Primary), Some("TOP_PODIUM")),
+            pbtn(i18n.get(lang, "SA_B_8"), "bot_stats_sudo", Some(BtnStyle::Primary), Some("CHART_STATS")),
         ]
     } else {
         vec![pbtn(
-            i18n.get(lang, "SA_B_1"),
+            i18n.get(lang, "SA_B_5"),
             "TopOverall",
             Some(BtnStyle::Primary),
             Some("TOP_PODIUM"),
@@ -400,18 +419,18 @@ pub fn stats_buttons(i18n: &I18n, lang: &str, is_sudo: bool) -> RichKeyboard {
 pub fn get_stats_markup(i18n: &I18n, lang: &str) -> RichKeyboard {
     vec![
         vec![pbtn(
-            i18n.get(lang, "SA_B_4"),
+            i18n.get(lang, "SA_B_7"),
             "TOPMARKUPGET",
             Some(BtnStyle::Primary),
             Some("TOP_PODIUM"),
         )],
         vec![
-            pbtn(i18n.get(lang, "SA_B_5"), "GetStatsNow Tracks|Global", None, Some("MUSIC_NOTE")),
-            pbtn(i18n.get(lang, "SA_B_6"), "GetStatsNow Chats|Global", None, Some("USERS_GROUP")),
+            pbtn(i18n.get(lang, "SA_B_2"), "GetStatsNow Tracks|Global", None, Some("MUSIC_NOTE")),
+            pbtn(i18n.get(lang, "SA_B_1"), "GetStatsNow Chats|Global", None, Some("USERS_GROUP")),
         ],
         vec![
-            pbtn(i18n.get(lang, "SA_B_7"), "GetStatsNow Users|Global", None, Some("USER")),
-            pbtn(i18n.get(lang, "SA_B_8"), "GetStatsNow Here|Global", None, Some("CHART_STATS")),
+            pbtn(i18n.get(lang, "SA_B_3"), "GetStatsNow Users|Global", None, Some("USER")),
+            pbtn(i18n.get(lang, "SA_B_4"), "GetStatsNow Here|Global", None, Some("CHART_STATS")),
         ],
         vec![
             pbtn(i18n.get(lang, "BACK_BUTTON"), "GlobalStats", None, Some("BACK_ARROW")),
@@ -451,19 +470,24 @@ pub fn queue_back_markup(i18n: &I18n, lang: &str, cplay: &str) -> RichKeyboard {
     ]]
 }
 
-pub fn autoplay_markup(chat_id: i64, enabled: bool) -> RichKeyboard {
+pub fn autoplay_markup(i18n: &I18n, lang: &str, chat_id: i64, enabled: bool) -> RichKeyboard {
     vec![
         vec![pbtn(
             if enabled {
-                "ᴛᴜʀɴ ᴏғғ ᴀᴜᴛᴏᴘʟᴀʏ"
+                i18n.get(lang, "autoplay_turn_off")
             } else {
-                "ᴛᴜʀɴ ᴏɴ ᴀᴜᴛᴏᴘʟᴀʏ"
+                i18n.get(lang, "autoplay_turn_on")
             },
             format!("AutoplayToggle|{chat_id}"),
             Some(if enabled { BtnStyle::Danger } else { BtnStyle::Success }),
             Some(if enabled { "BAN_BLOCK" } else { "SPARKLES_AI" }),
         )],
-        vec![pbtn("ᴄʟᴏsᴇ", "close", Some(BtnStyle::Danger), Some("CLOSE"))],
+        vec![pbtn(
+            i18n.get(lang, "CLOSE_BUTTON"),
+            "close",
+            Some(BtnStyle::Danger),
+            Some("CLOSE"),
+        )],
     ]
 }
 

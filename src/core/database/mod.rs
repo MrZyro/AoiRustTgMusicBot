@@ -277,7 +277,8 @@ impl Database {
     }
 
     pub async fn set_lang(&self, chat_id: i64, lang: &str) -> Result<()> {
-        self.lang_cache.insert(chat_id, lang.to_string());
+        // Persist first, cache second: on a DB error the cache keeps the
+        // old language, so callers can alert + roll back cleanly.
         if let Some(col) = self.collection(collections::LANGUAGE) {
             let opts = UpdateOptions::builder().upsert(true).build();
             col.update_one(
@@ -287,6 +288,7 @@ impl Database {
             .with_options(opts)
             .await?;
         }
+        self.lang_cache.insert(chat_id, lang.to_string());
         Ok(())
     }
 

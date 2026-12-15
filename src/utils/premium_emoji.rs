@@ -212,6 +212,31 @@ pub fn format_now_playing_card(
     stream_type: &str,
     source_url: Option<&str>,
 ) -> String {
+    format_now_playing_card_labels(
+        title,
+        duration,
+        requested_by,
+        stream_type,
+        source_url,
+        &[
+            &to_small_caps("STARTED STREAMING"),
+            &to_small_caps("TITLE"),
+            &to_small_caps("DURATION"),
+            &to_small_caps("REQUESTED BY"),
+        ],
+    )
+}
+
+/// Same card with caller-localized labels (header, title, duration,
+/// requested-by) so the auto-advance card follows the chat language.
+pub fn format_now_playing_card_labels(
+    title: &str,
+    duration: &str,
+    requested_by: &str,
+    stream_type: &str,
+    source_url: Option<&str>,
+    labels: &[&str; 4],
+) -> String {
     let safe_title = escape_html(title);
     let safe_user = escape_html(requested_by);
     let title_link = match source_url {
@@ -221,10 +246,10 @@ pub fn format_now_playing_card(
     format!(
         "{note} <b>{hdr}</b>\n\n▸ <b>{t_lbl}:</b> {title_link}\n▸ <b>{d_lbl}:</b> <code>{duration}</code> <i>({stream_type})</i>\n▸ <b>{r_lbl}:</b> {safe_user}",
         note = pe("DOUBLE_MUSIC_NOTES"),
-        hdr = to_small_caps("STARTED STREAMING"),
-        t_lbl = to_small_caps("TITLE"),
-        d_lbl = to_small_caps("DURATION"),
-        r_lbl = to_small_caps("REQUESTED BY"),
+        hdr = labels[0],
+        t_lbl = labels[1].trim_end_matches(':').trim_end(),
+        d_lbl = labels[2].trim_end_matches(':').trim_end(),
+        r_lbl = labels[3].trim_end_matches(':').trim_end(),
     )
 }
 

@@ -10,8 +10,10 @@ pub mod youtube;
 
 use crate::core::media_api::AoiMusicApi;
 use crate::core::music::{QueueManager, QueuedTrack, StreamKind};
+use crate::utils::i18n::I18n;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use tracing::{info, warn};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,6 +39,11 @@ pub struct Platforms {
     pub telegram: telegram::TelegramPlatform,
     pub carbon: carbon::CarbonPlatform,
     pub radio: radio::RadioPlatform,
+    /// Wired from main (`attach_i18n`). NOTE: the resolve path gets no
+    /// chat_id/lang from its plugin callers, so user-visible platform
+    /// errors resolve through the English keys for now; passing lang
+    /// into `resolve_any` (plugin call sites) would localize them.
+    i18n: Option<Arc<I18n>>,
 }
 
 impl Platforms {
@@ -59,6 +66,26 @@ impl Platforms {
             telegram: telegram::TelegramPlatform::new(tg_audio_limit, tg_video_limit),
             carbon: carbon::CarbonPlatform::new(),
             radio: radio::RadioPlatform::new(),
+            i18n: None,
+        }
+    }
+
+    pub fn attach_i18n(&mut self, i18n: Arc<I18n>) {
+        self.youtube.attach_i18n(Arc::clone(&i18n));
+        self.i18n = Some(i18n);
+    }
+
+    fn tr(&self, key: &str, default: &str) -> String {
+        match &self.i18n {
+            Some(i18n) => {
+                let v = i18n.get("en", key);
+                if v == key {
+                    default.to_string()
+                } else {
+                    v
+                }
+            }
+            None => default.to_string(),
         }
     }
 
@@ -90,9 +117,10 @@ impl Platforms {
         if (q.starts_with("http://") || q.starts_with("https://"))
             && !self.youtube.is_valid(q)
         {
-            return Err(anyhow::anyhow!(
-                "unsupported link — send a YouTube/Spotify/JioSaavn/SoundCloud link or a song name"
-            ));
+            return Err(anyhow::anyhow!(self.tr(
+                "platform_unsupported_link",
+                "unsupported link — send a YouTube/Spotify/JioSaavn/SoundCloud link or a song name",
+            )));
         }
         self.youtube.search_and_resolve(q, video).await
     }
@@ -151,7 +179,7 @@ impl Platforms {
             source_url: Some(meta.source_url.clone()),
             thumbnail: meta.thumbnail.clone(),
             kind: StreamKind::Audio,
-            requested_by: "Autoplay".to_string(),
+            requested_by: self.tr("autoplay_requested_by", "Autoplay"),
             requested_by_id: 0,
             position_secs: 0,
         };

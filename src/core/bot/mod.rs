@@ -9,6 +9,7 @@
 use crate::core::{AppState, BotInfo};
 use crate::plugins::{admins, manage, play, sudo, tools};
 use crate::utils::premium_emoji::escape_html;
+use crate::utils::rich_msg::format_lang;
 use crate::utils::thumbnails::BOT_AVATAR_CACHE_PATH;
 use dashmap::DashMap;
 use std::collections::HashSet;
@@ -25,6 +26,29 @@ use teloxide::types::{
 use tracing::info;
 
 const PREFIXES: &[char] = &['/', '!', '%', ',', '@', '#'];
+
+fn t(state: &AppState, lang: &str, key: &str) -> String {
+    state.i18n.get(lang, key)
+}
+
+fn tf(state: &AppState, lang: &str, key: &str, args: &[&str]) -> String {
+    format_lang(&state.i18n.get(lang, key), args)
+}
+
+/// Like `t`, but falls back to the built-in English `default` when the
+/// key is not in the language files yet (never shows a raw key name).
+fn td(state: &AppState, lang: &str, key: &str, default: &str) -> String {
+    let v = t(state, lang, key);
+    if v == key {
+        default.to_string()
+    } else {
+        v
+    }
+}
+
+fn tfd(state: &AppState, lang: &str, key: &str, default: &str, args: &[&str]) -> String {
+    format_lang(&td(state, lang, key, default), args)
+}
 
 /// Parse a message starting with any AoiTgMusicBot prefix into `(lowercase_cmd, args)`.
 pub fn parse_command(text: &str) -> Option<(String, String)> {
@@ -370,30 +394,32 @@ pub async fn run_bot(state: Arc<AppState>) -> anyhow::Result<()> {
 
     if state.config.set_cmds {
         use teloxide::types::BotCommand;
+        // Default (English) command-menu descriptions; localized menus
+        // would need set_my_commands with a language_code per language.
         let cmds = [
-            ("play", "Play a song in voice chat"),
-            ("vplay", "Play video in voice chat"),
-            ("playforce", "Force play (replace current)"),
-            ("pause", "Pause playback"),
-            ("resume", "Resume playback"),
-            ("skip", "Skip current track"),
-            ("stop", "Stop and clear queue"),
-            ("queue", "Show queue"),
-            ("shuffle", "Shuffle queue"),
-            ("loop", "Loop mode"),
-            ("seek", "Seek forward (seconds)"),
-            ("autoplay", "Autoplay on/off"),
-            ("channelplay", "Link a channel for cplay"),
-            ("cplay", "Play in linked channel"),
-            ("song", "Download a song"),
-            ("lyrics", "Get lyrics"),
-            ("ping", "Bot ping / stats"),
-            ("help", "Help menu"),
-            ("settings", "Group settings"),
-            ("start", "Start the bot"),
+            ("play", "cmd_desc_play", "Play a song in voice chat"),
+            ("vplay", "cmd_desc_vplay", "Play video in voice chat"),
+            ("playforce", "cmd_desc_playforce", "Force play (replace current)"),
+            ("pause", "cmd_desc_pause", "Pause playback"),
+            ("resume", "cmd_desc_resume", "Resume playback"),
+            ("skip", "cmd_desc_skip", "Skip current track"),
+            ("stop", "cmd_desc_stop", "Stop and clear queue"),
+            ("queue", "cmd_desc_queue", "Show queue"),
+            ("shuffle", "cmd_desc_shuffle", "Shuffle queue"),
+            ("loop", "cmd_desc_loop", "Loop mode"),
+            ("seek", "cmd_desc_seek", "Seek forward (seconds)"),
+            ("autoplay", "cmd_desc_autoplay", "Autoplay on/off"),
+            ("channelplay", "cmd_desc_channelplay", "Link a channel for cplay"),
+            ("cplay", "cmd_desc_cplay", "Play in linked channel"),
+            ("song", "cmd_desc_song", "Download a song"),
+            ("lyrics", "cmd_desc_lyrics", "Get lyrics"),
+            ("ping", "cmd_desc_ping", "Bot ping / stats"),
+            ("help", "cmd_desc_help", "Help menu"),
+            ("settings", "cmd_desc_settings", "Group settings"),
+            ("start", "cmd_desc_start", "Start the bot"),
         ]
         .iter()
-        .map(|(c, d)| BotCommand::new(*c, *d))
+        .map(|(c, k, d)| BotCommand::new(*c, td(&state, "en", k, d)))
         .collect::<Vec<_>>();
         if let Err(e) = bot.set_my_commands(cmds).await {
             tracing::warn!("set_my_commands failed: {e}");
@@ -655,17 +681,21 @@ async fn enforce_message(
                 .get_setting(chat_id, "flood_mode")
                 .unwrap_or_else(|| "mute".to_string());
             punish(bot, msg, user_id, &mode).await;
+            let lang = state.db.get_lang(chat_id).await;
             let action = match mode.as_str() {
-                "ban" => "banned",
-                "kick" => "kicked",
-                _ => "muted",
+                "ban" => td(state, &lang, "flood_action_banned", "banned"),
+                "kick" => td(state, &lang, "flood_action_kicked", "kicked"),
+                _ => td(state, &lang, "flood_action_muted", "muted"),
             };
             let _ = bot
                 .send_message(
                     msg.chat.id,
-                    format!(
-                        "⚠️ <b>Anti-flood</b> — {} was <b>{action}</b> for flooding.",
-                        user_mention_html(sender)
+                    tfd(
+                        state,
+                        &lang,
+                        "antiflood_notice",
+                        "⚠️ <b>Anti-flood</b> — {0} was <b>{1}</b> for flooding.",
+                        &[&user_mention_html(sender), &action],
                     ),
                 )
                 .parse_mode(ParseMode::Html)
@@ -909,10 +939,16 @@ async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Respons
                 let _ = bot
                     .set_chat_permissions(msg.chat.id, standard_member_perms())
                     .await;
+                let lang = state.db.get_lang(chat_id).await;
                 let _ = bot
                     .send_message(
                         msg.chat.id,
-                        "🔓 <b>Lockdown lifted</b> — messaging restored.",
+                        td(
+                            &state,
+                            &lang,
+                            "lockdown_lifted",
+                            "🔓 <b>Lockdown lifted</b> — messaging restored.",
+                        ),
                     )
                     .parse_mode(ParseMode::Html)
                     .await;
@@ -962,16 +998,21 @@ async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Respons
                             .await;
                     }
                 }
+                let lang = state.db.get_lang(chat_id).await;
                 let who = msg
                     .from
                     .as_ref()
                     .map(user_mention_html)
-                    .unwrap_or_else(|| "Someone".to_string());
+                    .unwrap_or_else(|| td(&state, &lang, "someone_word", "Someone"));
                 let _ = bot
                     .send_message(
                         msg.chat.id,
-                        format!(
-                            "⚠️ <b>Anti-banall lockdown triggered</b>\nTriggered by: {who}\nUse <code>gcfree</code> (owner/sudo) to restore the group."
+                        tfd(
+                            &state,
+                            &lang,
+                            "banall_lockdown",
+                            "⚠️ <b>Anti-banall lockdown triggered</b>\nTriggered by: {0}\nUse <code>gcfree</code> (owner/sudo) to restore the group.",
+                            &[&who],
                         ),
                     )
                     .parse_mode(ParseMode::Html)
@@ -994,13 +1035,19 @@ async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Respons
         if let Some((_, since)) = state.db.afk_cache.remove(&sender_id) {
             if is_group && !setting_afk {
                 if let Some(u) = msg.from.as_ref() {
+                    let lang = state.db.get_lang(chat_id).await;
                     let _ = bot
                         .send_message(
                             msg.chat.id,
-                            format!(
-                                "✨ <b>Welcome back, {}!</b> You were AFK for <code>{}</code>.",
-                                user_mention_html(u),
-                                fmt_duration(chrono::Utc::now().timestamp() - since.1)
+                            tfd(
+                                &state,
+                                &lang,
+                                "afk_welcome_back",
+                                "✨ <b>Welcome back, {0}!</b> You were AFK for <code>{1}</code>.",
+                                &[
+                                    &user_mention_html(u),
+                                    &fmt_duration(chrono::Utc::now().timestamp() - since.1),
+                                ],
                             ),
                         )
                         .parse_mode(ParseMode::Html)
@@ -1012,9 +1059,10 @@ async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Respons
     }
     if text_lower == "brb" || text_lower.starts_with("brb ") {
         if let Some(u) = msg.from.as_ref() {
+            let lang = state.db.get_lang(chat_id).await;
             let reason = text.trim()[3..].trim().to_string();
             let reason = if reason.is_empty() {
-                "AFK".to_string()
+                td(&state, &lang, "afk_default_reason", "AFK")
             } else {
                 reason
             };
@@ -1025,10 +1073,12 @@ async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Respons
             let _ = bot
                 .send_message(
                     msg.chat.id,
-                    format!(
-                        "🕐 <b>{} is now AFK!</b>\nReason: {}",
-                        user_mention_html(u),
-                        escape_html(&reason)
+                    tfd(
+                        &state,
+                        &lang,
+                        "afk_now",
+                        "🕐 <b>{0} is now AFK!</b>\nReason: {1}",
+                        &[&user_mention_html(u), &escape_html(&reason)],
                     ),
                 )
                 .parse_mode(ParseMode::Html)
@@ -1062,21 +1112,34 @@ async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Respons
             }
         }
         let mut seen: HashSet<u64> = HashSet::new();
-        let mut lines: Vec<String> = Vec::new();
+        let mut afk_hits: Vec<(u64, String, i64)> = Vec::new();
         for target in targets {
             if target == sender_id || !seen.insert(target) {
                 continue;
             }
             if let Some(entry) = state.db.afk_cache.get(&target) {
                 let (reason, since) = entry.value().clone();
-                lines.push(format!(
-                    "🕐 <a href=\"tg://user?id={target}\">User</a> is <b>AFK</b> (<code>{}</code> ago)\nReason: {}",
-                    fmt_duration(chrono::Utc::now().timestamp() - since),
-                    escape_html(&reason)
-                ));
+                afk_hits.push((target, reason, since));
             }
         }
-        if !lines.is_empty() {
+        if !afk_hits.is_empty() {
+            let lang = state.db.get_lang(chat_id).await;
+            let lines: Vec<String> = afk_hits
+                .iter()
+                .map(|(target, reason, since)| {
+                    tfd(
+                        &state,
+                        &lang,
+                        "afk_mention",
+                        "🕐 <a href=\"tg://user?id={0}\">User</a> is <b>AFK</b> (<code>{1}</code> ago)\nReason: {2}",
+                        &[
+                            &target.to_string(),
+                            &fmt_duration(chrono::Utc::now().timestamp() - since),
+                            &escape_html(reason),
+                        ],
+                    )
+                })
+                .collect();
             let _ = bot
                 .send_message(msg.chat.id, lines.join("\n"))
                 .parse_mode(ParseMode::Html)
@@ -1101,20 +1164,35 @@ async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Respons
                 .map(|m| format!("<a href=\"tg://user?id={}\">\u{2060}</a>", m.user.id.0))
                 .collect();
             if !pings.is_empty() {
+                let lang = state.db.get_lang(chat_id).await;
                 let reporter = msg
                     .from
                     .as_ref()
                     .map(user_mention_html)
-                    .unwrap_or_else(|| "Someone".to_string());
+                    .unwrap_or_else(|| td(&state, &lang, "someone_word", "Someone"));
                 let reported = msg
                     .reply_to_message()
                     .and_then(|r| r.from.as_ref())
-                    .map(|u| format!("\nReported: {} (<code>{}</code>)", user_mention_html(u), u.id.0))
+                    .map(|u| {
+                        tfd(
+                            &state,
+                            &lang,
+                            "report_reported_line",
+                            "\nReported: {0} (<code>{1}</code>)",
+                            &[&user_mention_html(u), &u.id.0.to_string()],
+                        )
+                    })
                     .unwrap_or_default();
                 let _ = bot
                     .send_message(
                         msg.chat.id,
-                        format!("🔔 <b>Reported to admins</b>{pings}\nBy: {reporter}{reported}"),
+                        tfd(
+                            &state,
+                            &lang,
+                            "report_to_admins",
+                            "🔔 <b>Reported to admins</b>{0}\nBy: {1}{2}",
+                            &[&pings, &reporter, &reported],
+                        ),
                     )
                     .parse_mode(ParseMode::Html)
                     .reply_parameters(ReplyParameters::new(msg.id))
@@ -1155,10 +1233,17 @@ async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Respons
             && !anon_admin
             && !state.can_moderate(&bot, chat_id, sender_id).await
         {
+            let lang = state.db.get_lang(chat_id).await;
             let _ = bot
                 .send_message(
                     msg.chat.id,
-                    format!("🚫 <code>/{}</code> is disabled in this chat.", escape_html(&cmd)),
+                    tfd(
+                        &state,
+                        &lang,
+                        "command_disabled",
+                        "🚫 <code>/{0}</code> is disabled in this chat.",
+                        &[&escape_html(&cmd)],
+                    ),
                 )
                 .parse_mode(ParseMode::Html)
                 .reply_parameters(ReplyParameters::new(msg.id))
@@ -1301,7 +1386,6 @@ async fn handle_chat_member(
     }
     let old_status = update.old_chat_member.status();
     let new_status = update.new_chat_member.status();
-    let chat_title = chat.title().unwrap_or("this group");
 
     let joined = matches!(old_status, ChatMemberStatus::Left | ChatMemberStatus::Banned)
         && matches!(
@@ -1318,6 +1402,15 @@ async fn handle_chat_member(
             | ChatMemberStatus::Owner
             | ChatMemberStatus::Restricted
     ) && new_status == ChatMemberStatus::Left;
+
+    if !joined && !left {
+        return Ok(());
+    }
+    let lang = state.db.get_lang(chat_id).await;
+    let chat_title = chat
+        .title()
+        .map(|t| t.to_string())
+        .unwrap_or_else(|| td(&state, &lang, "this_group", "this group"));
 
     if joined {
         let welcome_on = state.db.setting_bool(chat_id, "welcome_on", true);
@@ -1337,7 +1430,7 @@ async fn handle_chat_member(
             {
                 markup = Some(InlineKeyboardMarkup::new(vec![vec![
                     InlineKeyboardButton::callback(
-                        "✅ I am human — Verify",
+                        t(&state, &lang, "verify_btn"),
                         format!("verify:{}", user.id.0),
                     ),
                 ]]));
@@ -1355,10 +1448,22 @@ async fn handle_chat_member(
             .db
             .get_setting(chat_id, "welcome_text")
             .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| "👋 Welcome {mention} to <b>{chatname}</b>!".to_string());
-        let mut text = format_member_template(&tpl, user, chat_title);
+            .unwrap_or_else(|| {
+                td(
+                    &state,
+                    &lang,
+                    "welcome_default",
+                    "👋 Welcome {mention} to <b>{chatname}</b>!",
+                )
+            });
+        let mut text = format_member_template(&tpl, user, &chat_title);
         if welcomemute && markup.is_some() {
-            text.push_str("\n🔒 Tap <b>Verify</b> below to start chatting.");
+            text.push_str(&td(
+                &state,
+                &lang,
+                "verify_tap",
+                "\n🔒 Tap <b>Verify</b> below to start chatting.",
+            ));
         }
         let mut req = bot
             .send_message(chat.id, text)
@@ -1376,8 +1481,15 @@ async fn handle_chat_member(
             .db
             .get_setting(chat_id, "goodbye_text")
             .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| "👋 {first} left <b>{chatname}</b>.".to_string());
-        let text = format_member_template(&tpl, &update.old_chat_member.user, chat_title);
+            .unwrap_or_else(|| {
+                td(
+                    &state,
+                    &lang,
+                    "goodbye_default",
+                    "👋 {first} left <b>{chatname}</b>.",
+                )
+            });
+        let text = format_member_template(&tpl, &update.old_chat_member.user, &chat_title);
         let _ = bot
             .send_message(chat.id, text)
             .parse_mode(ParseMode::Html)
@@ -1396,13 +1508,14 @@ async fn handle_chat_join_request(
         return Ok(());
     }
     let user = &req.from;
+    let lang = state.db.get_lang(req.chat.id.0).await;
     let kb = InlineKeyboardMarkup::new(vec![vec![
         InlineKeyboardButton::callback(
-            "✅ Approve",
+            t(&state, &lang, "joinreq_approve_btn"),
             format!("joinreq:approve:{}", user.id.0),
         ),
         InlineKeyboardButton::callback(
-            "❌ Dismiss",
+            t(&state, &lang, "joinreq_dismiss_btn"),
             format!("joinreq:dismiss:{}", user.id.0),
         ),
     ]]);
@@ -1410,15 +1523,16 @@ async fn handle_chat_join_request(
         .bio
         .as_deref()
         .filter(|b| !b.trim().is_empty())
-        .map(|b| format!("\nBio: {}", escape_html(b)))
+        .map(|b| tf(&state, &lang, "joinreq_bio", &[&escape_html(b)]))
         .unwrap_or_default();
     let _ = bot
         .send_message(
             req.chat.id,
-            format!(
-                "🔔 <b>New join request</b>\nUser: {} (<code>{}</code>){bio_line}",
-                user_mention_html(user),
-                user.id.0
+            tf(
+                &state,
+                &lang,
+                "joinreq_new",
+                &[&user_mention_html(user), &user.id.0.to_string(), &bio_line],
             ),
         )
         .parse_mode(ParseMode::Html)
@@ -1430,10 +1544,14 @@ async fn handle_chat_join_request(
 // ── Callbacks / inline ──────────────────────────────────────────────────
 
 async fn handle_callback(bot: Bot, q: CallbackQuery, state: Arc<AppState>) -> ResponseResult<()> {
+    let lang = match q.regular_message() {
+        Some(m) => state.db.get_lang(m.chat.id.0).await,
+        None => "en".to_string(),
+    };
     if state.db.is_gbanned(q.from.id.0) && !state.config.is_owner(q.from.id.0) {
         let _ = state
             .tg_rich
-            .answer_callback(&q.id.0, Some("🚫 You are globally banned."), true)
+            .answer_callback(&q.id.0, Some(&t(&state, &lang, "cb_gbanned")), true)
             .await;
         return Ok(());
     }
@@ -1442,7 +1560,7 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, state: Arc<AppState>) -> Re
     {
         let _ = state
             .tg_rich
-            .answer_callback(&q.id.0, Some("🛠 Maintenance mode is on."), true)
+            .answer_callback(&q.id.0, Some(&t(&state, &lang, "cb_maintenance")), true)
             .await;
         return Ok(());
     }
@@ -1458,7 +1576,7 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, state: Arc<AppState>) -> Re
                     .tg_rich
                     .answer_callback(
                         &q.id.0,
-                        Some("This verification button is not for you."),
+                        Some(&t(&state, &lang, "verify_not_for_you")),
                         true,
                     )
                     .await;
@@ -1485,7 +1603,7 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, state: Arc<AppState>) -> Re
                             .await;
                         let _ = state
                             .tg_rich
-                            .answer_callback(&q.id.0, Some("Verified! You can chat now."), false)
+                            .answer_callback(&q.id.0, Some(&t(&state, &lang, "verify_done")), false)
                             .await;
                     }
                     Err(_) => {
@@ -1493,7 +1611,7 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, state: Arc<AppState>) -> Re
                             .tg_rich
                             .answer_callback(
                                 &q.id.0,
-                                Some("Could not unmute automatically — ask an admin."),
+                                Some(&t(&state, &lang, "verify_unmute_failed")),
                                 true,
                             )
                             .await;
@@ -1520,7 +1638,7 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, state: Arc<AppState>) -> Re
                     .tg_rich
                     .answer_callback(
                         &q.id.0,
-                        Some("Only admins can approve join requests."),
+                        Some(&t(&state, &lang, "joinreq_admin_only")),
                         true,
                     )
                     .await;
@@ -1533,16 +1651,16 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, state: Arc<AppState>) -> Re
             };
             match result {
                 Ok(_) => {
-                    let status = if approve {
-                        "✅ <b>Join request approved</b>"
-                    } else {
-                        "❌ <b>Join request dismissed</b>"
-                    };
+                    let status = t(
+                        &state,
+                        &lang,
+                        if approve { "joinreq_approved" } else { "joinreq_dismissed" },
+                    );
                     let _ = bot
                         .edit_message_text(
                             msg.chat.id,
                             msg.id,
-                            format!("{status}\nBy: {}", user_mention_html(&q.from)),
+                            tf(&state, &lang, "joinreq_by", &[&status, &user_mention_html(&q.from)]),
                         )
                         .parse_mode(ParseMode::Html)
                         .reply_markup(InlineKeyboardMarkup::new(
@@ -1551,7 +1669,7 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, state: Arc<AppState>) -> Re
                         .await;
                     let _ = state
                         .tg_rich
-                        .answer_callback(&q.id.0, Some("Done!"), false)
+                        .answer_callback(&q.id.0, Some(&t(&state, &lang, "done_word")), false)
                         .await;
                 }
                 Err(e) => {
@@ -1559,7 +1677,7 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, state: Arc<AppState>) -> Re
                         .tg_rich
                         .answer_callback(
                             &q.id.0,
-                            Some(&format!("Failed: {e}")),
+                            Some(&tf(&state, &lang, "failed_error", &[&e.to_string()])),
                             true,
                         )
                         .await;
@@ -1585,7 +1703,7 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, state: Arc<AppState>) -> Re
                             .tg_rich
                             .answer_callback(
                                 &q.id.0,
-                                Some("🚫 Admins / auth users only"),
+                                Some(&t(&state, &lang, "admin_only")),
                                 true,
                             )
                             .await;

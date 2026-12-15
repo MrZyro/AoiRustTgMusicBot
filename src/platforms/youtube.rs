@@ -4,11 +4,14 @@
 use crate::config::seconds_to_time;
 use crate::core::media_api::AoiMusicApi;
 use crate::platforms::TrackMetadata;
+use crate::utils::i18n::I18n;
+use crate::utils::rich_msg::format_lang;
 use anyhow::{anyhow, Result};
 use regex::Regex;
 use reqwest::Client;
 use serde_json::Value;
 use std::process::Stdio;
+use std::sync::Arc;
 use tokio::process::Command;
 use tracing::warn;
 
@@ -548,6 +551,10 @@ pub struct YouTubePlatform {
     http: Client,
     proxy_url: Option<String>,
     yt_cookies: Option<String>,
+    /// Wired via `Platforms::attach_i18n` (main). Resolve calls carry
+    /// no chat/lang, so user-visible errors use the English keys with
+    /// built-in defaults until plugin callers pass a language.
+    i18n: Option<Arc<I18n>>,
 }
 
 impl YouTubePlatform {
@@ -561,7 +568,30 @@ impl YouTubePlatform {
             http,
             proxy_url,
             yt_cookies,
+            i18n: None,
         }
+    }
+
+    pub fn attach_i18n(&mut self, i18n: Arc<I18n>) {
+        self.i18n = Some(i18n);
+    }
+
+    fn tr(&self, key: &str, default: &str) -> String {
+        match &self.i18n {
+            Some(i18n) => {
+                let v = i18n.get("en", key);
+                if v == key {
+                    default.to_string()
+                } else {
+                    v
+                }
+            }
+            None => default.to_string(),
+        }
+    }
+
+    fn trf(&self, key: &str, default: &str, args: &[&str]) -> String {
+        format_lang(&self.tr(key, default), args)
     }
 
     pub fn is_valid(&self, url: &str) -> bool {
@@ -653,7 +683,7 @@ impl YouTubePlatform {
             }
         }
         if ids.is_empty() {
-            return Err(anyhow!("no YouTube search results found"));
+            return Err(anyhow!(self.tr("yt_no_search_results", "no YouTube search results found")));
         }
         let mut out = Vec::new();
         for vid in ids {
@@ -933,7 +963,10 @@ impl YouTubePlatform {
         let kind = if video { "video" } else { "audio" };
 
         if query_or_url.contains("youtube.com/playlist") {
-            return Err(anyhow!("YouTube playlist links are not supported yet — send a single video link or song name"));
+            return Err(anyhow!(self.tr(
+                "yt_playlist_unsupported",
+                "YouTube playlist links are not supported yet — send a single video link or song name",
+            )));
         }
         // 1. If URL with known video ID, resolve directly via Aoi Music API (`/api/{audio|video}/{id}`)
         if let Some(vid) = Self::extract_video_id(query_or_url) {
@@ -1012,7 +1045,7 @@ impl YouTubePlatform {
         let canonical = format!("https://www.youtube.com/watch?v={vid}");
 
         // Primary: www.aoinetwork.in `/api/{audio|video}/{vid}?key=...` (via `api.link`)
-        let mut api_err = String::from("no stream URL returned");
+        let mut api_err = self.tr("yt_no_stream_url_returned", "no stream URL returned");
         match self
             .api
             .link(&canonical, kind, if video { Some(720) } else { None })
@@ -1023,7 +1056,7 @@ impl YouTubePlatform {
                     .title
                     .filter(|t| !t.is_empty() && t != vid)
                     .or(known_title)
-                    .unwrap_or_else(|| format!("YouTube Track {vid}"));
+                    .unwrap_or_else(|| self.trf("yt_track_fallback_title", "YouTube Track {0}", &[vid]));
                 return Ok(TrackMetadata {
                     id: vid.to_string(),
                     title,
@@ -1050,15 +1083,19 @@ impl YouTubePlatform {
             Ok(_) => {}
             Err(e) => {
                 warn!("yt-dlp fallback failed for {vid}: {e}");
-                return Err(anyhow!(
-                    "Stream resolution failed for `{vid}` via AoiMusic API ({api_err}) and fallback ({e})"
-                ));
+                return Err(anyhow!(self.trf(
+                    "yt_stream_resolution_failed",
+                    "Stream resolution failed for `{0}` via AoiMusic API ({1}) and fallback ({2})",
+                    &[vid, &api_err, &e.to_string()],
+                )));
             }
         }
 
-        Err(anyhow!(
-            "Stream resolution failed for `{vid}` via AoiMusic API: {api_err}"
-        ))
+        Err(anyhow!(self.trf(
+            "yt_stream_resolution_failed_api",
+            "Stream resolution failed for `{0}` via AoiMusic API: {1}",
+            &[vid, &api_err],
+        )))
     }
 
     async fn fetch_oembed_title(&self, url: &str) -> Result<String> {
@@ -1102,16 +1139,20 @@ impl YouTubePlatform {
 
         let out = tokio::time::timeout(std::time::Duration::from_secs(60), cmd.output())
             .await
-            .map_err(|_| anyhow!("yt-dlp timed out after 60s"))?
+            .map_err(|_| anyhow!(self.tr("yt_dlp_timeout", "yt-dlp timed out after 60s")))?
             .map_err(|e| {
             warn!("yt-dlp fallback unavailable: {e}");
-            anyhow!("YouTube resolution failed via Aoi Music API and yt-dlp binary is not installed")
+            anyhow!(self.tr(
+                "yt_resolution_failed_no_ytdlp",
+                "YouTube resolution failed via Aoi Music API and yt-dlp binary is not installed",
+            ))
         })?;
         if !out.status.success() {
-            return Err(anyhow!(
-                "yt-dlp failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            ));
+            return Err(anyhow!(self.trf(
+                "yt_dlp_failed",
+                "yt-dlp failed: {0}",
+                &[&String::from_utf8_lossy(&out.stderr)],
+            )));
         }
         let v: Value = serde_json::from_slice(&out.stdout)?;
         let entry = v
@@ -1120,7 +1161,10 @@ impl YouTubePlatform {
             .and_then(|a| a.first())
             .unwrap_or(&v);
         let id = entry["id"].as_str().unwrap_or("yt").to_string();
-        let title = entry["title"].as_str().unwrap_or("Unknown").to_string();
+        let title = entry["title"]
+            .as_str()
+            .map(|t| t.to_string())
+            .unwrap_or_else(|| self.tr("yt_unknown_title", "Unknown"));
         let dur = entry["duration"]
             .as_u64()
             .or_else(|| entry["duration"].as_f64().map(|d| d as u64))
@@ -1130,7 +1174,7 @@ impl YouTubePlatform {
             .filter(|u| !u.is_empty())
             .map(String::from);
         if stream_url.is_none() {
-            return Err(anyhow!("yt-dlp returned no stream URL"));
+            return Err(anyhow!(self.tr("yt_dlp_no_stream_url", "yt-dlp returned no stream URL")));
         }
         let source_url = entry["webpage_url"]
             .as_str()

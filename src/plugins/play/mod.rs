@@ -50,16 +50,52 @@ pub async fn ensure_assistant_in_group(
             warn!("assistant member check failed for chat {target_chat}: {e}");
         }
     }
-    // Assistant is not in the group: export an invite link and join with it.
+    // Assistant is not in the group: create an invite link and join with
+    // it. create_chat_invite_link (not export_) so the group's primary
+    // link is not revoked; a revoked/expired hash surfaced as
+    // INVITE_HASH_EXPIRED and killed playback. Retry once with a fresh
+    // link if the hash still expires under us.
     let lang = state.db.get_lang(target_chat).await;
-    let invite = bot
-        .export_chat_invite_link(ChatId(target_chat))
-        .await
-        .map_err(|e| anyhow::anyhow!(tf(state, &lang, "assistant_invite_failed", &[&e.to_string()])))?;
-    state
-        .assistants
-        .join_group_via_invite(assistant_index, &invite)
-        .await
+    let mut last_err: Option<anyhow::Error> = None;
+    for attempt in 0..2 {
+        let invite = bot
+            .create_chat_invite_link(ChatId(target_chat))
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(tf(
+                    state,
+                    &lang,
+                    "assistant_invite_failed",
+                    &[&e.to_string()]
+                ))
+            })?;
+        match state
+            .assistants
+            .join_group_via_invite(assistant_index, &invite.invite_link)
+            .await
+        {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let expired = e.to_string().contains("INVITE_HASH_EXPIRED");
+                last_err = Some(e);
+                if expired && attempt == 0 {
+                    warn!(
+                        "assistant invite hash expired for chat {target_chat}; retrying with fresh link"
+                    );
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        anyhow::anyhow!(tf(
+            state,
+            &lang,
+            "assistant_invite_failed",
+            &[&"unknown".to_string()]
+        ))
+    }))
 }
 
 /// Assign an assistant, get it into the group, and start streaming.
@@ -100,7 +136,8 @@ pub async fn start_playback(
                 // First join can race the assistant's group membership / VC
                 // start and fail CHAT_ADMIN_REQUIRED, then succeed moments
                 // later. Retry once; ensure_assistant_in_group runs again.
-                let admin_race = msg.contains("CHAT_ADMIN_REQUIRED");
+                let admin_race = msg.contains("CHAT_ADMIN_REQUIRED")
+                    || msg.contains("INVITE_HASH_EXPIRED");
                 last_err = Some(e);
                 if admin_race && attempt == 0 {
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;

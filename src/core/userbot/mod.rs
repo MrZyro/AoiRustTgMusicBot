@@ -397,6 +397,71 @@ impl AssistantManager {
         }
     }
 
+    /// Join a public group/channel by username via channels.joinChannel.
+    /// join_link only imports invite hashes: handing it a t.me/<username>
+    /// link made it treat the username as an invite hash and fail.
+    pub async fn join_public_chat(&self, index: usize, username: &str) -> anyhow::Result<()> {
+        #[cfg(feature = "mtproto")]
+        {
+            let client = self.get_client(index).ok_or_else(|| {
+                anyhow::anyhow!("Assistant #{index} is not connected to Telegram MTProto")
+            })?;
+            match tokio::time::timeout(Duration::from_secs(30), client.join_chat(username)).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    if msg.contains("USER_ALREADY_PARTICIPANT") || msg.contains("already") {
+                        Ok(())
+                    } else {
+                        Err(anyhow::anyhow!("assistant could not join group: {msg}"))
+                    }
+                }
+                Err(_) => Err(anyhow::anyhow!("assistant group join timed out")),
+            }
+        }
+        #[cfg(not(feature = "mtproto"))]
+        {
+            let _ = (index, username);
+            Err(anyhow::anyhow!(
+                "built without voice support (--features voice-native); assistant cannot join"
+            ))
+        }
+    }
+
+    /// Inspect an invite link from the assistant's side without joining.
+    /// Diagnostic for fresh links surfacing as INVITE_HASH_EXPIRED on
+    /// import: tells whether the hash is already dead at check time
+    /// (link creation problem) or only dies on import (account/chat
+    /// restriction). Returns only the result variant name, no chat data.
+    pub async fn check_invite_link(&self, index: usize, invite_link: &str) -> anyhow::Result<String> {
+        #[cfg(feature = "mtproto")]
+        {
+            let client = self.get_client(index).ok_or_else(|| {
+                anyhow::anyhow!("Assistant #{index} is not connected to Telegram MTProto")
+            })?;
+            match tokio::time::timeout(Duration::from_secs(30), client.check_invite(invite_link)).await {
+                Ok(Ok(invite)) => {
+                    let dbg = format!("{invite:?}");
+                    let variant = dbg
+                        .split(['(', '{', ' '])
+                        .next()
+                        .unwrap_or("unknown")
+                        .to_string();
+                    Ok(variant)
+                }
+                Ok(Err(e)) => Err(anyhow::anyhow!("{e}")),
+                Err(_) => Err(anyhow::anyhow!("assistant invite check timed out")),
+            }
+        }
+        #[cfg(not(feature = "mtproto"))]
+        {
+            let _ = (index, invite_link);
+            Err(anyhow::anyhow!(
+                "built without voice support (--features voice-native); assistant cannot join"
+            ))
+        }
+    }
+
     pub fn mark_unhealthy(&self, index: usize) {
         if let Some(inst) = self.assistants.iter().find(|a| a.index == index) {
             inst.healthy.store(false, Ordering::Relaxed);

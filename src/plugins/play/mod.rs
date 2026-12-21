@@ -115,16 +115,15 @@ pub async fn ensure_assistant_in_group(
         ));
     }
     let lang = state.db.get_lang(target_chat).await;
-    // Public group/channel: join by username. A private invite hash for
-    // a chat that went public is retired by Telegram and every fresh
-    // create_chat_invite_link hash surfaced as INVITE_HASH_EXPIRED.
+    // Public group/channel: join by username (channels.joinChannel).
+    // join_link only imports invite hashes, so a t.me/<username> link
+    // handed to it fails as a bogus hash; use join_public_chat instead.
     if let Ok(chat) = bot.get_chat(ChatId(target_chat)).await {
         if let Some(username) = chat.username() {
             if !username.is_empty() {
-                let public_link = format!("https://t.me/{username}");
                 match state
                     .assistants
-                    .join_group_via_invite(assistant_index, &public_link)
+                    .join_public_chat(assistant_index, username)
                     .await
                 {
                     Ok(()) => return Ok(()),
@@ -162,6 +161,42 @@ pub async fn ensure_assistant_in_group(
                     &[&e.to_string()]
                 ))
             })?;
+        // Diagnostic (no hash logged): fresh links for chat
+        // -1002562168076 kept surfacing as INVITE_HASH_EXPIRED on import
+        // (2026-12-21). Log link metadata and the assistant-side
+        // checkChatInvite result so the next recurrence shows whether
+        // the hash is dead at creation or only dies on import.
+        let link_kind = if invite.invite_link.contains("/+") {
+            "plus"
+        } else if invite.invite_link.contains("/joinchat/") {
+            "joinchat"
+        } else {
+            "other"
+        };
+        warn!(
+            "assistant invite created for chat {target_chat}: kind={link_kind} len={} creates_join_request={} is_primary={} is_revoked={} expire_date={:?} member_limit={:?}",
+            invite.invite_link.len(),
+            invite.creates_join_request,
+            invite.is_primary,
+            invite.is_revoked,
+            invite.expire_date,
+            invite.member_limit,
+        );
+        match state
+            .assistants
+            .check_invite_link(assistant_index, &invite.invite_link)
+            .await
+        {
+            Ok(variant) => {
+                warn!("assistant invite check for chat {target_chat}: {variant}");
+                if variant == "Already" && assistant_is_member(bot, target_chat, uid).await {
+                    return Ok(());
+                }
+            }
+            Err(e) => {
+                warn!("assistant invite check failed for chat {target_chat}: {e}");
+            }
+        }
         match state
             .assistants
             .join_group_via_invite(assistant_index, &invite.invite_link)
@@ -175,6 +210,29 @@ pub async fn ensure_assistant_in_group(
                     return Ok(());
                 }
                 let msg = e.to_string();
+                // Join-request group: import created a pending request
+                // instead of joining. The bot is admin here, so approve
+                // its own assistant's request and recheck membership.
+                if msg.contains("INVITE_REQUEST_SENT") {
+                    match bot
+                        .approve_chat_join_request(ChatId(target_chat), UserId(uid))
+                        .await
+                    {
+                        Ok(_) => {
+                            if assistant_is_member(bot, target_chat, uid).await {
+                                return Ok(());
+                            }
+                            warn!(
+                                "assistant join request approved for chat {target_chat} but membership not visible yet"
+                            );
+                        }
+                        Err(ae) => {
+                            warn!(
+                                "assistant join request approve failed for chat {target_chat}: {ae}"
+                            );
+                        }
+                    }
+                }
                 let expired = msg.contains("INVITE_HASH_EXPIRED");
                 let flood = flood_wait_secs(&msg);
                 last_err = Some(e);

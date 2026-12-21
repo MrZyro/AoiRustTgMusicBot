@@ -179,6 +179,13 @@ pub fn emoji_id(key: &str) -> Option<&'static str> {
     PREMIUM_EMOJIS.get(key).map(|(id, _)| *id)
 }
 
+/// Normal (non-premium) fallback emoji for a registry key. Buttons use this
+/// in their text: `icon_custom_emoji_id` renders blank when the bot owner's
+/// Telegram Premium has expired, so button icons must never rely on it.
+pub fn fallback_emoji(key: &str) -> &'static str {
+    PREMIUM_EMOJIS.get(key).map(|(_, fb)| *fb).unwrap_or("🎵")
+}
+
 /// Escape HTML special characters for Telegram `ParseMode::Html`.
 pub fn escape_html(input: &str) -> String {
     input

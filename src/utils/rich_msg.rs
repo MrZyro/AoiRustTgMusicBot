@@ -1,14 +1,16 @@
 //! Telegram Bot API 9.4+ rich message & styled custom-emoji inline button client.
 //!
 //! 1:1 port of `AoiMusic/utils/rich_msg.py`:
-//! - Inline buttons with `style` (`"primary"` blue, `"success"` green, `"danger"` red)
-//!   and `icon_custom_emoji_id` from the Musiciconis 150-emoji registry.
-//! - Icon-only buttons using `BLANK_BTN_TEXT` (`\u{2060}`) so only the custom emoji renders.
+//! - Inline buttons with `style` (`"primary"` blue, `"success"` green, `"danger"` red).
+//! - Button icons are normal emoji in the button text (registry fallback),
+//!   never `icon_custom_emoji_id`: custom-emoji button icons render blank
+//!   when the bot owner's Telegram Premium has expired. Every button also
+//!   carries a text label, so no button can ever appear blank.
 //! - Direct Bot API `sendMessage`, `sendPhoto` (URL or local PNG), `editMessageText`,
 //!   `editMessageCaption`, `editMessageReplyMarkup`, `deleteMessage`, `answerCallbackQuery`,
 //!   and `getUserProfilePhotos`/`getFile` for caching the bot's own avatar.
 
-use crate::utils::premium_emoji::{emoji_id, BLANK_BTN_TEXT};
+use crate::utils::premium_emoji::fallback_emoji;
 use anyhow::{anyhow, Result};
 use dashmap::DashMap;
 use once_cell::sync::Lazy;
@@ -43,53 +45,109 @@ pub struct RichBtn {
 
 pub type RichKeyboard = Vec<Vec<RichBtn>>;
 
-/// Build a styled callback button with optional Musiciconis custom emoji icon.
+/// English label for an icon key, used when a button would otherwise be
+/// icon-only. Keeps every button readable without premium emoji.
+fn icon_label(key: &str) -> String {
+    let label = match key {
+        "PLAY" | "PLAY_CIRCLE" | "PLAY_OUTLINE" => "Play",
+        "PAUSE" | "EQ_OFF" => "Pause",
+        "STOP" | "STOP_CIRCLE" => "Stop",
+        "REPEAT" | "LOOP" => "Replay",
+        "NEXT_TRACK" | "SPEED" => "Skip",
+        "PREVIOUS_TRACK" => "Back",
+        "CLOSE" | "CROSS_BADGE" => "Close",
+        "CHECK" | "CHECK_CIRCLE" | "CHECKMARK" | "VERIFIED" | "VERIFIED_BADGE" => "Done",
+        "BACK_ARROW" | "LEFT_CHEVRON" | "REPLY_UNDO" => "Back",
+        "FORWARD_ARROW" | "RIGHT_CHEVRON" | "FORWARD" | "FORWARD_REDO" => "Next",
+        _ => "",
+    };
+    if !label.is_empty() {
+        return label.to_string();
+    }
+    // Humanize any other registry key: "QUEUE_LIST" -> "Queue List".
+    key.split('_')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let lower = w.to_ascii_lowercase();
+            let mut chars = lower.chars();
+            match chars.next() {
+                Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Button text with a normal-emoji icon prefix. Blank/invisible text gets
+/// the icon's English label so the button is never blank.
+fn btn_text(text: String, emoji_key: Option<&str>) -> String {
+    let visible: String = text
+        .chars()
+        .filter(|c| !matches!(c, '\u{2060}' | '\u{200b}' | '\u{feff}'))
+        .collect();
+    let visible = visible.trim();
+    match emoji_key {
+        Some(key) => {
+            let icon = fallback_emoji(key);
+            if visible.is_empty() {
+                format!("{icon} {}", icon_label(key))
+            } else if visible.starts_with(icon) {
+                visible.to_string()
+            } else {
+                format!("{icon} {visible}")
+            }
+        }
+        None => {
+            if visible.is_empty() {
+                "🎵 Menu".to_string()
+            } else {
+                visible.to_string()
+            }
+        }
+    }
+}
+
+/// Build a styled callback button with a normal-emoji icon in its text.
 pub fn pbtn(
     text: impl Into<String>,
     callback_data: impl Into<String>,
     style: Option<BtnStyle>,
     emoji_key: Option<&str>,
 ) -> RichBtn {
-    let icon = emoji_key.and_then(emoji_id).map(str::to_string);
     RichBtn {
-        text: text.into(),
+        text: btn_text(text.into(), emoji_key),
         callback_data: Some(callback_data.into()),
         url: None,
         style,
-        icon_custom_emoji_id: icon,
+        // Never set: custom-emoji icons render blank without owner Premium.
+        icon_custom_emoji_id: None,
     }
 }
 
-/// Build an icon-only button (`text = "\u{2060}"`) with Bot API 9.4 `icon_custom_emoji_id`.
+/// Build a control button with normal emoji + English label (e.g. "⏸️ Pause").
+/// Formerly icon-only via `icon_custom_emoji_id`, which rendered blank.
 pub fn pbtn_icon(
     callback_data: impl Into<String>,
     style: Option<BtnStyle>,
     emoji_key: &str,
 ) -> RichBtn {
-    let icon = emoji_id(emoji_key).map(str::to_string);
-    RichBtn {
-        text: BLANK_BTN_TEXT.to_string(),
-        callback_data: Some(callback_data.into()),
-        url: None,
-        style,
-        icon_custom_emoji_id: icon,
-    }
+    pbtn("", callback_data, style, Some(emoji_key))
 }
 
-/// Build a styled URL button with optional Musiciconis custom emoji icon.
+/// Build a styled URL button with a normal-emoji icon in its text.
 pub fn pbtn_url(
     text: impl Into<String>,
     url: impl Into<String>,
     style: Option<BtnStyle>,
     emoji_key: Option<&str>,
 ) -> RichBtn {
-    let icon = emoji_key.and_then(emoji_id).map(str::to_string);
     RichBtn {
-        text: text.into(),
+        text: btn_text(text.into(), emoji_key),
         callback_data: None,
         url: Some(url.into()),
         style,
-        icon_custom_emoji_id: icon,
+        icon_custom_emoji_id: None,
     }
 }
 
@@ -763,20 +821,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn serializes_bot_api_94_style_and_custom_emoji() {
+    fn buttons_use_normal_emoji_and_labels_never_blank() {
         let kb: RichKeyboard = vec![
             vec![pbtn_icon("ADMIN Pp|-1001", Some(BtnStyle::Primary), "PAUSE")],
             vec![pbtn("ᴄʟᴏsᴇ", "close", Some(BtnStyle::Danger), Some("CLOSE"))],
+            vec![pbtn("", "noop", None, None)],
         ];
         let v = keyboard_to_json(&kb);
         let row0 = &v["inline_keyboard"][0][0];
-        assert_eq!(row0["text"], BLANK_BTN_TEXT);
+        assert_eq!(row0["text"], "⏸️ Pause");
         assert_eq!(row0["style"], "primary");
-        assert_eq!(row0["icon_custom_emoji_id"], "6066418362437608659");
+        // Custom-emoji icons render blank without owner Premium: never sent.
+        assert!(row0.get("icon_custom_emoji_id").is_none());
         let row1 = &v["inline_keyboard"][1][0];
-        assert_eq!(row1["text"], "ᴄʟᴏsᴇ");
+        assert_eq!(row1["text"], "❌ ᴄʟᴏsᴇ");
         assert_eq!(row1["style"], "danger");
-        assert_eq!(row1["icon_custom_emoji_id"], "6066466053754463286");
+        assert!(row1.get("icon_custom_emoji_id").is_none());
+        assert_eq!(v["inline_keyboard"][2][0]["text"], "🎵 Menu");
     }
 
     #[test]

@@ -225,7 +225,7 @@ pub fn main_rows(
             Some(BtnStyle::Success),
             Some("TIMER"),
         )],
-        // Row 2: 4 icon-only controls (BLANK_BTN_TEXT + custom emoji)
+        // Row 2: 4 controls, normal emoji + label (never blank)
         vec![
             pbtn_icon(format!("ADMIN Pp|{chat_id}"), Some(pp_style), pp_emoji),
             pbtn_icon(format!("ADMIN Replay|{chat_id}"), Some(BtnStyle::Primary), "REPEAT"),
@@ -695,27 +695,30 @@ impl PanelManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::premium_emoji::BLANK_BTN_TEXT;
 
     #[test]
     fn builds_exact_5_row_main_panel_and_3_page_menu() {
         let texts = PanelTexts::english();
         let rows = main_rows(-1001, "vid123", "01:10", "04:28", 26.0, false, true, &texts);
         assert_eq!(rows.len(), 5);
-        assert_eq!(rows[0][0].text, "01:10 ——◉——————— 04:28");
+        assert_eq!(rows[0][0].text, "⏱️ 01:10 ——◉——————— 04:28");
         assert_eq!(rows[0][0].callback_data.as_deref(), Some("GetTimer"));
         assert_eq!(rows[1].len(), 4);
-        assert_eq!(rows[1][0].text, BLANK_BTN_TEXT);
+        assert_eq!(rows[1][0].text, "⏸️ Pause");
+        assert_eq!(rows[1][1].text, "🔁 Replay");
+        assert_eq!(rows[1][2].text, "⏭️ Skip");
+        assert_eq!(rows[1][3].text, "⏹️ Stop");
+        assert!(rows.iter().flatten().all(|b| b.icon_custom_emoji_id.is_none()));
         assert_eq!(rows[1][0].callback_data.as_deref(), Some("ADMIN Pp|-1001"));
-        assert_eq!(rows[2][0].text, "ᴘʟᴀʏʟɪsᴛ");
-        assert_eq!(rows[2][1].text, "ᴀᴜᴛᴏ : ᴏɴ");
-        assert_eq!(rows[3][0].text, "sᴜɢɢᴇsᴛ");
-        assert_eq!(rows[3][1].text, "ᴍᴇɴᴜ");
-        assert_eq!(rows[4][0].text, "ᴄʟᴏsᴇ");
+        assert_eq!(rows[2][0].text, "➕ ᴘʟᴀʏʟɪsᴛ");
+        assert_eq!(rows[2][1].text, "✨ ᴀᴜᴛᴏ : ᴏɴ");
+        assert_eq!(rows[3][0].text, "✨ sᴜɢɢᴇsᴛ");
+        assert_eq!(rows[3][1].text, "🎚️ ᴍᴇɴᴜ");
+        assert_eq!(rows[4][0].text, "❌ ᴄʟᴏsᴇ");
 
         let p0 = menu_pages_rows(-1001, "vid123", 0, false, &texts);
         assert_eq!(p0.len(), 3);
-        assert_eq!(p0[0][0].text, "ᴘᴀᴜsᴇ");
+        assert_eq!(p0[0][0].text, "⏸️ ᴘᴀᴜsᴇ");
         assert_eq!(p0[1][0].callback_data.as_deref(), Some("GetQueued g|vid123"));
         let p1 = menu_pages_rows(-1001, "vid123", 1, false, &texts);
         assert_eq!(p1[1][1].callback_data.as_deref(), Some("VSkip|-1001"));

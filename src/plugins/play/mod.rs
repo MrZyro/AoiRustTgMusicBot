@@ -1406,12 +1406,12 @@ pub fn playback_controls_markup(chat_id: i64) -> teloxide::types::InlineKeyboard
     use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup};
     InlineKeyboardMarkup::new(vec![
         vec![
-            InlineKeyboardButton::callback("⏸️", format!("ADMIN Pp|{chat_id}")),
-            InlineKeyboardButton::callback("🔁", format!("ADMIN Replay|{chat_id}")),
-            InlineKeyboardButton::callback("⏭️", format!("ADMIN Skip|{chat_id}")),
-            InlineKeyboardButton::callback("⏹️", format!("ADMIN Stop|{chat_id}")),
+            InlineKeyboardButton::callback("⏸️ Pause", format!("ADMIN Pp|{chat_id}")),
+            InlineKeyboardButton::callback("🔁 Replay", format!("ADMIN Replay|{chat_id}")),
+            InlineKeyboardButton::callback("⏭️ Skip", format!("ADMIN Skip|{chat_id}")),
+            InlineKeyboardButton::callback("⏹️ Stop", format!("ADMIN Stop|{chat_id}")),
         ],
-        vec![InlineKeyboardButton::callback("ᴄʟᴏsᴇ", "close")],
+        vec![InlineKeyboardButton::callback("❌ ᴄʟᴏsᴇ", "close")],
     ])
 }
 

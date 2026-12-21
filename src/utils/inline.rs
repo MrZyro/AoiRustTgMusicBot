@@ -157,8 +157,8 @@ pub fn setting_markup(i18n: &I18n, lang: &str) -> RichKeyboard {
 }
 
 fn quality_btn(label: impl Into<String>, cb: &str, selected: bool) -> RichBtn {
-    // Labels carry a "{0}" marker slot (strings ST_B_8..17); the premium
-    // icon + success style already mark the selection, so no ✅ in text.
+    // Labels carry a "{0}" marker slot (strings ST_B_8..17); strip it —
+    // pbtn adds a normal-emoji icon (✅ selected / 🎚️ otherwise) to the text.
     let label = label.into().replace("{0}", "").trim().to_string();
     if selected {
         pbtn(label, cb, Some(BtnStyle::Success), Some("CHECK_CIRCLE"))

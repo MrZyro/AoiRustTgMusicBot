@@ -453,6 +453,28 @@ impl VoiceEngine {
                 Err(e) => {
                     warn!("Auto-advance track failed in chat {chat_id}: {e}; trying next");
                     next = self.queue.get().and_then(|q| q.advance(chat_id));
+                    // Queue dry (the failed track was the autoplay pick):
+                    // fetch a fresh autoplay track instead of leaving —
+                    // one upstream download failure (e.g. media API
+                    // 502/403) must not kill the whole session. The
+                    // failed track is the seed, so it is excluded from
+                    // the next pick; the attempts cap bounds retries.
+                    if next.is_none() {
+                        let autoplay_on = self
+                            .autoplay_fn
+                            .get()
+                            .map(|f| f(chat_id))
+                            .unwrap_or(false);
+                        if autoplay_on {
+                            if let (Some(platforms), Some(queue)) =
+                                (self.platforms.get(), self.queue.get())
+                            {
+                                next = platforms
+                                    .autoplay_next(queue, chat_id, &next_track)
+                                    .await;
+                            }
+                        }
+                    }
                 }
             }
         }

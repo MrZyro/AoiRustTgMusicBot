@@ -4,6 +4,47 @@ set -euo pipefail
 mkdir -p "$HOME/.local/bin" "$HOME/.local/aoi-libs"
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/cargo/bin:$PATH"
 
+# yt-dlp fallback: when the media API fails (503/404), the bot shells out to
+# `yt-dlp` on PATH. The hosting image does not ship it, so install the official
+# standalone binary (no Python needed) into ~/.local/bin. Best-effort only:
+# a failed download must never block bot startup.
+ensure_ytdlp() {
+  if command -v yt-dlp >/dev/null 2>&1; then
+    return 0
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "[start] yt-dlp missing and curl unavailable; media API fallback disabled"
+    return 0
+  fi
+  local asset="yt-dlp_linux"
+  case "$(uname -m 2>/dev/null || echo x86_64)" in
+    aarch64|arm64) asset="yt-dlp_linux_aarch64" ;;
+  esac
+  local base="https://github.com/yt-dlp/yt-dlp/releases/latest/download"
+  local tmp="$HOME/.local/bin/.yt-dlp.tmp"
+  echo "[start] Installing yt-dlp fallback binary (${asset})..."
+  if ! curl -fL --silent --show-error --max-time 90 "${base}/${asset}" -o "$tmp" || [ ! -s "$tmp" ]; then
+    echo "[start] yt-dlp download failed; continuing without fallback"
+    rm -f "$tmp"
+    return 0
+  fi
+  # Verify against the release SHA2-256SUMS when available; mismatch = discard.
+  if curl -fsL --silent --max-time 20 "${base}/SHA2-256SUMS" -o "$tmp.sums" 2>/dev/null && [ -s "$tmp.sums" ]; then
+    local expected actual
+    expected="$(awk -v a="$asset" '$2 == a {print $1}' "$tmp.sums" | head -n1)"
+    actual="$(sha256sum "$tmp" 2>/dev/null | awk '{print $1}')"
+    rm -f "$tmp.sums"
+    if [ -n "$expected" ] && [ -n "$actual" ] && [ "$expected" != "$actual" ]; then
+      echo "[start] yt-dlp checksum MISMATCH — discarding download"
+      rm -f "$tmp"
+      return 0
+    fi
+  fi
+  chmod +x "$tmp" && mv "$tmp" "$HOME/.local/bin/yt-dlp"
+  echo "[start] yt-dlp ready: $("$HOME/.local/bin/yt-dlp" --version 2>/dev/null || echo unknown)"
+}
+ensure_ytdlp
+
 # 0. Fast-path: Run prebuilt binary immediately if present or downloadable from GitHub Releases (2-second boot!)
 # Reuse a cached binary only if it was built for this source tree.
 # (An old no-voice binary left in the folder must never shadow new code.)

@@ -723,8 +723,8 @@ mod tests {
         let p1 = menu_pages_rows(-1001, "vid123", 1, false, &texts);
         assert_eq!(p1[1][1].callback_data.as_deref(), Some("VSkip|-1001"));
         let p2 = menu_pages_rows(-1001, "vid123", 2, false, &texts);
-        assert_eq!(p2[0][0].text, "-10s");
-        assert_eq!(p2[1][1].text, "+30s");
+        assert_eq!(p2[0][0].text, "⏮️ -10s");
+        assert_eq!(p2[1][1].text, "➡️ +30s");
     }
 
     #[test]

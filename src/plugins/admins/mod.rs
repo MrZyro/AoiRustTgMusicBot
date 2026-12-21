@@ -251,7 +251,9 @@ pub async fn handle_admin_music_command(
                         }
                     }
                 }
-                None => rich_md(&state.i18n.get(&lang, "admin_23")),
+                // admin_23 is the shuffle-success text with a {0} slot;
+                // seek with nothing playing is admin_30.
+                None => rich_md(&state.i18n.get(&lang, "admin_30")),
             };
             let _ = state
                 .tg_rich

@@ -221,7 +221,20 @@ impl AoiMusicApi {
     }
 
     pub async fn health(&self) -> Result<Value, AoiMusicApiError> {
-        self.json_request(reqwest::Method::GET, "/health", None, None).await
+        // aoinetwork.in serves health at /api/health ({"ok":true,...});
+        // bare /health 404s there. Keep /health as fallback for
+        // self-hosted media API deployments.
+        match self
+            .json_request(reqwest::Method::GET, "/api/health", None, None)
+            .await
+        {
+            Ok(v) => Ok(v),
+            Err(AoiMusicApiError::Api { status: 404, .. }) => {
+                self.json_request(reqwest::Method::GET, "/health", None, None)
+                    .await
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn check(&self) -> bool {

@@ -97,7 +97,15 @@ pub async fn start_playback(
                 let disconnected = msg.contains("not connected")
                     || msg.contains("not authorized")
                     || msg.contains("no healthy assistant");
+                // First join can race the assistant's group membership / VC
+                // start and fail CHAT_ADMIN_REQUIRED, then succeed moments
+                // later. Retry once; ensure_assistant_in_group runs again.
+                let admin_race = msg.contains("CHAT_ADMIN_REQUIRED");
                 last_err = Some(e);
+                if admin_race && attempt == 0 {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    continue;
+                }
                 if disconnected && state.assistants.healthy_count() > 1 {
                     state.assistants.mark_unhealthy(idx);
                     continue;
@@ -290,7 +298,14 @@ pub async fn handle_play_command(
             || r.document().is_some()
     });
     if query.is_empty() && !has_reply_media {
-        let text = rich_md(&state.i18n.get(&lang, "play_2"));
+        // play_2 is the channel-play notice and carries a {0} slot for the
+        // linked channel; sending it raw showed "Linked channel: {0}".
+        // Normal /play with no query gets a usage hint instead.
+        let text = if cmd.starts_with('c') {
+            rich_md(&tf(state, &lang, "play_2", &[&target_chat.to_string()]))
+        } else {
+            rich_md(&tf(state, &lang, "play_usage", &[cmd]))
+        };
         let _ = state
             .tg_rich
             .send_message(chat_id, &text, None, Some(msg.id.0), true)
@@ -613,7 +628,12 @@ pub async fn handle_channelplay(
             .send_message(chat_id, &text, None, Some(msg.id.0), true)
             .await;
     } else {
-        let text = rich_md(&state.i18n.get(&lang, "cplay_1"));
+        let text = rich_md(&tf(
+            state,
+            &lang,
+            "cplay_1",
+            &[&chat_id.to_string(), "channelplay"],
+        ));
         let _ = state
             .tg_rich
             .send_message(chat_id, &text, None, Some(msg.id.0), true)

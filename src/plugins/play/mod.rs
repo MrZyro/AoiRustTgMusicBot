@@ -632,7 +632,7 @@ pub async fn handle_channelplay(
             state,
             &lang,
             "cplay_1",
-            &[&chat_id.to_string(), "channelplay"],
+            &[&chat_id.to_string(), &"channelplay".to_string()],
         ));
         let _ = state
             .tg_rich

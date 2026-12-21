@@ -1,7 +1,7 @@
 //! Native Rust client for the AoiMusic Media API (`https://www.aoinetwork.in`).
 //!
 //! 100% behavioral parity with `AoiMusic/core/media_api.py`:
-//! - `GET /health`
+//! - `GET /api/health` (fallback `GET /health`)
 //! - `POST /v1/resolve`
 //! - `POST /v1/search`
 //! - `POST /v1/formats`

@@ -7,7 +7,9 @@ use crate::core::AppState;
 use crate::utils::inline;
 use crate::utils::premium_emoji::{escape_html, pe};
 use crate::utils::rich_msg::{format_lang, pbtn, rich_md, BtnStyle, RichKeyboard};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use teloxide::prelude::*;
 use teloxide::net::Download;
 use teloxide::types::{ChatId, ChatMemberStatus, FileId, UserId};
@@ -19,6 +21,61 @@ fn t(state: &AppState, lang: &str, key: &str) -> String {
 
 fn tf(state: &AppState, lang: &str, key: &str, args: &[&str]) -> String {
     format_lang(&state.i18n.get(lang, key), args)
+}
+
+/// Per-chat cooldown after a failed assistant join. Repeated /play in a
+/// group whose invite keeps expiring hammered importChatInvite until
+/// Telegram FLOOD_WAITed the assistant account (273s on 2026-12-21),
+/// which then blocks joins in every other group too.
+fn join_cooldowns() -> &'static Mutex<HashMap<i64, Instant>> {
+    static MAP: OnceLock<Mutex<HashMap<i64, Instant>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn join_cooldown_remaining(chat: i64) -> Option<u64> {
+    let map = join_cooldowns().lock().ok()?;
+    let until = map.get(&chat)?;
+    let remain = until.saturating_duration_since(Instant::now()).as_secs();
+    if remain > 0 {
+        Some(remain)
+    } else {
+        None
+    }
+}
+
+fn set_join_cooldown(chat: i64, secs: u64) {
+    if let Ok(mut map) = join_cooldowns().lock() {
+        map.insert(chat, Instant::now() + Duration::from_secs(secs));
+    }
+}
+
+/// Parse `FLOOD_WAIT (value: 273)` style errors into seconds.
+fn flood_wait_secs(msg: &str) -> Option<u64> {
+    if !msg.contains("FLOOD_WAIT") {
+        return None;
+    }
+    let digits: String = msg
+        .split("value:")
+        .nth(1)
+        .unwrap_or("")
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u64>().ok().filter(|s| *s > 0)
+}
+
+async fn assistant_is_member(bot: &Bot, target_chat: i64, uid: u64) -> bool {
+    match bot.get_chat_member(ChatId(target_chat), UserId(uid)).await {
+        Ok(member) => matches!(
+            member.status(),
+            ChatMemberStatus::Owner
+                | ChatMemberStatus::Administrator
+                | ChatMemberStatus::Member
+                | ChatMemberStatus::Restricted
+        ),
+        Err(_) => false,
+    }
 }
 
 /// Make sure the assigned assistant is actually a member of the target
@@ -50,12 +107,48 @@ pub async fn ensure_assistant_in_group(
             warn!("assistant member check failed for chat {target_chat}: {e}");
         }
     }
+    // Membership check above runs first, so manually adding the assistant
+    // bypasses the cooldown immediately.
+    if let Some(remain) = join_cooldown_remaining(target_chat) {
+        return Err(anyhow::anyhow!(
+            "assistant could not join this group (invite link expired / flood wait); add the assistant to the group manually or retry in {remain}s"
+        ));
+    }
+    let lang = state.db.get_lang(target_chat).await;
+    // Public group/channel: join by username. A private invite hash for
+    // a chat that went public is retired by Telegram and every fresh
+    // create_chat_invite_link hash surfaced as INVITE_HASH_EXPIRED.
+    if let Ok(chat) = bot.get_chat(ChatId(target_chat)).await {
+        if let Some(username) = chat.username() {
+            if !username.is_empty() {
+                let public_link = format!("https://t.me/{username}");
+                match state
+                    .assistants
+                    .join_group_via_invite(assistant_index, &public_link)
+                    .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        if assistant_is_member(bot, target_chat, uid).await {
+                            return Ok(());
+                        }
+                        warn!(
+                            "assistant public join failed for chat {target_chat} (@{username}): {e}; falling back to invite link"
+                        );
+                        if let Some(secs) = flood_wait_secs(&e.to_string()) {
+                            set_join_cooldown(target_chat, secs);
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+    }
     // Assistant is not in the group: create an invite link and join with
     // it. create_chat_invite_link (not export_) so the group's primary
     // link is not revoked; a revoked/expired hash surfaced as
     // INVITE_HASH_EXPIRED and killed playback. Retry once with a fresh
     // link if the hash still expires under us.
-    let lang = state.db.get_lang(target_chat).await;
     let mut last_err: Option<anyhow::Error> = None;
     for attempt in 0..2 {
         let invite = bot
@@ -76,13 +169,25 @@ pub async fn ensure_assistant_in_group(
         {
             Ok(()) => return Ok(()),
             Err(e) => {
-                let expired = e.to_string().contains("INVITE_HASH_EXPIRED");
+                // The join may have landed even though Telegram reported
+                // the hash expired; trust membership over the error.
+                if assistant_is_member(bot, target_chat, uid).await {
+                    return Ok(());
+                }
+                let msg = e.to_string();
+                let expired = msg.contains("INVITE_HASH_EXPIRED");
+                let flood = flood_wait_secs(&msg);
                 last_err = Some(e);
                 if expired && attempt == 0 {
                     warn!(
                         "assistant invite hash expired for chat {target_chat}; retrying with fresh link"
                     );
                     continue;
+                }
+                if let Some(secs) = flood {
+                    set_join_cooldown(target_chat, secs);
+                } else if expired {
+                    set_join_cooldown(target_chat, 300);
                 }
                 break;
             }
@@ -136,8 +241,10 @@ pub async fn start_playback(
                 // First join can race the assistant's group membership / VC
                 // start and fail CHAT_ADMIN_REQUIRED, then succeed moments
                 // later. Retry once; ensure_assistant_in_group runs again.
-                let admin_race = msg.contains("CHAT_ADMIN_REQUIRED")
-                    || msg.contains("INVITE_HASH_EXPIRED");
+                // INVITE_HASH_EXPIRED is NOT retried here: ensure already
+                // retried with a fresh link, and an outer retry doubled
+                // the importChatInvite calls until FLOOD_WAIT.
+                let admin_race = msg.contains("CHAT_ADMIN_REQUIRED");
                 last_err = Some(e);
                 if admin_race && attempt == 0 {
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;

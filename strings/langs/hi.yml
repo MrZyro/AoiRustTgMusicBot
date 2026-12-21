@@ -1192,3 +1192,5 @@ yt_resolution_failed_no_ytdlp : "Aoi Music API के ज़रिए YouTube �
 yt_dlp_failed : "yt-dlp विफल रहा: {0}"
 yt_unknown_title : "अज्ञात"
 yt_dlp_no_stream_url : "yt-dlp ने कोई स्ट्रीम URL नहीं दिया"
+
+play_usage: "🎵 **Usage:** /{0} <song name or link>\n\nExample: /{0} tum hi ho\nOr reply to an audio/video file with /{0}"

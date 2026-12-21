@@ -1193,3 +1193,5 @@ yt_resolution_failed_no_ytdlp : "YouTube resolution သည် Aoi Music API ဖ�
 yt_dlp_failed : "yt-dlp မအောင်မြင်ပါ: {0}"
 yt_unknown_title : "မသိရ"
 yt_dlp_no_stream_url : "yt-dlp မှ stream URL ပြန်မရပါ"
+
+play_usage: "🎵 **Usage:** /{0} <song name or link>\n\nExample: /{0} tum hi ho\nOr reply to an audio/video file with /{0}"

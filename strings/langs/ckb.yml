@@ -1192,3 +1192,5 @@ yt_resolution_failed_no_ytdlp : "چارەسەرکردنی یووتیوب لە ڕ
 yt_dlp_failed : "yt-dlp شکستی هێنا: {0}"
 yt_unknown_title : "نەناسراو"
 yt_dlp_no_stream_url : "yt-dlp هیچ بەستەرێکی پەخشی نەگەڕاندەوە"
+
+play_usage: "🎵 **Usage:** /{0} <song name or link>\n\nExample: /{0} tum hi ho\nOr reply to an audio/video file with /{0}"

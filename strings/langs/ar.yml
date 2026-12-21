@@ -1193,3 +1193,5 @@ yt_resolution_failed_no_ytdlp : "فشل حل YouTube عبر Aoi Music API ولم
 yt_dlp_failed : "فشل yt-dlp: {0}"
 yt_unknown_title : "غير معروف"
 yt_dlp_no_stream_url : "لم يُرجع yt-dlp أي رابط بث"
+
+play_usage: "🎵 **Usage:** /{0} <song name or link>\n\nExample: /{0} tum hi ho\nOr reply to an audio/video file with /{0}"

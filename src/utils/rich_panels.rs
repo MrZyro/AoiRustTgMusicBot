@@ -22,6 +22,17 @@ pub struct ActivePanel {
     pub is_photo: bool,
 }
 
+/// True when editing a panel can never succeed again (message deleted or
+/// replaced, chat gone), so the live ticker should drop the stale panel
+/// instead of retrying every tick.
+fn is_permanent_edit_error(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    m.contains("message to edit not found")
+        || m.contains("message can't be edited")
+        || m.contains("message_id_invalid")
+        || m.contains("chat not found")
+}
+
 #[derive(Clone, Default)]
 pub struct PanelManager {
     pub active: Arc<DashMap<i64, ActivePanel>>,
@@ -684,7 +695,21 @@ impl PanelManager {
                         &texts,
                     );
                     if let Err(e) = tg.edit_reply_markup(panel.chat_id, panel.message_id, &kb).await {
-                        debug!("live ticker edit skipped for {}: {e}", panel.chat_id);
+                        let msg = e.to_string();
+                        if is_permanent_edit_error(&msg) {
+                            // Panel message is gone (deleted/replaced): drop the
+                            // stale panel so the ticker stops retrying a dead
+                            // message every 18s. Only remove if it is still the
+                            // same panel, not a newer one for this chat.
+                            self.active
+                                .remove_if(&panel.chat_id, |_, p| p.message_id == panel.message_id);
+                            debug!(
+                                "live ticker removed stale panel for {}: {msg}",
+                                panel.chat_id
+                            );
+                        } else {
+                            debug!("live ticker edit skipped for {}: {msg}", panel.chat_id);
+                        }
                     }
                 }
             }
@@ -736,4 +761,16 @@ mod tests {
         let off = next_html(&[], false, &texts);
         assert!(off.contains("ᴛᴜʀɴ ᴏɴ ᴀᴜᴛᴏᴘʟᴀʏ"), "{off}");
     }
+    #[test]
+    fn permanent_edit_errors_drop_stale_panel() {
+        assert!(is_permanent_edit_error(
+            "Telegram API editMessageReplyMarkup failed: Bad Request: message to edit not found"
+        ));
+        assert!(is_permanent_edit_error("Bad Request: MESSAGE_ID_INVALID"));
+        assert!(!is_permanent_edit_error(
+            "Telegram API editMessageReplyMarkup failed: Bad Request: message is not modified"
+        ));
+        assert!(!is_permanent_edit_error("network timeout"));
+    }
+
 }

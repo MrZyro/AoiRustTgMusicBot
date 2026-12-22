@@ -99,9 +99,21 @@ pub async fn ensure_assistant_in_group(
             ChatMemberStatus::Restricted => return Ok(()),
             ChatMemberStatus::Banned => {
                 // Unban first, otherwise the invite join will fail.
-                let _ = bot.unban_chat_member(ChatId(target_chat), UserId(uid)).await;
+                // A banned user checking a fresh invite link gets
+                // INVITE_HASH_EXPIRED from Telegram, which is exactly
+                // what chat -1002562168076 kept showing (2026-12-22
+                // 05:17Z: fresh, non-revoked link dead at check time),
+                // so log whether the unban actually landed.
+                match bot.unban_chat_member(ChatId(target_chat), UserId(uid)).await {
+                    Ok(_) => warn!("assistant was banned in chat {target_chat}; unbanned"),
+                    Err(e) => {
+                        warn!("assistant unban failed for chat {target_chat}: {e}")
+                    }
+                }
             }
-            ChatMemberStatus::Left => {}
+            ChatMemberStatus::Left => {
+                warn!("assistant status in chat {target_chat}: left (not a member)");
+            }
         },
         Err(e) => {
             warn!("assistant member check failed for chat {target_chat}: {e}");
@@ -150,6 +162,26 @@ pub async fn ensure_assistant_in_group(
     // link if the hash still expires under us.
     let mut last_err: Option<anyhow::Error> = None;
     for attempt in 0..2 {
+        // Second attempt after an expired-hash failure: unban again
+        // (a ban makes fresh links read as INVITE_HASH_EXPIRED to the
+        // banned account) and use the group's primary invite link
+        // instead of another created link, so the retry differs from
+        // the attempt that just failed.
+        let invite_link_override = if attempt == 1 {
+            match bot.unban_chat_member(ChatId(target_chat), UserId(uid)).await {
+                Ok(_) => warn!("assistant unbanned in chat {target_chat} before invite retry"),
+                Err(e) => warn!("assistant unban before invite retry failed for chat {target_chat}: {e}"),
+            }
+            match bot.export_chat_invite_link(ChatId(target_chat)).await {
+                Ok(link) => Some(link),
+                Err(e) => {
+                    warn!("primary invite export failed for chat {target_chat}: {e}; creating a fresh link instead");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let invite = bot
             .create_chat_invite_link(ChatId(target_chat))
             .await
@@ -161,21 +193,24 @@ pub async fn ensure_assistant_in_group(
                     &[&e.to_string()]
                 ))
             })?;
+        let invite_link = invite_link_override
+            .clone()
+            .unwrap_or_else(|| invite.invite_link.clone());
         // Diagnostic (no hash logged): fresh links for chat
         // -1002562168076 kept surfacing as INVITE_HASH_EXPIRED on import
         // (2026-12-21). Log link metadata and the assistant-side
         // checkChatInvite result so the next recurrence shows whether
         // the hash is dead at creation or only dies on import.
-        let link_kind = if invite.invite_link.contains("/+") {
+        let link_kind = if invite_link.contains("/+") {
             "plus"
-        } else if invite.invite_link.contains("/joinchat/") {
+        } else if invite_link.contains("/joinchat/") {
             "joinchat"
         } else {
             "other"
         };
         warn!(
-            "assistant invite created for chat {target_chat}: kind={link_kind} len={} creates_join_request={} is_primary={} is_revoked={} expire_date={:?} member_limit={:?}",
-            invite.invite_link.len(),
+            "assistant invite created for chat {target_chat}: attempt={attempt} kind={link_kind} len={} creates_join_request={} is_primary={} is_revoked={} expire_date={:?} member_limit={:?}",
+            invite_link.len(),
             invite.creates_join_request,
             invite.is_primary,
             invite.is_revoked,
@@ -184,7 +219,7 @@ pub async fn ensure_assistant_in_group(
         );
         match state
             .assistants
-            .check_invite_link(assistant_index, &invite.invite_link)
+            .check_invite_link(assistant_index, &invite_link)
             .await
         {
             Ok(variant) => {
@@ -199,7 +234,7 @@ pub async fn ensure_assistant_in_group(
         }
         match state
             .assistants
-            .join_group_via_invite(assistant_index, &invite.invite_link)
+            .join_group_via_invite(assistant_index, &invite_link)
             .await
         {
             Ok(()) => return Ok(()),

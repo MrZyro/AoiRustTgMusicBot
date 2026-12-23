@@ -400,6 +400,22 @@ impl TgRichClient {
         }
     }
 
+    pub async fn send_rich_panel(&self, chat_id: i64, html: &str) -> Result<i32> {
+        let result = self.post_json("sendRichMessage", &json!({
+            "chat_id": chat_id, "rich_message": { "html": html }
+        })).await?;
+        result["message_id"].as_i64()
+            .and_then(|id| i32::try_from(id).ok())
+            .ok_or_else(|| anyhow!("sendRichMessage returned no message id"))
+    }
+
+    pub async fn edit_rich_panel(&self, chat_id: i64, message_id: i32, html: &str) -> Result<()> {
+        self.post_json("editMessageText", &json!({
+            "chat_id": chat_id, "message_id": message_id, "rich_message": { "html": html }
+        })).await?;
+        Ok(())
+    }
+
     pub async fn send_message(
         &self,
         chat_id: i64,

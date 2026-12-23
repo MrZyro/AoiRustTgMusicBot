@@ -537,61 +537,38 @@ pub async fn handle_admin_callback(
         return Ok(());
     }
 
-    if let Some(rest) = data.strip_prefix("PanelMarkup ") {
+    let page = if data.starts_with("PanelMarkup ") {
+        Some(Some(0))
+    } else if data.starts_with("MainMarkup ") {
+        Some(None)
+    } else if let Some(rest) = data.strip_prefix("Pages ") {
         let mut parts = rest.split('|');
-        let vidid = parts.next().unwrap_or("");
-        let chat_id = msg_chat_id;
-        state
-            .panels
-            .show_menu(&state.tg_rich, &state.queue, chat_id, msg_id, vidid, 0)
-            .await;
+        let dir = parts.next();
+        let current = parts.next().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0) % 3;
+        let step = if dir == Some("Back") { 2 } else { 1 };
+        Some(Some((current + step) % 3))
+    } else {
+        None
+    };
+    if let Some(page) = page {
         let _ = state.tg_rich.answer_callback(&q.id.0, None, false).await;
+        state.panels.set_page(
+            &state.tg_rich, &state.queue, msg_chat_id, msg_id, page,
+            state.db.is_autoplay(msg_chat_id),
+        ).await;
         return Ok(());
     }
 
-    if let Some(rest) = data.strip_prefix("MainMarkup ") {
-        let mut parts = rest.split('|');
-        let vidid = parts.next().unwrap_or("");
-        let chat_id = msg_chat_id;
-        let autoplay = state.db.is_autoplay(chat_id);
-        state
-            .panels
-            .show_main(&state.tg_rich, &state.queue, chat_id, msg_id, vidid, autoplay)
-            .await;
-        let _ = state.tg_rich.answer_callback(&q.id.0, None, false).await;
-        return Ok(());
-    }
-
-    if let Some(rest) = data.strip_prefix("Pages ") {
-        let parts: Vec<&str> = rest.split('|').collect();
-        if parts.len() >= 4 {
-            let dir = parts[0];
-            let cur_page = parts[1].parse::<u8>().unwrap_or(0);
-            let vidid = parts[2];
-            let chat_id = msg_chat_id;
-            let next_page = if dir.eq_ignore_ascii_case("Back") {
-                (cur_page + 2) % 3
-            } else {
-                (cur_page + 1) % 3
-            };
-            state
-                .panels
-                .show_menu(&state.tg_rich, &state.queue, chat_id, msg_id, vidid, next_page)
-                .await;
-        }
-        let _ = state.tg_rich.answer_callback(&q.id.0, None, false).await;
-        return Ok(());
-    }
-
-    if let Some(vidid) = data.strip_prefix("add_playlist ") {
-        let title = state
-            .queue
-            .current(msg_chat_id)
-            .map(|t| t.title)
-            .unwrap_or_else(|| vidid.to_string());
-        let added = state
-            .db
-            .add_to_playlist(q.from.id.0, vidid.to_string(), title.clone());
+    if let Some(id) = data.strip_prefix("add_playlist ") {
+        let current = state.queue.current(msg_chat_id);
+        let vidid = if id.is_empty() {
+            current.as_ref().map(|t| t.id.as_str()).unwrap_or_default()
+        } else {
+            id
+        };
+        let title = current.as_ref().map(|t| t.title.as_str()).unwrap_or(vidid);
+        let added = !vidid.is_empty() && state.db
+            .add_to_playlist(q.from.id.0, vidid.to_string(), title.to_string());
         let msg_txt = if added {
             trf(state, &lang, "admin_playlist_added", &[&title])
         } else {

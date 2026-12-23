@@ -12,7 +12,6 @@ use crate::core::music::{QueueManager, QueuedTrack, StreamKind};
 use crate::utils::i18n::I18n;
 use crate::utils::premium_emoji::escape_html;
 use crate::utils::rich_msg::{format_lang, pbtn, pbtn_icon, BtnStyle, RichKeyboard, TgRichClient};
-use crate::utils::thumbnails::build_now_playing_card;
 use dashmap::DashMap;
 use std::sync::Arc;
 use tokio::time::{interval, Duration};
@@ -24,7 +23,8 @@ pub struct ActivePanel {
     pub message_id: i32,
     pub vidid: String,
     pub menu_page: Option<u8>,
-    pub is_photo: bool,
+    pub is_rich: bool,
+    pub queue_open: bool,
 }
 
 /// True when editing a panel can never succeed again (message deleted or
@@ -139,12 +139,8 @@ pub fn source_label(kind: StreamKind, texts: &PanelTexts) -> String {
         StreamKind::Audio => texts.get("panel_source_youtube_audio", "ʏᴏᴜᴛᴜʙᴇ ᴀᴜᴅɪᴏ"),
         StreamKind::Video => texts.get("panel_source_youtube_video", "ʏᴏᴜᴛᴜʙᴇ ᴠɪᴅᴇᴏ"),
         StreamKind::LiveRadio => texts.get("panel_source_live_stream", "ʟɪᴠᴇ sᴛʀᴇᴀᴍ"),
-        StreamKind::TelegramAudio => {
-            texts.get("panel_source_telegram_audio", "ᴛᴇʟᴇɢʀᴀᴍ ᴀᴜᴅɪᴏ")
-        }
-        StreamKind::TelegramVideo => {
-            texts.get("panel_source_telegram_video", "ᴛᴇʟᴇɢʀᴀᴍ ᴠɪᴅᴇᴏ")
-        }
+        StreamKind::TelegramAudio => texts.get("panel_source_telegram_audio", "ᴛᴇʟᴇɢʀᴀᴍ ᴀᴜᴅɪᴏ"),
+        StreamKind::TelegramVideo => texts.get("panel_source_telegram_video", "ᴛᴇʟᴇɢʀᴀᴍ ᴠɪᴅᴇᴏ"),
     }
 }
 
@@ -184,10 +180,7 @@ pub fn next_html(tracks: &[QueuedTrack], autoplay: bool, texts: &PanelTexts) -> 
     }
 }
 
-/// Build the Now Playing HTML caption in the reference-screenshot style:
-/// header, quoted title, then DURATION / PLAYED BY rows. Telegram has no
-/// pink quote box or table, so a blockquote + bold label rows is the
-/// closest native rendering.
+/// Plain HTML fallback for Bot API servers without rich messages.
 pub fn now_playing_body(
     track: &QueuedTrack,
     tracks: &[QueuedTrack],
@@ -199,7 +192,10 @@ pub fn now_playing_body(
         Some(u) if !u.is_empty() => format!("<a href=\"{}\">{safe_title}</a>", escape_html(u)),
         _ => safe_title,
     };
-    let dur = escape_html(&fmt_duration_label(track.duration_secs, &track.duration_label));
+    let dur = escape_html(&fmt_duration_label(
+        track.duration_secs,
+        &track.duration_label,
+    ));
     let user = escape_html(&played_by_label(track));
     let up_next = next_html(tracks, autoplay, texts);
 
@@ -215,15 +211,83 @@ pub fn now_playing_body(
     )
 }
 
-/// Main panel buttons in the reference-screenshot layout:
-/// row 1 progress bar, row 2 REPLAY / PAUSE(or PLAY) / SKIP,
-/// row 3 QUEUE · N / END QUEUE / AUTOPLAY: ON|OFF, plus a compact
-/// row 4 keeping the older playlist / suggestions / menu / close
-/// actions reachable. Colours use the existing button styles
-/// (Primary / Success / Danger) as the closest match to the
-/// screenshot's pink / green / light buttons. Labels are plain
-/// text + normal glyphs, never premium custom emoji.
-#[allow(clippy::too_many_arguments)]
+/// Render the controls inside the message bubble. All player buttons are callbacks.
+fn rich_panel_html(track: &QueuedTrack, texts: &PanelTexts, rows: &RichKeyboard) -> String {
+    let mut html = format!(
+        r#"<h2>🎵 {}</h2><aside><b><i>{}</i></b></aside><table bordered striped><tr><td>⏱ <b>{}</b></td><td>{}</td></tr><tr><td>🎧 <b>{}</b></td><td><b>{}</b></td></tr></table>"#,
+        escape_html(&texts.get("panel_np_now_playing", "NOW PLAYING")),
+        escape_html(&track.title),
+        escape_html(&texts.get("panel_np_duration", "DURATION")),
+        escape_html(&fmt_duration_label(
+            track.duration_secs,
+            &track.duration_label
+        )),
+        escape_html(&texts.get("panel_np_played_by", "PLAYED BY")),
+        escape_html(&played_by_label(track)),
+    );
+    for row in rows {
+        html.push_str(r#"<tg-button-row align="center">"#);
+        for button in row {
+            let style = match button.style {
+                Some(BtnStyle::Primary) => r#" style="primary""#,
+                Some(BtnStyle::Success) => r#" style="success""#,
+                Some(BtnStyle::Danger) => r#" style="danger""#,
+                None => "",
+            };
+            if let Some(data) = &button.callback_data {
+                html.push_str(&format!(
+                    r#"<tg-button type="callback_data"{style} data="{}">{}</tg-button>"#,
+                    escape_html(data),
+                    escape_html(&button.text),
+                ));
+            }
+        }
+        html.push_str("</tg-button-row>");
+    }
+    html
+}
+
+fn player_rows(
+    chat_id: i64,
+    track: &QueuedTrack,
+    paused: bool,
+    autoplay: bool,
+    queued: usize,
+    page: Option<u8>,
+    texts: &PanelTexts,
+) -> RichKeyboard {
+    // Telegram file IDs can exceed the 64-byte callback limit. Navigation
+    // resolves the actual current track from the chat queue.
+    let id = if track.id.len() <= 28 {
+        track.id.as_str()
+    } else {
+        ""
+    };
+    if let Some(page) = page {
+        return menu_pages_rows(chat_id, id, page, paused, texts);
+    }
+    let (duration, pct) = if track.duration_secs > 0 {
+        (
+            fmt_secs(track.duration_secs),
+            track.position_secs as f64 * 100.0 / track.duration_secs as f64,
+        )
+    } else {
+        (track.duration_label.clone(), 0.0)
+    };
+    main_rows(
+        chat_id,
+        id,
+        &fmt_secs(track.position_secs),
+        &duration,
+        pct,
+        paused,
+        autoplay,
+        queued,
+        texts,
+    )
+}
+
+/// Tap the time bar to access the extended player menu.
 pub fn main_rows(
     chat_id: i64,
     vidid: &str,
@@ -258,8 +322,13 @@ pub fn main_rows(
     };
 
     vec![
-        // Row 1: live progress bar (tap shows elapsed / total)
-        vec![pbtn(timer, "GetTimer", Some(BtnStyle::Primary), None)],
+        // Row 1: live progress bar (tap opens controls)
+        vec![pbtn(
+            timer,
+            format!("PanelMarkup {vidid}|{chat_id}"),
+            Some(BtnStyle::Primary),
+            None,
+        )],
         // Row 2: REPLAY / PAUSE / SKIP
         vec![
             pbtn(
@@ -268,7 +337,12 @@ pub fn main_rows(
                 Some(BtnStyle::Primary),
                 None,
             ),
-            pbtn(pp_label, format!("ADMIN Pp|{chat_id}"), Some(pp_style), None),
+            pbtn(
+                pp_label,
+                format!("ADMIN Pp|{chat_id}"),
+                Some(pp_style),
+                None,
+            ),
             pbtn(
                 format!("» {}", texts.get("panel_np_skip", "SKIP")),
                 format!("ADMIN Skip|{chat_id}"),
@@ -301,28 +375,6 @@ pub fn main_rows(
                 None,
             ),
         ],
-        // Row 4: older actions kept reachable (playlist/suggest/menu/close)
-        vec![
-            pbtn(
-                format!("➕ {}", texts.get("panel_btn_playlist", "ᴘʟᴀʏʟɪsᴛ")),
-                format!("add_playlist {vidid}"),
-                Some(BtnStyle::Success),
-                None,
-            ),
-            pbtn(
-                format!("✨ {}", texts.get("panel_btn_suggest", "sᴜɢɢᴇsᴛ")),
-                format!("GetSuggestions|{chat_id}"),
-                None,
-                None,
-            ),
-            pbtn(
-                format!("🎚️ {}", texts.get("panel_btn_menu", "ᴍᴇɴᴜ")),
-                format!("PanelMarkup {vidid}|{chat_id}"),
-                Some(BtnStyle::Primary),
-                None,
-            ),
-            pbtn("❌", "close", Some(BtnStyle::Danger), None),
-        ],
     ]
 }
 
@@ -341,10 +393,19 @@ pub fn menu_pages_rows(
                 pbtn(
                     if paused { "▶ PLAY" } else { "❚❚ PAUSE" },
                     format!("ADMIN Pp|{chat_id}"),
-                    Some(if paused { BtnStyle::Success } else { BtnStyle::Danger }),
+                    Some(if paused {
+                        BtnStyle::Success
+                    } else {
+                        BtnStyle::Danger
+                    }),
                     None,
                 ),
-                pbtn("» SKIP", format!("ADMIN Skip|{chat_id}"), Some(BtnStyle::Success), None),
+                pbtn(
+                    "» SKIP",
+                    format!("ADMIN Skip|{chat_id}"),
+                    Some(BtnStyle::Success),
+                    None,
+                ),
                 pbtn(
                     "▢ END QUEUE",
                     format!("ADMIN Stop|{chat_id}"),
@@ -367,9 +428,36 @@ pub fn menu_pages_rows(
                 ),
             ],
             vec![
-                pbtn_icon(format!("Pages Back|0|{vidid}|{chat_id}"), None, "BACK_ARROW"),
-                pbtn_icon(format!("MainMarkup {vidid}|{chat_id}"), Some(BtnStyle::Primary), "HOME"),
-                pbtn_icon(format!("Pages Forw|0|{vidid}|{chat_id}"), None, "FORWARD_ARROW"),
+                pbtn(
+                    format!("➕ {}", texts.get("panel_btn_playlist", "ᴘʟᴀʏʟɪsᴛ")),
+                    format!("add_playlist {vidid}"),
+                    Some(BtnStyle::Success),
+                    None,
+                ),
+                pbtn(
+                    format!("✨ {}", texts.get("panel_btn_suggest", "sᴜɢɢᴇsᴛ")),
+                    format!("GetSuggestions|{chat_id}"),
+                    None,
+                    None,
+                ),
+                pbtn("❌", "close", Some(BtnStyle::Danger), None),
+            ],
+            vec![
+                pbtn_icon(
+                    format!("Pages Back|0|{vidid}|{chat_id}"),
+                    None,
+                    "BACK_ARROW",
+                ),
+                pbtn_icon(
+                    format!("MainMarkup {vidid}|{chat_id}"),
+                    Some(BtnStyle::Primary),
+                    "HOME",
+                ),
+                pbtn_icon(
+                    format!("Pages Forw|0|{vidid}|{chat_id}"),
+                    None,
+                    "FORWARD_ARROW",
+                ),
             ],
         ],
         1 => vec![
@@ -402,9 +490,21 @@ pub fn menu_pages_rows(
                 ),
             ],
             vec![
-                pbtn_icon(format!("Pages Back|1|{vidid}|{chat_id}"), None, "BACK_ARROW"),
-                pbtn_icon(format!("MainMarkup {vidid}|{chat_id}"), Some(BtnStyle::Primary), "HOME"),
-                pbtn_icon(format!("Pages Forw|1|{vidid}|{chat_id}"), None, "FORWARD_ARROW"),
+                pbtn_icon(
+                    format!("Pages Back|1|{vidid}|{chat_id}"),
+                    None,
+                    "BACK_ARROW",
+                ),
+                pbtn_icon(
+                    format!("MainMarkup {vidid}|{chat_id}"),
+                    Some(BtnStyle::Primary),
+                    "HOME",
+                ),
+                pbtn_icon(
+                    format!("Pages Forw|1|{vidid}|{chat_id}"),
+                    None,
+                    "FORWARD_ARROW",
+                ),
             ],
         ],
         _ => vec![
@@ -437,9 +537,21 @@ pub fn menu_pages_rows(
                 ),
             ],
             vec![
-                pbtn_icon(format!("Pages Back|2|{vidid}|{chat_id}"), None, "BACK_ARROW"),
-                pbtn_icon(format!("MainMarkup {vidid}|{chat_id}"), Some(BtnStyle::Primary), "HOME"),
-                pbtn_icon(format!("Pages Forw|2|{vidid}|{chat_id}"), None, "FORWARD_ARROW"),
+                pbtn_icon(
+                    format!("Pages Back|2|{vidid}|{chat_id}"),
+                    None,
+                    "BACK_ARROW",
+                ),
+                pbtn_icon(
+                    format!("MainMarkup {vidid}|{chat_id}"),
+                    Some(BtnStyle::Primary),
+                    "HOME",
+                ),
+                pbtn_icon(
+                    format!("Pages Forw|2|{vidid}|{chat_id}"),
+                    None,
+                    "FORWARD_ARROW",
+                ),
             ],
         ],
     }
@@ -469,7 +581,6 @@ impl PanelManager {
         }
     }
 
-    /// Generate thumbnail, send Now Playing photo card, replace any old panel, and track it.
     pub async fn spawn_now_playing(
         &self,
         tg: &TgRichClient,
@@ -478,77 +589,91 @@ impl PanelManager {
         track: &QueuedTrack,
         autoplay: bool,
     ) -> anyhow::Result<i32> {
-        // Delete previous Now Playing panel for this chat if present
-        if let Some((_, old)) = self.active.remove(&chat_id) {
-            let _ = tg.delete_message(chat_id, old.message_id).await;
-        }
-
         let texts = self.texts_for(chat_id).await;
         let tracks = queue.list(chat_id);
-        let caption = now_playing_body(track, &tracks, autoplay, &texts);
-        let played = fmt_secs(track.position_secs);
-        let pct = if track.duration_secs > 0 {
-            (track.position_secs as f64 / track.duration_secs as f64) * 100.0
-        } else {
-            0.0
-        };
-        let kb = main_rows(
+        let rows = player_rows(
             chat_id,
-            &track.id,
-            &played,
-            &track.duration_label,
-            pct,
+            track,
             queue.is_paused(chat_id),
             autoplay,
             tracks.len().saturating_sub(1),
+            None,
             &texts,
         );
-
-        let card_path = build_now_playing_card(
-            &track.title,
-            "AoiMusic",
-            &track.duration_label,
-            &track.requested_by,
-            &played,
-            track.thumbnail.as_deref(),
-        )
-        .await
-        .ok();
-
-        let (msg_id, is_photo) = if let Some(path) = card_path {
-            match tg
-                .send_photo_file(chat_id, &path, &caption, Some(&kb), None)
-                .await
-            {
-                Ok(id) => (id, true),
-                Err(_) => {
-                    let id = tg
-                        .send_message(chat_id, &caption, Some(&kb), None, true)
-                        .await?;
-                    (id, false)
+        let html = rich_panel_html(track, &texts, &rows);
+        let (message_id, is_rich) = match tg.send_rich_panel(chat_id, &html).await {
+            Ok(id) => (id, true),
+            Err(e) => {
+                let reason = e.to_string();
+                if !reason.contains("Bad Request") && !reason.contains("Not Found") {
+                    return Err(e);
                 }
+                tracing::warn!("Using plain player in {chat_id}: {reason}");
+                let body = now_playing_body(track, &tracks, autoplay, &texts);
+                (
+                    tg.send_message(chat_id, &body, Some(&rows), None, true)
+                        .await?,
+                    false,
+                )
             }
-        } else {
-            let id = tg
-                .send_message(chat_id, &caption, Some(&kb), None, true)
-                .await?;
-            (id, false)
         };
-
-        self.active.insert(
+        let old = self.active.insert(
             chat_id,
             ActivePanel {
                 chat_id,
-                message_id: msg_id,
+                message_id,
                 vidid: track.id.clone(),
                 menu_page: None,
-                is_photo,
+                is_rich,
+                queue_open: false,
             },
         );
-        Ok(msg_id)
+        if let Some(old) = old {
+            let _ = tg.delete_message(chat_id, old.message_id).await;
+        }
+        Ok(message_id)
     }
 
-    /// Refresh the active panel's caption & keyboard (respecting whether main or menu view is open).
+    /// Embedded buttons must be edited with the rich body, including on timer ticks.
+    async fn update_panel(
+        &self,
+        tg: &TgRichClient,
+        queue: &QueueManager,
+        panel: &ActivePanel,
+        autoplay: bool,
+    ) -> anyhow::Result<()> {
+        let chat_id = panel.chat_id;
+        let texts = self.texts_for(chat_id).await;
+        let tracks = queue.list(chat_id);
+        let Some(track) = tracks.first() else {
+            return Ok(());
+        };
+        if track.id != panel.vidid
+            || !self.active.get(&chat_id).is_some_and(|p| {
+                !p.queue_open && p.message_id == panel.message_id && p.menu_page == panel.menu_page
+            })
+        {
+            return Ok(());
+        }
+        let rows = player_rows(
+            chat_id,
+            track,
+            queue.is_paused(chat_id),
+            autoplay,
+            tracks.len().saturating_sub(1),
+            panel.menu_page,
+            &texts,
+        );
+        if panel.is_rich {
+            let html = rich_panel_html(track, &texts, &rows);
+            tg.edit_rich_panel(chat_id, panel.message_id, &html).await
+        } else {
+            let body = now_playing_body(track, &tracks, autoplay, &texts);
+            tg.edit_message(chat_id, panel.message_id, &body, Some(&rows), Some(false))
+                .await
+        }
+    }
+
     pub async fn refresh_panel(
         &self,
         tg: &TgRichClient,
@@ -559,104 +684,31 @@ impl PanelManager {
         let Some(panel) = self.active.get(&chat_id).map(|p| p.clone()) else {
             return;
         };
-        let Some(track) = queue.current(chat_id) else {
-            return;
-        };
-        let texts = self.texts_for(chat_id).await;
-        let tracks = queue.list(chat_id);
-        let paused = queue.is_paused(chat_id);
-        let kb = match panel.menu_page {
-            Some(page) => menu_pages_rows(chat_id, &track.id, page, paused, &texts),
-            None => {
-                let played = fmt_secs(track.position_secs);
-                let pct = if track.duration_secs > 0 {
-                    (track.position_secs as f64 / track.duration_secs as f64) * 100.0
-                } else {
-                    0.0
-                };
-                main_rows(
-                    chat_id,
-                    &track.id,
-                    &played,
-                    &track.duration_label,
-                    pct,
-                    paused,
-                    autoplay,
-                    tracks.len().saturating_sub(1),
-                    &texts,
-                )
-            }
-        };
-        let caption = now_playing_body(&track, &tracks, autoplay, &texts);
-        let _ = tg
-            .edit_message(
-                chat_id,
-                panel.message_id,
-                &caption,
-                Some(&kb),
-                Some(panel.is_photo),
-            )
-            .await;
-    }
-
-    /// Switch the Now Playing panel to a specific 3-page controls menu page.
-    pub async fn show_menu(
-        &self,
-        tg: &TgRichClient,
-        queue: &QueueManager,
-        chat_id: i64,
-        message_id: i32,
-        vidid: &str,
-        page: u8,
-    ) {
-        let p = page % 3;
-        if let Some(mut entry) = self.active.get_mut(&chat_id) {
-            entry.menu_page = Some(p);
+        if let Err(e) = self.update_panel(tg, queue, &panel, autoplay).await {
+            debug!("Player refresh skipped for {chat_id}: {e}");
         }
-        let paused = queue.is_paused(chat_id);
-        let texts = self.texts_for(chat_id).await;
-        let kb = menu_pages_rows(chat_id, vidid, p, paused, &texts);
-        let _ = tg.edit_reply_markup(chat_id, message_id, &kb).await;
     }
 
-    /// Return the Now Playing panel from the 3-page controls menu back to the main buttons.
-    pub async fn show_main(
+    pub async fn set_page(
         &self,
         tg: &TgRichClient,
         queue: &QueueManager,
         chat_id: i64,
         message_id: i32,
-        vidid: &str,
+        page: Option<u8>,
         autoplay: bool,
     ) {
-        if let Some(mut entry) = self.active.get_mut(&chat_id) {
-            entry.menu_page = None;
-        }
-        let paused = queue.is_paused(chat_id);
-        let (played, dur, pct) = if let Some(track) = queue.current(chat_id) {
-            let pct = if track.duration_secs > 0 {
-                (track.position_secs as f64 / track.duration_secs as f64) * 100.0
-            } else {
-                0.0
+        {
+            let Some(mut panel) = self.active.get_mut(&chat_id) else {
+                return;
             };
-            (fmt_secs(track.position_secs), track.duration_label, pct)
-        } else {
-            ("00:00".to_string(), "00:00".to_string(), 0.0)
-        };
-        let texts = self.texts_for(chat_id).await;
-        let queue_count = queue.list(chat_id).len().saturating_sub(1);
-        let kb = main_rows(
-            chat_id,
-            vidid,
-            &played,
-            &dur,
-            pct,
-            paused,
-            autoplay,
-            queue_count,
-            &texts,
-        );
-        let _ = tg.edit_reply_markup(chat_id, message_id, &kb).await;
+            if panel.message_id != message_id {
+                return;
+            }
+            panel.queue_open = false;
+            panel.menu_page = page.map(|p| p % 3);
+        }
+        self.refresh_panel(tg, queue, chat_id, autoplay).await;
     }
 
     /// Spawn background 18s live ticker that advances active tracks and refreshes progress bars.
@@ -674,38 +726,24 @@ impl PanelManager {
                 let panels: Vec<ActivePanel> =
                     self.active.iter().map(|e| e.value().clone()).collect();
                 for panel in panels {
-                    if panel.menu_page.is_some() {
+                    if panel.queue_open || panel.menu_page.is_some() {
                         continue;
                     }
                     if queue.is_paused(panel.chat_id) {
                         continue;
                     }
                     let Some(track) = queue.current(panel.chat_id) else {
-                        self.active.remove_if(&panel.chat_id, |_, p| p.message_id == panel.message_id);
+                        self.active
+                            .remove_if(&panel.chat_id, |_, p| p.message_id == panel.message_id);
                         continue;
                     };
                     if panel.vidid != track.id {
                         continue;
                     }
-                    let played = fmt_secs(track.position_secs);
-                    let pct = if track.duration_secs > 0 {
-                        (track.position_secs as f64 / track.duration_secs as f64) * 100.0
-                    } else {
-                        0.0
-                    };
-                    let texts = self.texts_for(panel.chat_id).await;
-                    let kb = main_rows(
-                        panel.chat_id,
-                        &track.id,
-                        &played,
-                        &track.duration_label,
-                        pct,
-                        false,
-                        autoplay_fn(panel.chat_id),
-                        queue.list(panel.chat_id).len().saturating_sub(1),
-                        &texts,
-                    );
-                    if let Err(e) = tg.edit_reply_markup(panel.chat_id, panel.message_id, &kb).await {
+                    if let Err(e) = self
+                        .update_panel(&tg, &queue, &panel, autoplay_fn(panel.chat_id))
+                        .await
+                    {
                         let msg = e.to_string();
                         if is_permanent_edit_error(&msg) {
                             // Panel message is gone (deleted/replaced): drop the
@@ -736,34 +774,62 @@ mod tests {
     fn builds_screenshot_style_main_panel_and_3_page_menu() {
         let texts = PanelTexts::english();
         // 01:34 of 02:37 like the reference screenshot, queue empty.
-        let rows = main_rows(-1001, "vid123", "01:34", "02:37", 59.9, false, true, 0, &texts);
-        assert_eq!(rows.len(), 4);
+        let rows = main_rows(
+            -1001, "vid123", "01:34", "02:37", 59.9, false, true, 0, &texts,
+        );
+        assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].len(), 1);
-        assert_eq!(rows[0][0].text, format!("01:34 {} 02:37", progress_bar(59.9)));
+        assert_eq!(
+            rows[0][0].text,
+            format!("01:34 {} 02:37", progress_bar(59.9))
+        );
         assert!(rows[0][0].text.contains('●'));
-        assert_eq!(rows[0][0].callback_data.as_deref(), Some("GetTimer"));
+        assert_eq!(
+            rows[0][0].callback_data.as_deref(),
+            Some("PanelMarkup vid123|-1001")
+        );
         // Row 2: REPLAY / PAUSE / SKIP with existing callbacks.
         assert_eq!(rows[1].len(), 3);
         assert_eq!(rows[1][0].text, "↻ REPLAY");
-        assert_eq!(rows[1][0].callback_data.as_deref(), Some("ADMIN Replay|-1001"));
+        assert_eq!(
+            rows[1][0].callback_data.as_deref(),
+            Some("ADMIN Replay|-1001")
+        );
         assert_eq!(rows[1][1].text, "❚❚ PAUSE");
         assert_eq!(rows[1][1].callback_data.as_deref(), Some("ADMIN Pp|-1001"));
         assert_eq!(rows[1][2].text, "» SKIP");
-        assert_eq!(rows[1][2].callback_data.as_deref(), Some("ADMIN Skip|-1001"));
+        assert_eq!(
+            rows[1][2].callback_data.as_deref(),
+            Some("ADMIN Skip|-1001")
+        );
         // Row 3: QUEUE · 0 / END QUEUE / AUTOPLAY: ON.
         assert_eq!(rows[2].len(), 3);
         assert_eq!(rows[2][0].text, "☰ QUEUE · 0");
-        assert_eq!(rows[2][0].callback_data.as_deref(), Some("GetQueued g|vid123"));
+        assert_eq!(
+            rows[2][0].callback_data.as_deref(),
+            Some("GetQueued g|vid123")
+        );
         assert_eq!(rows[2][1].text, "▢ END QUEUE");
-        assert_eq!(rows[2][1].callback_data.as_deref(), Some("ADMIN Stop|-1001"));
+        assert_eq!(
+            rows[2][1].callback_data.as_deref(),
+            Some("ADMIN Stop|-1001")
+        );
         assert_eq!(rows[2][2].text, "AUTOPLAY: ON");
-        assert_eq!(rows[2][2].callback_data.as_deref(), Some("AutoplayToggle|-1001"));
+        assert_eq!(
+            rows[2][2].callback_data.as_deref(),
+            Some("AutoplayToggle|-1001")
+        );
         // No premium custom-emoji icons anywhere (blank-button bug).
-        assert!(rows.iter().flatten().all(|b| b.icon_custom_emoji_id.is_none()));
+        assert!(rows
+            .iter()
+            .flatten()
+            .all(|b| b.icon_custom_emoji_id.is_none()));
         assert!(rows.iter().flatten().all(|b| !b.text.trim().is_empty()));
 
         // Paused + autoplay off + queued tracks: PLAY, AUTOPLAY: OFF, count.
-        let paused = main_rows(-1001, "vid123", "03:00", "--:--", 0.0, true, false, 3, &texts);
+        let paused = main_rows(
+            -1001, "vid123", "03:00", "--:--", 0.0, true, false, 3, &texts,
+        );
         assert_eq!(paused[0][0].text, "03:00");
         assert_eq!(paused[1][1].text, "▶ PLAY");
         assert_eq!(paused[2][0].text, "☰ QUEUE · 3");
@@ -772,13 +838,18 @@ mod tests {
             assert_eq!(on.callback_data, off.callback_data);
         }
 
-        let live = main_rows(-1001, "vid123", "03:00", "LIVE", 0.0, false, false, 0, &texts);
+        let live = main_rows(
+            -1001, "vid123", "03:00", "LIVE", 0.0, false, false, 0, &texts,
+        );
         assert_eq!(live[0][0].text, "🔴 03:00");
 
         let p0 = menu_pages_rows(-1001, "vid123", 0, false, &texts);
-        assert_eq!(p0.len(), 3);
+        assert_eq!(p0.len(), 4);
         assert_eq!(p0[0][0].text, "❚❚ PAUSE");
-        assert_eq!(p0[1][0].callback_data.as_deref(), Some("GetQueued g|vid123"));
+        assert_eq!(
+            p0[1][0].callback_data.as_deref(),
+            Some("GetQueued g|vid123")
+        );
         let p1 = menu_pages_rows(-1001, "vid123", 1, false, &texts);
         assert_eq!(p1[1][1].callback_data.as_deref(), Some("VSkip|-1001"));
         let p2 = menu_pages_rows(-1001, "vid123", 2, false, &texts);
@@ -802,9 +873,34 @@ mod tests {
             requested_by_id: 0,
             position_secs: 94,
         };
+        let rows = player_rows(-1001, &track, false, true, 0, None, &texts);
+        let html = rich_panel_html(&track, &texts, &rows);
+        assert!(html.contains("<aside><b><i>Kuchu Puchu &lt;Test&gt;</i></b></aside>"));
+        assert!(html.contains("<table bordered striped>"));
+        assert!(html.contains("<td>2m 37s</td>"));
+        assert!(html.contains("<td><b>AUTOPLAY</b></td>"));
+        assert_eq!(html.matches("<tg-button-row ").count(), 3);
+        assert_eq!(html.matches("<tg-button ").count(), 7);
+        assert!(html.contains(r#"style="danger" data="ADMIN Pp|-1001">❚❚ PAUSE"#));
+        assert!(html.contains(&format!("01:34 {} 02:37", progress_bar(59.9))));
+        let mut long = track.clone();
+        long.id = "x".repeat(150);
+        long.requested_by_id = 1;
+        long.requested_by = "A & <B>".into();
+        for page in [None, Some(0), Some(1), Some(2)] {
+            let rows = player_rows(i64::MIN, &long, true, false, 4, page, &texts);
+            assert!(rows
+                .iter()
+                .flatten()
+                .all(|b| b.callback_data.as_ref().unwrap().len() <= 64));
+            assert!(rich_panel_html(&long, &texts, &rows).contains("A &amp; &lt;B&gt;"));
+        }
         let body = now_playing_body(&track, std::slice::from_ref(&track), true, &texts);
         assert!(body.contains("🎵 <b>NOW PLAYING</b>"), "{body}");
-        assert!(body.contains("<blockquote>❝ <i>Kuchu Puchu &lt;Test&gt;</i> ❞</blockquote>"), "{body}");
+        assert!(
+            body.contains("<blockquote>❝ <i>Kuchu Puchu &lt;Test&gt;</i> ❞</blockquote>"),
+            "{body}"
+        );
         assert!(body.contains("⏱ <b>DURATION</b>  |  2m 37s"), "{body}");
         assert!(body.contains("🎧 <b>PLAYED BY</b>  |  AUTOPLAY"), "{body}");
         assert!(!body.contains("tg-emoji"), "{body}");
@@ -839,5 +935,4 @@ mod tests {
         ));
         assert!(!is_permanent_edit_error("network timeout"));
     }
-
 }

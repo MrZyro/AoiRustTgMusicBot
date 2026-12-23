@@ -362,10 +362,19 @@ async fn render_queue(
         }
     }
     kb.extend(inline::queue_back_markup(&state.i18n, lang, cplay));
-    let _ = state
-        .tg_rich
-        .edit_message(chat_id, msg_id, &lines.join("\n"), Some(&kb), None)
-        .await;
+    // Keep timer edits from overwriting the queue until the user returns.
+    if let Some(mut panel) = state.panels.active.get_mut(&chat_id) {
+        if panel.message_id == msg_id {
+            panel.queue_open = true;
+        }
+    }
+    if state.tg_rich.edit_message(chat_id, msg_id, &lines.join("\n"), Some(&kb), None).await.is_err() {
+        if let Some(mut panel) = state.panels.active.get_mut(&chat_id) {
+            if panel.message_id == msg_id {
+                panel.queue_open = false;
+            }
+        }
+    }
 }
 
 fn playing_now_text(
@@ -1867,8 +1876,8 @@ pub async fn handle_tools_callback(
         // Restore both so the live panel and its menu keep working.
         let is_player = state.panels.active.get(&chat_id).is_some_and(|p| p.message_id == msg_id);
         if is_player {
-            state.panels.refresh_panel(
-                &state.tg_rich, &state.queue, chat_id, state.db.is_autoplay(chat_id),
+            state.panels.set_page(
+                &state.tg_rich, &state.queue, chat_id, msg_id, None, state.db.is_autoplay(chat_id),
             ).await;
         } else if let Some(cur) = state.queue.current(target_chat) {
             let tracks = state.queue.list(target_chat);

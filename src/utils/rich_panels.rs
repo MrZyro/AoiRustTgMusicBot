@@ -1,11 +1,16 @@
-//! Live Now Playing card, 5-row controls, 3-page menu, and 18s progress ticker.
+//! Live Now Playing card, screenshot-style controls, 3-page menu, and
+//! 18s progress ticker.
 //!
-//! 1:1 port of `AoiMusic/utils/rich_panels.py`.
+//! Main panel layout (reference screenshot): NOW PLAYING header, quoted
+//! title block, DURATION / PLAYED BY rows, a progress-bar button, then
+//! REPLAY / PAUSE / SKIP and QUEUE / END QUEUE / AUTOPLAY rows. Button
+//! labels are plain text with normal Unicode glyphs — never premium
+//! custom emoji, which render blank without owner Premium.
 
 use crate::core::database::Database;
 use crate::core::music::{QueueManager, QueuedTrack, StreamKind};
 use crate::utils::i18n::I18n;
-use crate::utils::premium_emoji::{escape_html, pe};
+use crate::utils::premium_emoji::escape_html;
 use crate::utils::rich_msg::{format_lang, pbtn, pbtn_icon, BtnStyle, RichKeyboard, TgRichClient};
 use crate::utils::thumbnails::build_now_playing_card;
 use dashmap::DashMap;
@@ -91,28 +96,41 @@ pub fn fmt_secs(secs: u64) -> String {
     }
 }
 
-/// Exact 10-slot Xeno progress bar from `AoiMusic/utils/rich_panels.py:_xeno_bar`.
-pub fn xeno_bar(pct: f64) -> &'static str {
-    if pct <= 10.0 {
-        "◉—————————"
-    } else if pct <= 20.0 {
-        "—◉————————"
-    } else if pct <= 30.0 {
-        "——◉———————"
-    } else if pct <= 40.0 {
-        "———◉——————"
-    } else if pct <= 50.0 {
-        "————◉—————"
-    } else if pct <= 60.0 {
-        "—————◉————"
-    } else if pct <= 70.0 {
-        "——————◉———"
-    } else if pct <= 80.0 {
-        "———————◉——"
-    } else if pct <= 95.0 {
-        "————————◉—"
+/// Screenshot-style progress bar: `──────●───────` (16 slots, dot moves
+/// with playback percentage).
+pub fn progress_bar(pct: f64) -> String {
+    let slots = 16usize;
+    let pos = ((pct.clamp(0.0, 100.0) / 100.0) * (slots - 1) as f64).round() as usize;
+    (0..slots)
+        .map(|i| if i == pos { '●' } else { '─' })
+        .collect()
+}
+
+/// Duration like the reference panel: `2m 37s` (or `1h 2m 3s` / `37s`).
+/// Falls back to the track's stored label for live/unknown durations.
+pub fn fmt_duration_label(secs: u64, fallback: &str) -> String {
+    if secs == 0 {
+        return fallback.to_string();
+    }
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let sec = secs % 60;
+    if h > 0 {
+        format!("{h}h {m}m {sec}s")
+    } else if m > 0 {
+        format!("{m}m {sec}s")
     } else {
-        "—————————◉"
+        format!("{sec}s")
+    }
+}
+
+/// PLAYED BY value: autoplay tracks have no requester id and show
+/// `AUTOPLAY`; user tracks show the requester's name as stored.
+pub fn played_by_label(track: &QueuedTrack) -> String {
+    if track.requested_by_id == 0 {
+        "AUTOPLAY".to_string()
+    } else {
+        track.requested_by.clone()
     }
 }
 
@@ -137,13 +155,13 @@ pub fn next_html(tracks: &[QueuedTrack], autoplay: bool, texts: &PanelTexts) -> 
             texts.fmt(
                 "panel_up_next_autoplay",
                 "{0} <i>ᴜᴘ ɴᴇxᴛ : ᴀᴜᴛᴏᴘʟᴀʏ ᴡɪʟʟ ᴀᴅᴅ ᴀ sɪᴍɪʟᴀʀ sᴏɴɢ</i>",
-                &[&pe("MUSIC_SINGLE")],
+                &["🎵"],
             )
         } else {
             texts.fmt(
                 "panel_up_next_empty",
                 "{0} <i>ᴜᴘ ɴᴇxᴛ : ǫᴜᴇᴜᴇ ɪs ᴇᴍᴘᴛʏ — ᴜsᴇ /play ᴏʀ ᴛᴜʀɴ ᴏɴ ᴀᴜᴛᴏᴘʟᴀʏ</i>",
-                &[&pe("MUSIC_SINGLE")],
+                &["🎵"],
             )
         }
     } else {
@@ -157,7 +175,7 @@ pub fn next_html(tracks: &[QueuedTrack], autoplay: bool, texts: &PanelTexts) -> 
             "panel_up_next",
             "{0} <b>ᴜᴘ ɴᴇxᴛ :</b> {1}\n⏱ {2}  ·  👤 {3}",
             &[
-                &pe("NEXT_TRACK"),
+                "⏭️",
                 &link,
                 &escape_html(&next.duration_label),
                 &escape_html(&next.requested_by),
@@ -166,7 +184,10 @@ pub fn next_html(tracks: &[QueuedTrack], autoplay: bool, texts: &PanelTexts) -> 
     }
 }
 
-/// Build the exact Now Playing HTML caption matching `rich_panels.py:_body`.
+/// Build the Now Playing HTML caption in the reference-screenshot style:
+/// header, quoted title, then DURATION / PLAYED BY rows. Telegram has no
+/// pink quote box or table, so a blockquote + bold label rows is the
+/// closest native rendering.
 pub fn now_playing_body(
     track: &QueuedTrack,
     tracks: &[QueuedTrack],
@@ -178,33 +199,31 @@ pub fn now_playing_body(
         Some(u) if !u.is_empty() => format!("<a href=\"{}\">{safe_title}</a>", escape_html(u)),
         _ => safe_title,
     };
-    let dur = escape_html(&track.duration_label);
-    let user = escape_html(&track.requested_by);
-    let src = source_label(track.kind, texts);
+    let dur = escape_html(&fmt_duration_label(track.duration_secs, &track.duration_label));
+    let user = escape_html(&played_by_label(track));
     let up_next = next_html(tracks, autoplay, texts);
 
     format!(
-        "<blockquote>{eq} <b>{started}</b> {notes}\n\n\
-         {note} <b>{title_lbl}</b> {title_link}\n\
-         {clk} <b>{dur_lbl}</b> {dur}\n\
-         {usr} <b>{req_lbl}</b> {user}\n\
-         {bolt} <b>{src_lbl}</b> {src}</blockquote>\n\n\
+        "🎵 <b>{now_playing}</b>\n\n\
+         <blockquote>❝ <i>{title_link}</i> ❞</blockquote>\n\n\
+         ⏱ <b>{dur_lbl}</b>  |  {dur}\n\
+         🎧 <b>{played_lbl}</b>  |  {user}\n\n\
          {up_next}",
-        eq = pe("EQUALIZER"),
-        started = texts.get("panel_started_streaming", "sᴛᴀʀᴛᴇᴅ sᴛʀᴇᴀᴍɪɴɢ"),
-        notes = pe("DOUBLE_MUSIC_NOTES"),
-        note = pe("MUSIC_NOTE"),
-        title_lbl = texts.get("panel_title_label", "ᴛɪᴛʟᴇ :"),
-        clk = pe("CLOCK_DURATION"),
-        dur_lbl = texts.get("panel_duration_label", "ᴅᴜʀᴀᴛɪᴏɴ :"),
-        usr = pe("USER"),
-        req_lbl = texts.get("panel_requested_by_label", "ʀᴇǫᴜᴇsᴛᴇᴅ ʙʏ :"),
-        bolt = pe("BOLT_FAST"),
-        src_lbl = texts.get("panel_source_label", "sᴏᴜʀᴄᴇ :"),
+        now_playing = texts.get("panel_np_now_playing", "NOW PLAYING"),
+        dur_lbl = texts.get("panel_np_duration", "DURATION"),
+        played_lbl = texts.get("panel_np_played_by", "PLAYED BY"),
     )
 }
 
-/// Compact playback controls with standard emoji for narrow mobile screens.
+/// Main panel buttons in the reference-screenshot layout:
+/// row 1 progress bar, row 2 REPLAY / PAUSE(or PLAY) / SKIP,
+/// row 3 QUEUE · N / END QUEUE / AUTOPLAY: ON|OFF, plus a compact
+/// row 4 keeping the older playlist / suggestions / menu / close
+/// actions reachable. Colours use the existing button styles
+/// (Primary / Success / Danger) as the closest match to the
+/// screenshot's pink / green / light buttons. Labels are plain
+/// text + normal glyphs, never premium custom emoji.
+#[allow(clippy::too_many_arguments)]
 pub fn main_rows(
     chat_id: i64,
     vidid: &str,
@@ -213,44 +232,97 @@ pub fn main_rows(
     pct: f64,
     paused: bool,
     autoplay: bool,
-    _texts: &PanelTexts,
+    queue_count: usize,
+    texts: &PanelTexts,
 ) -> RichKeyboard {
     let timer = match dur {
         "" | "00:00" | "--:--" => played.to_owned(),
         "LIVE" => format!("🔴 {played}"),
-        _ if played.len() > 5 || dur.len() > 5 => format!("{played} / {dur}"),
-        _ => format!("{played} {} {dur}", xeno_bar(pct)),
+        _ => format!("{played} {} {dur}", progress_bar(pct)),
     };
-    let pp_style = if paused { BtnStyle::Success } else { BtnStyle::Primary };
-    let pp_emoji = if paused { "PLAY" } else { "PAUSE" };
-
-    let auto_style = if autoplay { Some(BtnStyle::Success) } else { None };
-    let auto_emoji = if autoplay { "ROBOT" } else { "BAN_BLOCK" };
+    let (pp_label, pp_style) = if paused {
+        (
+            format!("▶ {}", texts.get("panel_np_play", "PLAY")),
+            BtnStyle::Success,
+        )
+    } else {
+        (
+            format!("❚❚ {}", texts.get("panel_np_pause", "PAUSE")),
+            BtnStyle::Danger,
+        )
+    };
+    let auto_label = if autoplay {
+        format!("{}: {}", texts.get("panel_np_autoplay", "AUTOPLAY"), "ON")
+    } else {
+        format!("{}: {}", texts.get("panel_np_autoplay", "AUTOPLAY"), "OFF")
+    };
 
     vec![
-        // Row 1: live progress bar
-        vec![pbtn(
-            timer,
-            "GetTimer",
-            Some(BtnStyle::Success),
-            Some("TIMER"),
-        )],
-        // Row 2: playback controls
+        // Row 1: live progress bar (tap shows elapsed / total)
+        vec![pbtn(timer, "GetTimer", Some(BtnStyle::Primary), None)],
+        // Row 2: REPLAY / PAUSE / SKIP
         vec![
-            pbtn_icon(format!("ADMIN Pp|{chat_id}"), Some(pp_style), pp_emoji),
-            pbtn_icon(format!("ADMIN Replay|{chat_id}"), Some(BtnStyle::Primary), "REPEAT"),
-            pbtn_icon(format!("ADMIN Skip|{chat_id}"), Some(BtnStyle::Primary), "NEXT_TRACK"),
-            pbtn_icon(format!("ADMIN Stop|{chat_id}"), Some(BtnStyle::Danger), "STOP"),
+            pbtn(
+                format!("↻ {}", texts.get("panel_np_replay", "REPLAY")),
+                format!("ADMIN Replay|{chat_id}"),
+                Some(BtnStyle::Primary),
+                None,
+            ),
+            pbtn(pp_label, format!("ADMIN Pp|{chat_id}"), Some(pp_style), None),
+            pbtn(
+                format!("» {}", texts.get("panel_np_skip", "SKIP")),
+                format!("ADMIN Skip|{chat_id}"),
+                Some(BtnStyle::Success),
+                None,
+            ),
         ],
+        // Row 3: QUEUE · N / END QUEUE / AUTOPLAY: ON|OFF
         vec![
-            pbtn_icon(format!("add_playlist {vidid}"), Some(BtnStyle::Success), "PLUS"),
-            pbtn_icon(format!("AutoplayToggle|{chat_id}"), auto_style, auto_emoji),
+            pbtn(
+                format!("☰ {} · {queue_count}", texts.get("panel_np_queue", "QUEUE")),
+                format!("GetQueued g|{vidid}"),
+                Some(BtnStyle::Primary),
+                None,
+            ),
+            pbtn(
+                format!("▢ {}", texts.get("panel_np_end_queue", "END QUEUE")),
+                format!("ADMIN Stop|{chat_id}"),
+                Some(BtnStyle::Success),
+                None,
+            ),
+            pbtn(
+                auto_label,
+                format!("AutoplayToggle|{chat_id}"),
+                if autoplay {
+                    Some(BtnStyle::Danger)
+                } else {
+                    None
+                },
+                None,
+            ),
         ],
+        // Row 4: older actions kept reachable (playlist/suggest/menu/close)
         vec![
-            pbtn_icon(format!("GetSuggestions|{chat_id}"), None, "SPARKLES_AI"),
-            pbtn_icon(format!("PanelMarkup {vidid}|{chat_id}"), Some(BtnStyle::Primary), "SLIDERS_EQ"),
+            pbtn(
+                format!("➕ {}", texts.get("panel_btn_playlist", "ᴘʟᴀʏʟɪsᴛ")),
+                format!("add_playlist {vidid}"),
+                Some(BtnStyle::Success),
+                None,
+            ),
+            pbtn(
+                format!("✨ {}", texts.get("panel_btn_suggest", "sᴜɢɢᴇsᴛ")),
+                format!("GetSuggestions|{chat_id}"),
+                None,
+                None,
+            ),
+            pbtn(
+                format!("🎚️ {}", texts.get("panel_btn_menu", "ᴍᴇɴᴜ")),
+                format!("PanelMarkup {vidid}|{chat_id}"),
+                Some(BtnStyle::Primary),
+                None,
+            ),
+            pbtn("❌", "close", Some(BtnStyle::Danger), None),
         ],
-        vec![pbtn_icon("close", Some(BtnStyle::Danger), "CLOSE")],
     ]
 }
 
@@ -266,13 +338,19 @@ pub fn menu_pages_rows(
     match p {
         0 => vec![
             vec![
-                pbtn_icon(
+                pbtn(
+                    if paused { "▶ PLAY" } else { "❚❚ PAUSE" },
                     format!("ADMIN Pp|{chat_id}"),
-                    Some(if paused { BtnStyle::Success } else { BtnStyle::Primary }),
-                    if paused { "PLAY" } else { "PAUSE" },
+                    Some(if paused { BtnStyle::Success } else { BtnStyle::Danger }),
+                    None,
                 ),
-                pbtn_icon(format!("ADMIN Skip|{chat_id}"), Some(BtnStyle::Primary), "NEXT_TRACK"),
-                pbtn_icon(format!("ADMIN Stop|{chat_id}"), Some(BtnStyle::Danger), "STOP"),
+                pbtn("» SKIP", format!("ADMIN Skip|{chat_id}"), Some(BtnStyle::Success), None),
+                pbtn(
+                    "▢ END QUEUE",
+                    format!("ADMIN Stop|{chat_id}"),
+                    Some(BtnStyle::Danger),
+                    None,
+                ),
             ],
             vec![
                 pbtn(
@@ -422,6 +500,7 @@ impl PanelManager {
             pct,
             queue.is_paused(chat_id),
             autoplay,
+            tracks.len().saturating_sub(1),
             &texts,
         );
 
@@ -503,6 +582,7 @@ impl PanelManager {
                     pct,
                     paused,
                     autoplay,
+                    tracks.len().saturating_sub(1),
                     &texts,
                 )
             }
@@ -539,7 +619,7 @@ impl PanelManager {
         let _ = tg.edit_reply_markup(chat_id, message_id, &kb).await;
     }
 
-    /// Return the Now Playing panel from the 3-page controls menu back to the 5-row main buttons.
+    /// Return the Now Playing panel from the 3-page controls menu back to the main buttons.
     pub async fn show_main(
         &self,
         tg: &TgRichClient,
@@ -564,7 +644,18 @@ impl PanelManager {
             ("00:00".to_string(), "00:00".to_string(), 0.0)
         };
         let texts = self.texts_for(chat_id).await;
-        let kb = main_rows(chat_id, vidid, &played, &dur, pct, paused, autoplay, &texts);
+        let queue_count = queue.list(chat_id).len().saturating_sub(1);
+        let kb = main_rows(
+            chat_id,
+            vidid,
+            &played,
+            &dur,
+            pct,
+            paused,
+            autoplay,
+            queue_count,
+            &texts,
+        );
         let _ = tg.edit_reply_markup(chat_id, message_id, &kb).await;
     }
 
@@ -611,6 +702,7 @@ impl PanelManager {
                         pct,
                         false,
                         autoplay_fn(panel.chat_id),
+                        queue.list(panel.chat_id).len().saturating_sub(1),
                         &texts,
                     );
                     if let Err(e) = tg.edit_reply_markup(panel.chat_id, panel.message_id, &kb).await {
@@ -641,47 +733,90 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_exact_5_row_main_panel_and_3_page_menu() {
+    fn builds_screenshot_style_main_panel_and_3_page_menu() {
         let texts = PanelTexts::english();
-        let rows = main_rows(-1001, "vid123", "01:10", "04:28", 26.0, false, true, &texts);
-        assert_eq!(rows.len(), 5);
-        assert_eq!(rows[0][0].text, "⏱️ 01:10 ——◉——————— 04:28");
+        // 01:34 of 02:37 like the reference screenshot, queue empty.
+        let rows = main_rows(-1001, "vid123", "01:34", "02:37", 59.9, false, true, 0, &texts);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].len(), 1);
+        assert_eq!(rows[0][0].text, format!("01:34 {} 02:37", progress_bar(59.9)));
+        assert!(rows[0][0].text.contains('●'));
         assert_eq!(rows[0][0].callback_data.as_deref(), Some("GetTimer"));
-        assert_eq!(rows[1].len(), 4);
-        assert_eq!(rows[1][0].text, "⏸️");
-        assert_eq!(rows[1][1].text, "🔁");
-        assert_eq!(rows[1][2].text, "⏭️");
-        assert_eq!(rows[1][3].text, "⏹️");
+        // Row 2: REPLAY / PAUSE / SKIP with existing callbacks.
+        assert_eq!(rows[1].len(), 3);
+        assert_eq!(rows[1][0].text, "↻ REPLAY");
+        assert_eq!(rows[1][0].callback_data.as_deref(), Some("ADMIN Replay|-1001"));
+        assert_eq!(rows[1][1].text, "❚❚ PAUSE");
+        assert_eq!(rows[1][1].callback_data.as_deref(), Some("ADMIN Pp|-1001"));
+        assert_eq!(rows[1][2].text, "» SKIP");
+        assert_eq!(rows[1][2].callback_data.as_deref(), Some("ADMIN Skip|-1001"));
+        // Row 3: QUEUE · 0 / END QUEUE / AUTOPLAY: ON.
+        assert_eq!(rows[2].len(), 3);
+        assert_eq!(rows[2][0].text, "☰ QUEUE · 0");
+        assert_eq!(rows[2][0].callback_data.as_deref(), Some("GetQueued g|vid123"));
+        assert_eq!(rows[2][1].text, "▢ END QUEUE");
+        assert_eq!(rows[2][1].callback_data.as_deref(), Some("ADMIN Stop|-1001"));
+        assert_eq!(rows[2][2].text, "AUTOPLAY: ON");
+        assert_eq!(rows[2][2].callback_data.as_deref(), Some("AutoplayToggle|-1001"));
+        // No premium custom-emoji icons anywhere (blank-button bug).
         assert!(rows.iter().flatten().all(|b| b.icon_custom_emoji_id.is_none()));
-        assert_eq!(rows[1][0].callback_data.as_deref(), Some("ADMIN Pp|-1001"));
-        assert_eq!(rows[2][0].text, "➕");
-        assert_eq!(rows[2][1].text, "🤖");
-        assert_eq!(rows[3][0].text, "✨");
-        assert_eq!(rows[3][1].text, "🎚️");
-        assert_eq!(rows[4][0].text, "❌");
+        assert!(rows.iter().flatten().all(|b| !b.text.trim().is_empty()));
 
-        let paused = main_rows(-1001, "vid123", "03:00", "--:--", 0.0, true, false, &texts);
-        assert_eq!(paused[0][0].text, "⏱️ 03:00");
-        assert_eq!(paused[1][0].text, "▶️");
-        assert_eq!(paused[2][1].text, "🚫");
+        // Paused + autoplay off + queued tracks: PLAY, AUTOPLAY: OFF, count.
+        let paused = main_rows(-1001, "vid123", "03:00", "--:--", 0.0, true, false, 3, &texts);
+        assert_eq!(paused[0][0].text, "03:00");
+        assert_eq!(paused[1][1].text, "▶ PLAY");
+        assert_eq!(paused[2][0].text, "☰ QUEUE · 3");
+        assert_eq!(paused[2][2].text, "AUTOPLAY: OFF");
         for (on, off) in rows.iter().flatten().zip(paused.iter().flatten()) {
             assert_eq!(on.callback_data, off.callback_data);
         }
 
-        let live = main_rows(-1001, "vid123", "03:00", "LIVE", 0.0, false, false, &texts);
-        assert_eq!(live[0][0].text, "⏱️ 🔴 03:00");
-        let long = main_rows(-1001, "vid123", "03:00", "01:00:00", 5.0, false, false, &texts);
-        assert_eq!(long[0][0].text, "⏱️ 03:00 / 01:00:00");
+        let live = main_rows(-1001, "vid123", "03:00", "LIVE", 0.0, false, false, 0, &texts);
+        assert_eq!(live[0][0].text, "🔴 03:00");
 
         let p0 = menu_pages_rows(-1001, "vid123", 0, false, &texts);
         assert_eq!(p0.len(), 3);
-        assert_eq!(p0[0][0].text, "⏸️");
+        assert_eq!(p0[0][0].text, "❚❚ PAUSE");
         assert_eq!(p0[1][0].callback_data.as_deref(), Some("GetQueued g|vid123"));
         let p1 = menu_pages_rows(-1001, "vid123", 1, false, &texts);
         assert_eq!(p1[1][1].callback_data.as_deref(), Some("VSkip|-1001"));
         let p2 = menu_pages_rows(-1001, "vid123", 2, false, &texts);
         assert_eq!(p2[0][0].text, "⏮️ -10s");
         assert_eq!(p2[1][1].text, "➡️ +30s");
+    }
+
+    #[test]
+    fn body_matches_screenshot_rows() {
+        let texts = PanelTexts::english();
+        let track = QueuedTrack {
+            id: "vid123".into(),
+            title: "Kuchu Puchu <Test>".into(),
+            duration_secs: 157,
+            duration_label: "02:37".into(),
+            stream_url: String::new(),
+            source_url: None,
+            thumbnail: None,
+            kind: StreamKind::Audio,
+            requested_by: "Autoplay".into(),
+            requested_by_id: 0,
+            position_secs: 94,
+        };
+        let body = now_playing_body(&track, std::slice::from_ref(&track), true, &texts);
+        assert!(body.contains("🎵 <b>NOW PLAYING</b>"), "{body}");
+        assert!(body.contains("<blockquote>❝ <i>Kuchu Puchu &lt;Test&gt;</i> ❞</blockquote>"), "{body}");
+        assert!(body.contains("⏱ <b>DURATION</b>  |  2m 37s"), "{body}");
+        assert!(body.contains("🎧 <b>PLAYED BY</b>  |  AUTOPLAY"), "{body}");
+        assert!(!body.contains("tg-emoji"), "{body}");
+
+        let mut user_track = track.clone();
+        user_track.requested_by = "Harsh".into();
+        user_track.requested_by_id = 42;
+        let body = now_playing_body(&user_track, &[user_track.clone()], false, &texts);
+        assert!(body.contains("🎧 <b>PLAYED BY</b>  |  Harsh"), "{body}");
+        assert_eq!(fmt_duration_label(3723, "x"), "1h 2m 3s");
+        assert_eq!(fmt_duration_label(37, "x"), "37s");
+        assert_eq!(fmt_duration_label(0, "LIVE"), "LIVE");
     }
 
     #[test]

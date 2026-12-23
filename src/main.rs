@@ -102,6 +102,8 @@ async fn main() -> Result<()> {
     let tg_rich = TgRichClient::new(config.bot_token.clone());
     let panels = PanelManager::new().with_i18n(i18n_arc, db.clone());
 
+    voice.attach_player(panels.clone(), tg_rich.clone());
+
     // Start 18s live progress-bar ticker matching `AoiMusic/utils/rich_panels.py`
     let db_for_ticker = db.clone();
     panels.clone().spawn_live_ticker(

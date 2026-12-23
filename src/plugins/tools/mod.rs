@@ -328,6 +328,46 @@ fn settings_caption(state: &AppState, lang: &str, chat_title: &str, chat_id: i64
     rich_md(&format_lang(&tpl, &[&escape_html(chat_title), &chat_id.to_string()]))
 }
 
+async fn render_queue(
+    state: &AppState,
+    lang: &str,
+    chat_id: i64,
+    msg_id: i32,
+    cplay: &str,
+    tracks: &[crate::core::music::QueuedTrack],
+) {
+    let mut lines = vec![tf(
+        state,
+        lang,
+        "queued_tracks_title",
+        &[&pe("QUEUE_LIST"), &tracks.len().to_string()],
+    )];
+    let mut kb: RichKeyboard = Vec::new();
+    for (idx, t) in tracks.iter().take(15).enumerate() {
+        let marker = if idx == 0 { "▶️" } else { "•" };
+        lines.push(format!(
+            "{marker} <b>{}.</b> {} <code>[{}]</code> — {}",
+            idx + 1,
+            escape_html(&t.title),
+            escape_html(&t.duration_label),
+            escape_html(&t.requested_by)
+        ));
+        if idx > 0 && idx <= 5 {
+            kb.push(vec![pbtn(
+                tf(state, lang, "remove_btn", &[&(idx + 1).to_string()]),
+                format!("qdel {idx}|{cplay}"),
+                Some(BtnStyle::Danger),
+                Some("TRASH_DELETE"),
+            )]);
+        }
+    }
+    kb.extend(inline::queue_back_markup(&state.i18n, lang, cplay));
+    let _ = state
+        .tg_rich
+        .edit_message(chat_id, msg_id, &lines.join("\n"), Some(&kb), None)
+        .await;
+}
+
 fn playing_now_text(
     state: &AppState,
     lang: &str,
@@ -1775,36 +1815,7 @@ pub async fn handle_tools_callback(
                 .await;
             return Ok(true);
         }
-        let mut lines = vec![tf(
-            state,
-            &lang,
-            "queued_tracks_title",
-            &[&pe("QUEUE_LIST"), &tracks.len().to_string()],
-        )];
-        let mut kb: RichKeyboard = Vec::new();
-        for (idx, t) in tracks.iter().take(15).enumerate() {
-            let marker = if idx == 0 { "▶️" } else { "•" };
-            lines.push(format!(
-                "{marker} <b>{}.</b> {} <code>[{}]</code> — {}",
-                idx + 1,
-                escape_html(&t.title),
-                escape_html(&t.duration_label),
-                escape_html(&t.requested_by)
-            ));
-            if idx > 0 && idx <= 5 {
-                kb.push(vec![pbtn(
-                    tf(state, &lang, "remove_btn", &[&(idx + 1).to_string()]),
-                    format!("qdel {idx}|{cplay}"),
-                    Some(BtnStyle::Danger),
-                    Some("TRASH_DELETE"),
-                )]);
-            }
-        }
-        kb.extend(inline::queue_back_markup(&state.i18n, &lang, cplay));
-        let _ = state
-            .tg_rich
-            .edit_message(chat_id, msg_id, &lines.join("\n"), Some(&kb), None)
-            .await;
+        render_queue(state, &lang, chat_id, msg_id, cplay, &tracks).await;
         let _ = state.tg_rich.answer_callback(&q.id.0, None, false).await;
         return Ok(true);
     }
@@ -1841,32 +1852,26 @@ pub async fn handle_tools_callback(
                 .answer_callback(&q.id.0, Some(&t(state, &lang, "track_not_found")), false)
                 .await;
         }
-        let kb = inline::queue_back_markup(&state.i18n, &lang, cplay);
         let tracks = state.queue.list(target_chat);
-        let mut lines = vec![tf(
-            state,
-            &lang,
-            "queued_tracks_title",
-            &[&pe("QUEUE_LIST"), &tracks.len().to_string()],
-        )];
-        for (i, t) in tracks.iter().take(15).enumerate() {
-            lines.push(format!(
-                "• <b>{}.</b> {} <code>[{}]</code>",
-                i + 1,
-                escape_html(&t.title),
-                escape_html(&t.duration_label)
-            ));
-        }
-        let _ = state
-            .tg_rich
-            .edit_message(chat_id, msg_id, &lines.join("\n"), Some(&kb), None)
-            .await;
+        render_queue(state, &lang, chat_id, msg_id, cplay, &tracks).await;
         return Ok(true);
     }
 
     if let Some(cplay) = data.strip_prefix("queue_back_timer ") {
-        if let Some(cur) = state.queue.current(chat_id) {
-            let tracks = state.queue.list(chat_id);
+        let target_chat = if cplay == "c" {
+            state.db.get_cmode(chat_id).unwrap_or(chat_id)
+        } else {
+            chat_id
+        };
+        // A queue opened from the player replaces its caption and controls.
+        // Restore both so the live panel and its menu keep working.
+        let is_player = state.panels.active.get(&chat_id).is_some_and(|p| p.message_id == msg_id);
+        if is_player {
+            state.panels.refresh_panel(
+                &state.tg_rich, &state.queue, chat_id, state.db.is_autoplay(chat_id),
+            ).await;
+        } else if let Some(cur) = state.queue.current(target_chat) {
+            let tracks = state.queue.list(target_chat);
             let text = playing_now_text(state, &lang, &cur, tracks.len().saturating_sub(1));
             let kb = inline::queue_markup(&state.i18n, &lang, &cur.id, cplay);
             let _ = state

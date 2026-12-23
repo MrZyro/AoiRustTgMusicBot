@@ -14,7 +14,8 @@ use crate::core::userbot::AssistantManager;
 use crate::platforms::Platforms;
 use crate::utils::i18n::I18n;
 use crate::utils::premium_emoji::{format_now_playing_card_labels, pe, to_small_caps};
-use crate::utils::rich_msg::format_lang;
+use crate::utils::rich_msg::{format_lang, TgRichClient};
+use crate::utils::rich_panels::PanelManager;
 use anyhow::{anyhow, Result};
 use dashmap::DashMap;
 use std::path::Path;
@@ -54,6 +55,7 @@ pub struct VoiceEngine {
     media_api: Arc<OnceLock<AoiMusicApi>>,
     queue: Arc<OnceLock<QueueManager>>,
     bot: Arc<OnceLock<Bot>>,
+    player: Arc<OnceLock<(PanelManager, TgRichClient)>>,
     platforms: Arc<OnceLock<Platforms>>,
     autoplay_fn: Arc<OnceLock<Arc<dyn Fn(i64) -> bool + Send + Sync>>>,
     /// Wired from main (`attach_i18n`) so stream-ended notices follow
@@ -109,6 +111,28 @@ impl VoiceEngine {
         if path.starts_with("downloads") && path.exists() {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    pub fn attach_player(&self, panels: PanelManager, tg: TgRichClient) {
+        if self.player.set((panels, tg)).is_err() {
+            return;
+        }
+        let calls = self.active_calls.clone();
+        let queue = self.queue.clone();
+        tokio::spawn(async move {
+            let mut clock = tokio::time::interval(Duration::from_secs(1));
+            clock.tick().await;
+            loop {
+                clock.tick().await;
+                if let Some(queue) = queue.get() {
+                    for call in calls.iter() {
+                        if call.status == CallStatus::Playing {
+                            queue.tick_playing(call.chat_id, &call.current_track.id);
+                        }
+                    }
+                }
+            }
+        });
     }
 
     pub fn attach_bot(&self, bot: Bot) {
@@ -406,6 +430,14 @@ impl VoiceEngine {
                             Self::cleanup_local_file(prev);
                         }
                     }
+                    if let (Some((panels, tg)), Some(queue)) = (self.player.get(), self.queue.get()) {
+                        let autoplay = self.autoplay_fn.get().is_some_and(|f| f(chat_id));
+                        if panels.spawn_now_playing(tg, queue, chat_id, &next_track, autoplay).await.is_ok() {
+                            self.advancing.remove(&chat_id);
+                            return;
+                        }
+                    }
+                    // Fall back to text if the rich panel could not be sent.
                     if let Some(bot) = self.bot.get() {
                         let stream_type = match next_track.kind {
                             StreamKind::Video | StreamKind::TelegramVideo => {
@@ -835,6 +867,11 @@ impl VoiceEngine {
             }
             Self::cleanup_local_file(&call.current_track);
             info!("VoiceEngine left voice chat {chat_id}");
+        }
+        if let Some((panels, tg)) = self.player.get() {
+            if let Some((_, old)) = panels.active.remove(&chat_id) {
+                let _ = tg.delete_message(chat_id, old.message_id).await;
+            }
         }
         Ok(())
     }

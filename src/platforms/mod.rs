@@ -16,6 +16,15 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::{info, warn};
 
+/// A missing media duration is distinct from zero elapsed playback time.
+pub fn duration_label(seconds: u64) -> String {
+    if seconds == 0 {
+        "--:--".into()
+    } else {
+        crate::config::seconds_to_time(seconds)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackMetadata {
     pub id: String,

@@ -1,6 +1,6 @@
 //! Native JioSaavn API provider (`https://www.jiosaavn.com/api.php`).
 
-use crate::config::seconds_to_time;
+use crate::platforms::duration_label;
 use crate::platforms::TrackMetadata;
 use anyhow::{anyhow, Result};
 use reqwest::Client;
@@ -61,7 +61,7 @@ impl JioSaavnPlatform {
                     id,
                     title,
                     duration_secs: dur,
-                    duration_label: seconds_to_time(dur),
+                    duration_label: duration_label(dur),
                     thumbnail: thumb,
                     source_url: url,
                     stream_url: stream,
@@ -115,7 +115,7 @@ impl JioSaavnPlatform {
             id,
             title,
             duration_secs: dur,
-            duration_label: seconds_to_time(dur),
+            duration_label: duration_label(dur),
             thumbnail: song["image"].as_str().map(String::from),
             source_url: url.to_string(),
             stream_url: Some(stream),

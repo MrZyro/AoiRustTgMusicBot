@@ -43,6 +43,20 @@ pub struct QueuedTrack {
     pub position_secs: u64,
 }
 
+impl QueuedTrack {
+    fn add_elapsed(&mut self, seconds: u64) {
+        self.position_secs = self.position_secs.saturating_add(seconds);
+        if self.duration_secs > 0 {
+            self.position_secs = self.position_secs.min(self.duration_secs);
+        }
+    }
+
+    pub fn seek_target(&self, delta: i64) -> u64 {
+        let next = self.position_secs.saturating_add_signed(delta);
+        if self.duration_secs > 0 { next.min(self.duration_secs - 1) } else { next }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatQueue {
     pub tracks: VecDeque<QueuedTrack>,
@@ -195,7 +209,7 @@ impl QueueManager {
         let mut entry = self.chats.get_mut(&chat_id)?;
         entry.vote_skips.clear();
         entry.paused = false;
-        for _ in 0..count.max(1) {
+        for _ in 0..count.max(1).min(entry.tracks.len()) {
             if let Some(skipped) = entry.tracks.pop_front() {
                 entry.record_recent_track(&skipped.clone());
             }
@@ -305,30 +319,42 @@ impl QueueManager {
         }
     }
 
+    /// Only count time for the stream that is actually playing, including
+    /// while its Telegram menu is open or the message has been closed.
+    pub fn tick_playing(&self, chat_id: i64, id: &str) {
+        let Some(mut q) = self.chats.get_mut(&chat_id) else { return };
+        if q.paused {
+            return;
+        }
+        if let Some(track) = q.tracks.front_mut().filter(|t| t.id == id) {
+            track.add_elapsed(1);
+        }
+    }
+
     pub fn tick_position(&self, chat_id: i64, delta_secs: u64) -> Option<QueuedTrack> {
         let mut q = self.chats.get_mut(&chat_id)?;
-        if q.paused {
-            return q.tracks.front().cloned();
+        if !q.paused {
+            q.tracks.front_mut()?.add_elapsed(delta_secs);
         }
-        let track = q.tracks.front_mut()?;
-        if track.duration_secs > 0 {
-            track.position_secs = (track.position_secs + delta_secs).min(track.duration_secs);
-        } else {
-            track.position_secs += delta_secs;
-        }
-        Some(track.clone())
+        q.tracks.front().cloned()
     }
 
     pub fn seek(&self, chat_id: i64, delta_secs: i64) -> Option<u64> {
         let mut q = self.chats.get_mut(&chat_id)?;
         let track = q.tracks.front_mut()?;
-        let next = (track.position_secs as i64 + delta_secs).max(0) as u64;
-        track.position_secs = if track.duration_secs > 0 {
-            next.min(track.duration_secs.saturating_sub(1))
-        } else {
-            next
-        };
+        track.position_secs = track.seek_target(delta_secs);
         Some(track.position_secs)
+    }
+
+    /// A slow voice operation must not reset a different track that just started.
+    pub fn commit_position(&self, chat_id: i64, id: &str, pos: u64, resume: bool) -> bool {
+        let Some(mut q) = self.chats.get_mut(&chat_id) else { return false };
+        let Some(track) = q.tracks.front_mut().filter(|t| t.id == id) else { return false };
+        track.position_secs = pos;
+        if resume {
+            q.paused = false;
+        }
+        true
     }
 
     pub fn vote_skip(&self, chat_id: i64, user_id: u64, required: usize) -> (usize, bool) {
@@ -385,6 +411,36 @@ mod tests {
             requested_by_id: 1,
             position_secs: 0,
         }
+    }
+
+    #[test]
+    fn playback_clock_ignores_pauses_and_outdated_streams() {
+        let qm = QueueManager::new();
+        qm.enqueue(1, sample_track("song"), false).unwrap();
+        qm.tick_playing(1, "song");
+        qm.tick_playing(1, "previous");
+        qm.set_paused(1, true);
+        qm.tick_playing(1, "song");
+        assert_eq!(qm.current(1).unwrap().position_secs, 1);
+        qm.commit_position(1, "song", 199, true);
+        qm.tick_playing(1, "song");
+        qm.tick_playing(1, "song");
+        assert_eq!(qm.current(1).unwrap().position_secs, 200);
+    }
+
+    #[test]
+    fn manual_skip_bypasses_repeat_and_ignores_late_seek() {
+        let qm = QueueManager::new();
+        qm.enqueue(1, sample_track("a"), false).unwrap();
+        qm.enqueue(1, sample_track("b"), false).unwrap();
+        qm.set_loop(1, LoopMode::Single(1));
+        assert_eq!(qm.skip_n(1, 1).unwrap().id, "b");
+        assert!(!qm.commit_position(1, "a", 90, false));
+        let current = qm.current(1).unwrap();
+        assert_eq!(current.position_secs, 0);
+        assert_eq!(current.seek_target(i64::MAX), 199);
+        assert_eq!(current.seek_target(i64::MIN), 0);
+        assert!(qm.skip_n(1, usize::MAX).is_none());
     }
 
     #[test]

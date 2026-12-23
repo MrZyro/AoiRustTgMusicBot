@@ -66,6 +66,39 @@ pub struct LinkResponse {
     #[serde(rename = "type")]
     pub kind: Option<String>,
     pub stream_url: Option<String>,
+    #[serde(skip)]
+    pub duration_secs: u64,
+}
+
+/// Accept seconds or a clock string. Zero means the provider omitted the length.
+pub(crate) fn parse_duration_label(label: &str) -> u64 {
+    let mut parts = label.trim().split(':');
+    let Some(mut total) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        return 0;
+    };
+    for (index, part) in parts.enumerate() {
+        let Ok(n) = part.parse::<u32>() else { return 0 };
+        if index >= 2 || n >= 60 {
+            return 0;
+        }
+        let Some(next) = total.checked_mul(60).and_then(|v| v.checked_add(n)) else {
+            return 0;
+        };
+        total = next;
+    }
+    u64::from(total)
+}
+
+pub(crate) fn media_duration(item: &Value) -> u64 {
+    ["duration_secs", "duration_seconds", "duration", "duration_string", "lengthSeconds"]
+        .iter()
+        .filter_map(|key| item.get(*key))
+        .map(|v| match v {
+            Value::String(label) => parse_duration_label(label),
+            _ => v.as_f64().filter(|n| *n > 0.0 && *n <= u32::MAX as f64).unwrap_or(0.0) as u64,
+        })
+        .find(|secs| *secs > 0)
+        .unwrap_or(0)
 }
 
 #[derive(Clone)]
@@ -302,6 +335,7 @@ impl AoiMusicApi {
             title,
             kind: Some(media_type.to_string()),
             stream_url,
+            duration_secs: media_duration(&val),
         })
     }
 
@@ -365,11 +399,14 @@ impl AoiMusicApi {
         let val = self
             .json_request(reqwest::Method::GET, "/v1/link", Some(&params), None)
             .await?;
+        let duration_secs = media_duration(&val);
         let mut res: LinkResponse = serde_json::from_value(val).unwrap_or(LinkResponse {
             title: None,
             kind: None,
             stream_url: None,
+            duration_secs: 0,
         });
+        res.duration_secs = duration_secs;
         if let (Some(key), Some(su)) = (&self.api_key, &mut res.stream_url) {
             let has_key = su
                 .split(['?', '&'])
@@ -688,6 +725,16 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
+    fn reads_media_durations() {
+        assert_eq!(media_duration(&json!({"duration": 180.5})), 180);
+        assert_eq!(media_duration(&json!({"duration": "180"})), 180);
+        assert_eq!(media_duration(&json!({"duration": 0, "duration_string": "1:02:03"})), 3723);
+        for invalid in ["LIVE", "1:60", "bad:01:02", "4294967295:00", ""] {
+            assert_eq!(parse_duration_label(invalid), 0);
+        }
+    }
+
+    #[test]
     fn rejects_shell_injection_urls() {
         assert!(AoiMusicApi::guard_url("https://youtu.be/dQw4w9WgXcQ").is_ok());
         assert!(AoiMusicApi::guard_url("https://youtu.be/abc;rm -rf /").is_err());
@@ -702,6 +749,7 @@ mod tests {
             .and(header("x-api-key", "test_key_123"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "title": "Test Song",
+                "duration": "03:21",
                 "type": "audio",
                 "stream_url": format!("{}/stream/abc123?convert=mp3", server.uri())
             })))
@@ -710,6 +758,7 @@ mod tests {
 
         let api = AoiMusicApi::new(server.uri(), Some("test_key_123".to_string()));
         let res = api.link("https://youtu.be/abc123", "audio", None).await.unwrap();
+        assert_eq!(res.duration_secs, 201);
         assert_eq!(res.title.as_deref(), Some("Test Song"));
         // Key is appended only for same-host stream URLs (no key leakage
         // to third-party hosts returned by the API).

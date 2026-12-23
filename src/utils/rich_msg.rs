@@ -4,8 +4,7 @@
 //! - Inline buttons with `style` (`"primary"` blue, `"success"` green, `"danger"` red).
 //! - Button icons are normal emoji in the button text (registry fallback),
 //!   never `icon_custom_emoji_id`: custom-emoji button icons render blank
-//!   when the bot owner's Telegram Premium has expired. Every button also
-//!   carries a text label, so no button can ever appear blank.
+//!   when the bot owner's Telegram Premium has expired.
 //! - Direct Bot API `sendMessage`, `sendPhoto` (URL or local PNG), `editMessageText`,
 //!   `editMessageCaption`, `editMessageReplyMarkup`, `deleteMessage`, `answerCallbackQuery`,
 //!   and `getUserProfilePhotos`/`getFile` for caching the bot's own avatar.
@@ -44,6 +43,14 @@ pub struct RichBtn {
 }
 
 pub type RichKeyboard = Vec<Vec<RichBtn>>;
+
+/// Telegram limits callback notifications to 200 characters.
+fn callback_text(text: &str) -> String {
+    if text.chars().count() <= 200 {
+        return text.to_owned();
+    }
+    text.chars().take(199).chain(['…']).collect()
+}
 
 /// English label for an icon key, used when a button would otherwise be
 /// icon-only. Keeps every button readable without premium emoji.
@@ -125,14 +132,13 @@ pub fn pbtn(
     }
 }
 
-/// Build a control button with normal emoji + English label (e.g. "⏸️ Pause").
-/// Formerly icon-only via `icon_custom_emoji_id`, which rendered blank.
+/// Keep compact controls visible without requiring Telegram Premium.
 pub fn pbtn_icon(
     callback_data: impl Into<String>,
     style: Option<BtnStyle>,
     emoji_key: &str,
 ) -> RichBtn {
-    pbtn("", callback_data, style, Some(emoji_key))
+    pbtn(fallback_emoji(emoji_key), callback_data, style, None)
 }
 
 /// Build a styled URL button with a normal-emoji icon in its text.
@@ -769,9 +775,9 @@ impl TgRichClient {
             "show_alert": show_alert,
         });
         if let Some(t) = text {
-            payload["text"] = json!(t);
+            payload["text"] = json!(callback_text(t));
         }
-        let _ = self.post_json("answerCallbackQuery", &payload).await;
+        self.post_json("answerCallbackQuery", &payload).await?;
         Ok(())
     }
 
@@ -821,6 +827,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn callback_notifications_fit_long_song_titles() {
+        assert_eq!(callback_text("🎵 Track"), "🎵 Track");
+        assert_eq!(callback_text(&"🎵".repeat(201)), format!("{}…", "🎵".repeat(199)));
+    }
+
+    #[test]
     fn buttons_use_normal_emoji_and_labels_never_blank() {
         let kb: RichKeyboard = vec![
             vec![pbtn_icon("ADMIN Pp|-1001", Some(BtnStyle::Primary), "PAUSE")],
@@ -829,7 +841,7 @@ mod tests {
         ];
         let v = keyboard_to_json(&kb);
         let row0 = &v["inline_keyboard"][0][0];
-        assert_eq!(row0["text"], "⏸️ Pause");
+        assert_eq!(row0["text"], "⏸️");
         assert_eq!(row0["style"], "primary");
         // Custom-emoji icons render blank without owner Premium: never sent.
         assert!(row0.get("icon_custom_emoji_id").is_none());

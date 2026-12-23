@@ -42,7 +42,7 @@ impl SoundCloudPlatform {
             id: url.to_string(),
             title,
             duration_secs: 0,
-            duration_label: "00:00".into(),
+            duration_label: super::duration_label(0),
             thumbnail: thumb,
             source_url: url.to_string(),
             // oEmbed gives no direct stream. Returning the webpage URL here

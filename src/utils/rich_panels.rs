@@ -186,7 +186,7 @@ pub fn now_playing_body(
     format!(
         "<blockquote>{eq} <b>{started}</b> {notes}\n\n\
          {note} <b>{title_lbl}</b> {title_link}\n\
-         {clk} <b>{dur_lbl}</b> {dur} {minutes}\n\
+         {clk} <b>{dur_lbl}</b> {dur}\n\
          {usr} <b>{req_lbl}</b> {user}\n\
          {bolt} <b>{src_lbl}</b> {src}</blockquote>\n\n\
          {up_next}",
@@ -197,7 +197,6 @@ pub fn now_playing_body(
         title_lbl = texts.get("panel_title_label", "ᴛɪᴛʟᴇ :"),
         clk = pe("CLOCK_DURATION"),
         dur_lbl = texts.get("panel_duration_label", "ᴅᴜʀᴀᴛɪᴏɴ :"),
-        minutes = texts.get("panel_minutes", "ᴍɪɴᴜᴛᴇs"),
         usr = pe("USER"),
         req_lbl = texts.get("panel_requested_by_label", "ʀᴇǫᴜᴇsᴛᴇᴅ ʙʏ :"),
         bolt = pe("BOLT_FAST"),
@@ -205,7 +204,7 @@ pub fn now_playing_body(
     )
 }
 
-/// Build the exact 5-row Now Playing inline keyboard matching `rich_panels.py:_rows`.
+/// Compact playback controls with standard emoji for narrow mobile screens.
 pub fn main_rows(
     chat_id: i64,
     vidid: &str,
@@ -214,67 +213,44 @@ pub fn main_rows(
     pct: f64,
     paused: bool,
     autoplay: bool,
-    texts: &PanelTexts,
+    _texts: &PanelTexts,
 ) -> RichKeyboard {
-    let bar = xeno_bar(pct);
+    let timer = match dur {
+        "" | "00:00" | "--:--" => played.to_owned(),
+        "LIVE" => format!("🔴 {played}"),
+        _ if played.len() > 5 || dur.len() > 5 => format!("{played} / {dur}"),
+        _ => format!("{played} {} {dur}", xeno_bar(pct)),
+    };
     let pp_style = if paused { BtnStyle::Success } else { BtnStyle::Primary };
     let pp_emoji = if paused { "PLAY" } else { "PAUSE" };
 
-    let auto_label = if autoplay {
-        texts.get("panel_btn_auto_on", "ᴀᴜᴛᴏ : ᴏɴ")
-    } else {
-        texts.get("panel_btn_auto_off", "ᴀᴜᴛᴏ : ᴏғғ")
-    };
     let auto_style = if autoplay { Some(BtnStyle::Success) } else { None };
-    let auto_emoji = if autoplay { "SPARKLES_AI" } else { "BAN_BLOCK" };
+    let auto_emoji = if autoplay { "ROBOT" } else { "BAN_BLOCK" };
 
     vec![
         // Row 1: live progress bar
         vec![pbtn(
-            format!("{played} {bar} {dur}"),
+            timer,
             "GetTimer",
             Some(BtnStyle::Success),
             Some("TIMER"),
         )],
-        // Row 2: 4 controls, normal emoji + label (never blank)
+        // Row 2: playback controls
         vec![
             pbtn_icon(format!("ADMIN Pp|{chat_id}"), Some(pp_style), pp_emoji),
             pbtn_icon(format!("ADMIN Replay|{chat_id}"), Some(BtnStyle::Primary), "REPEAT"),
             pbtn_icon(format!("ADMIN Skip|{chat_id}"), Some(BtnStyle::Primary), "NEXT_TRACK"),
             pbtn_icon(format!("ADMIN Stop|{chat_id}"), Some(BtnStyle::Danger), "STOP"),
         ],
-        // Row 3: Playlist + Autoplay toggle
         vec![
-            pbtn(
-                texts.get("panel_btn_playlist", "ᴘʟᴀʏʟɪsᴛ"),
-                format!("add_playlist {vidid}"),
-                Some(BtnStyle::Success),
-                Some("PLUS"),
-            ),
-            pbtn(
-                auto_label,
-                format!("AutoplayToggle|{chat_id}"),
-                auto_style,
-                Some(auto_emoji),
-            ),
+            pbtn_icon(format!("add_playlist {vidid}"), Some(BtnStyle::Success), "PLUS"),
+            pbtn_icon(format!("AutoplayToggle|{chat_id}"), auto_style, auto_emoji),
         ],
-        // Row 4: Suggest + Menu
         vec![
-            pbtn(
-                texts.get("panel_btn_suggest", "sᴜɢɢᴇsᴛ"),
-                format!("GetSuggestions|{chat_id}"),
-                None,
-                Some("SPARKLES_AI"),
-            ),
-            pbtn(
-                texts.get("panel_btn_menu", "ᴍᴇɴᴜ"),
-                format!("PanelMarkup {vidid}|{chat_id}"),
-                Some(BtnStyle::Primary),
-                Some("SLIDERS_EQ"),
-            ),
+            pbtn_icon(format!("GetSuggestions|{chat_id}"), None, "SPARKLES_AI"),
+            pbtn_icon(format!("PanelMarkup {vidid}|{chat_id}"), Some(BtnStyle::Primary), "SLIDERS_EQ"),
         ],
-        // Row 5: Close
-        vec![pbtn(texts.get("CLOSE_BUTTON", "ᴄʟᴏsᴇ"), "close", Some(BtnStyle::Danger), Some("CLOSE"))],
+        vec![pbtn_icon("close", Some(BtnStyle::Danger), "CLOSE")],
     ]
 }
 
@@ -290,28 +266,13 @@ pub fn menu_pages_rows(
     match p {
         0 => vec![
             vec![
-                pbtn(
-                    if paused {
-                        texts.get("panel_btn_resume", "ʀᴇsᴜᴍᴇ")
-                    } else {
-                        texts.get("panel_btn_pause", "ᴘᴀᴜsᴇ")
-                    },
+                pbtn_icon(
                     format!("ADMIN Pp|{chat_id}"),
                     Some(if paused { BtnStyle::Success } else { BtnStyle::Primary }),
-                    Some(if paused { "PLAY" } else { "PAUSE" }),
+                    if paused { "PLAY" } else { "PAUSE" },
                 ),
-                pbtn(
-                    texts.get("panel_btn_skip", "sᴋɪᴘ"),
-                    format!("ADMIN Skip|{chat_id}"),
-                    Some(BtnStyle::Primary),
-                    Some("NEXT_TRACK"),
-                ),
-                pbtn(
-                    texts.get("panel_btn_stop", "sᴛᴏᴘ"),
-                    format!("ADMIN Stop|{chat_id}"),
-                    Some(BtnStyle::Danger),
-                    Some("STOP"),
-                ),
+                pbtn_icon(format!("ADMIN Skip|{chat_id}"), Some(BtnStyle::Primary), "NEXT_TRACK"),
+                pbtn_icon(format!("ADMIN Stop|{chat_id}"), Some(BtnStyle::Danger), "STOP"),
             ],
             vec![
                 pbtn(
@@ -328,24 +289,9 @@ pub fn menu_pages_rows(
                 ),
             ],
             vec![
-                pbtn(
-                    texts.get("panel_btn_prev", "ᴘʀᴇᴠ"),
-                    format!("Pages Back|0|{vidid}|{chat_id}"),
-                    None,
-                    Some("BACK_ARROW"),
-                ),
-                pbtn(
-                    texts.get("BACK_BUTTON", "ʙᴀᴄᴋ"),
-                    format!("MainMarkup {vidid}|{chat_id}"),
-                    Some(BtnStyle::Primary),
-                    Some("HOME"),
-                ),
-                pbtn(
-                    texts.get("panel_btn_next", "ɴᴇxᴛ"),
-                    format!("Pages Forw|0|{vidid}|{chat_id}"),
-                    None,
-                    Some("FORWARD_ARROW"),
-                ),
+                pbtn_icon(format!("Pages Back|0|{vidid}|{chat_id}"), None, "BACK_ARROW"),
+                pbtn_icon(format!("MainMarkup {vidid}|{chat_id}"), Some(BtnStyle::Primary), "HOME"),
+                pbtn_icon(format!("Pages Forw|0|{vidid}|{chat_id}"), None, "FORWARD_ARROW"),
             ],
         ],
         1 => vec![
@@ -378,24 +324,9 @@ pub fn menu_pages_rows(
                 ),
             ],
             vec![
-                pbtn(
-                    texts.get("panel_btn_prev", "ᴘʀᴇᴠ"),
-                    format!("Pages Back|1|{vidid}|{chat_id}"),
-                    None,
-                    Some("BACK_ARROW"),
-                ),
-                pbtn(
-                    texts.get("BACK_BUTTON", "ʙᴀᴄᴋ"),
-                    format!("MainMarkup {vidid}|{chat_id}"),
-                    Some(BtnStyle::Primary),
-                    Some("HOME"),
-                ),
-                pbtn(
-                    texts.get("panel_btn_next", "ɴᴇxᴛ"),
-                    format!("Pages Forw|1|{vidid}|{chat_id}"),
-                    None,
-                    Some("FORWARD_ARROW"),
-                ),
+                pbtn_icon(format!("Pages Back|1|{vidid}|{chat_id}"), None, "BACK_ARROW"),
+                pbtn_icon(format!("MainMarkup {vidid}|{chat_id}"), Some(BtnStyle::Primary), "HOME"),
+                pbtn_icon(format!("Pages Forw|1|{vidid}|{chat_id}"), None, "FORWARD_ARROW"),
             ],
         ],
         _ => vec![
@@ -428,24 +359,9 @@ pub fn menu_pages_rows(
                 ),
             ],
             vec![
-                pbtn(
-                    texts.get("panel_btn_prev", "ᴘʀᴇᴠ"),
-                    format!("Pages Back|2|{vidid}|{chat_id}"),
-                    None,
-                    Some("BACK_ARROW"),
-                ),
-                pbtn(
-                    texts.get("BACK_BUTTON", "ʙᴀᴄᴋ"),
-                    format!("MainMarkup {vidid}|{chat_id}"),
-                    Some(BtnStyle::Primary),
-                    Some("HOME"),
-                ),
-                pbtn(
-                    texts.get("panel_btn_next", "ɴᴇxᴛ"),
-                    format!("Pages Forw|2|{vidid}|{chat_id}"),
-                    None,
-                    Some("FORWARD_ARROW"),
-                ),
+                pbtn_icon(format!("Pages Back|2|{vidid}|{chat_id}"), None, "BACK_ARROW"),
+                pbtn_icon(format!("MainMarkup {vidid}|{chat_id}"), Some(BtnStyle::Primary), "HOME"),
+                pbtn_icon(format!("Pages Forw|2|{vidid}|{chat_id}"), None, "FORWARD_ARROW"),
             ],
         ],
     }
@@ -673,10 +589,13 @@ impl PanelManager {
                     if queue.is_paused(panel.chat_id) {
                         continue;
                     }
-                    let Some(track) = queue.tick_position(panel.chat_id, 18) else {
-                        self.active.remove(&panel.chat_id);
+                    let Some(track) = queue.current(panel.chat_id) else {
+                        self.active.remove_if(&panel.chat_id, |_, p| p.message_id == panel.message_id);
                         continue;
                     };
+                    if panel.vidid != track.id {
+                        continue;
+                    }
                     let played = fmt_secs(track.position_secs);
                     let pct = if track.duration_secs > 0 {
                         (track.position_secs as f64 / track.duration_secs as f64) * 100.0
@@ -729,21 +648,34 @@ mod tests {
         assert_eq!(rows[0][0].text, "⏱️ 01:10 ——◉——————— 04:28");
         assert_eq!(rows[0][0].callback_data.as_deref(), Some("GetTimer"));
         assert_eq!(rows[1].len(), 4);
-        assert_eq!(rows[1][0].text, "⏸️ Pause");
-        assert_eq!(rows[1][1].text, "🔁 Replay");
-        assert_eq!(rows[1][2].text, "⏭️ Skip");
-        assert_eq!(rows[1][3].text, "⏹️ Stop");
+        assert_eq!(rows[1][0].text, "⏸️");
+        assert_eq!(rows[1][1].text, "🔁");
+        assert_eq!(rows[1][2].text, "⏭️");
+        assert_eq!(rows[1][3].text, "⏹️");
         assert!(rows.iter().flatten().all(|b| b.icon_custom_emoji_id.is_none()));
         assert_eq!(rows[1][0].callback_data.as_deref(), Some("ADMIN Pp|-1001"));
-        assert_eq!(rows[2][0].text, "➕ ᴘʟᴀʏʟɪsᴛ");
-        assert_eq!(rows[2][1].text, "✨ ᴀᴜᴛᴏ : ᴏɴ");
-        assert_eq!(rows[3][0].text, "✨ sᴜɢɢᴇsᴛ");
-        assert_eq!(rows[3][1].text, "🎚️ ᴍᴇɴᴜ");
-        assert_eq!(rows[4][0].text, "❌ ᴄʟᴏsᴇ");
+        assert_eq!(rows[2][0].text, "➕");
+        assert_eq!(rows[2][1].text, "🤖");
+        assert_eq!(rows[3][0].text, "✨");
+        assert_eq!(rows[3][1].text, "🎚️");
+        assert_eq!(rows[4][0].text, "❌");
+
+        let paused = main_rows(-1001, "vid123", "03:00", "--:--", 0.0, true, false, &texts);
+        assert_eq!(paused[0][0].text, "⏱️ 03:00");
+        assert_eq!(paused[1][0].text, "▶️");
+        assert_eq!(paused[2][1].text, "🚫");
+        for (on, off) in rows.iter().flatten().zip(paused.iter().flatten()) {
+            assert_eq!(on.callback_data, off.callback_data);
+        }
+
+        let live = main_rows(-1001, "vid123", "03:00", "LIVE", 0.0, false, false, &texts);
+        assert_eq!(live[0][0].text, "⏱️ 🔴 03:00");
+        let long = main_rows(-1001, "vid123", "03:00", "01:00:00", 5.0, false, false, &texts);
+        assert_eq!(long[0][0].text, "⏱️ 03:00 / 01:00:00");
 
         let p0 = menu_pages_rows(-1001, "vid123", 0, false, &texts);
         assert_eq!(p0.len(), 3);
-        assert_eq!(p0[0][0].text, "⏸️ ᴘᴀᴜsᴇ");
+        assert_eq!(p0[0][0].text, "⏸️");
         assert_eq!(p0[1][0].callback_data.as_deref(), Some("GetQueued g|vid123"));
         let p1 = menu_pages_rows(-1001, "vid123", 1, false, &texts);
         assert_eq!(p1[1][1].callback_data.as_deref(), Some("VSkip|-1001"));

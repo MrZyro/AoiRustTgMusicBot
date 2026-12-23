@@ -1,8 +1,8 @@
 //! YouTube provider: Pure-Rust YouTube search + Aoi Network Music API (`/api/audio/{id}` & `/api/video/{id}`)
 //! + legacy `/v1/link` + oEmbed metadata + optional standalone `yt-dlp` fallback (zero Python runtime required).
 
-use crate::config::seconds_to_time;
-use crate::core::media_api::AoiMusicApi;
+use crate::platforms::duration_label;
+use crate::core::media_api::{media_duration, parse_duration_label, AoiMusicApi};
 use crate::platforms::TrackMetadata;
 use crate::utils::i18n::I18n;
 use crate::utils::rich_msg::format_lang;
@@ -617,19 +617,6 @@ impl YouTubePlatform {
             .map(|m| m.as_str().to_string())
     }
 
-    fn parse_duration_label(label: &str) -> u64 {
-        let parts: Vec<u64> = label
-            .trim()
-            .split(':')
-            .filter_map(|p| p.parse::<u64>().ok())
-            .collect();
-        match parts.as_slice() {
-            [m, s] => m * 60 + s,
-            [h, m, s] => h * 3600 + m * 60 + s,
-            _ => 0,
-        }
-    }
-
     /// Pure-Rust YouTube search via `youtube.com/results?search_query=...` (`ytInitialData` JSON).
     /// Returns up to `limit` metadata-only results in search order.
     pub async fn search_youtube_native_multi(
@@ -844,13 +831,7 @@ impl YouTubePlatform {
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
-                    let duration_secs = item
-                        .get("duration")
-                        .and_then(|v| {
-                            v.as_u64()
-                                .or_else(|| v.as_str().map(Self::parse_duration_label))
-                        })
-                        .unwrap_or(0);
+                    let duration_secs = media_duration(item);
                     if !id.is_empty() && !title.is_empty() {
                         batch.push(SearchCandidate {
                             id,
@@ -1005,13 +986,18 @@ impl YouTubePlatform {
                     .and_then(|v| v.as_str())
                     .unwrap_or(query_or_url)
                     .to_string();
-                let dur = item.get("duration").and_then(|v| v.as_u64()).unwrap_or(0);
+                let mut dur = media_duration(item);
                 let url = item
                     .get("url")
                     .and_then(|v| v.as_str())
                     .map(String::from)
                     .unwrap_or_else(|| format!("https://www.youtube.com/watch?v={vid}"));
-                let stream_url = self.api.stream_url(&url, kind, None).await.ok().flatten();
+                let stream_url = self.api.link(&url, kind, None).await.ok().and_then(|link| {
+                    if dur == 0 {
+                        dur = link.duration_secs;
+                    }
+                    link.stream_url
+                });
                 if vid == "unknown" || stream_url.as_deref().map(|u| u.is_empty()).unwrap_or(true) {
                     warn!("AoiMusic /v1/search gave no playable stream for `{query_or_url}`");
                 } else {
@@ -1019,7 +1005,7 @@ impl YouTubePlatform {
                         id: vid.clone(),
                         title,
                         duration_secs: dur,
-                        duration_label: seconds_to_time(dur),
+                        duration_label: duration_label(dur),
                         thumbnail: Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")),
                         source_url: url,
                         stream_url,
@@ -1052,6 +1038,7 @@ impl YouTubePlatform {
             .await
         {
             Ok(link) if link.stream_url.is_some() => {
+                let dur = if known_dur > 0 { known_dur } else { link.duration_secs };
                 let title = link
                     .title
                     .filter(|t| !t.is_empty() && t != vid)
@@ -1060,8 +1047,8 @@ impl YouTubePlatform {
                 return Ok(TrackMetadata {
                     id: vid.to_string(),
                     title,
-                    duration_secs: known_dur,
-                    duration_label: seconds_to_time(known_dur),
+                    duration_secs: dur,
+                    duration_label: duration_label(dur),
                     thumbnail: Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")),
                     source_url: canonical,
                     stream_url: link.stream_url,
@@ -1165,10 +1152,7 @@ impl YouTubePlatform {
             .as_str()
             .map(|t| t.to_string())
             .unwrap_or_else(|| self.tr("yt_unknown_title", "Unknown"));
-        let dur = entry["duration"]
-            .as_u64()
-            .or_else(|| entry["duration"].as_f64().map(|d| d as u64))
-            .unwrap_or(0);
+        let dur = media_duration(entry);
         let stream_url = entry["url"]
             .as_str()
             .filter(|u| !u.is_empty())
@@ -1185,7 +1169,7 @@ impl YouTubePlatform {
             id: id.clone(),
             title,
             duration_secs: dur,
-            duration_label: seconds_to_time(dur),
+            duration_label: duration_label(dur),
             thumbnail: Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")),
             source_url,
             stream_url,
@@ -1223,7 +1207,7 @@ fn collect_playlist_renderers(val: &Value, out: &mut Vec<SearchCandidate>) {
             {
                 if let Some(vid) = vr.get("videoId").and_then(|v| v.as_str()) {
                     let title = yt_text(vr.get("title"));
-                    let dur = YouTubePlatform::parse_duration_label(&yt_text(vr.get("lengthText")));
+                    let dur = parse_duration_label(&yt_text(vr.get("lengthText")));
                     if !title.trim().is_empty() && !out.iter().any(|c| c.id == vid) {
                         out.push(SearchCandidate {
                             id: vid.to_string(),
@@ -1269,7 +1253,7 @@ fn collect_video_renderers(val: &Value, out: &mut Vec<SearchCandidate>) {
                         .and_then(|l| l.get("simpleText"))
                         .and_then(|s| s.as_str())
                         .unwrap_or("0:00");
-                    let dur = YouTubePlatform::parse_duration_label(dur_label);
+                    let dur = parse_duration_label(dur_label);
                     if !out.iter().any(|c| c.id == vid) {
                         out.push(SearchCandidate {
                             id: vid.to_string(),
@@ -1305,6 +1289,23 @@ fn find_first_video_renderer(val: &Value) -> Option<(String, String, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_link_uses_duration_from_stream_response() {
+        use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(path("/api/audio/abcdefghijk"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true, "url": "https://example.org/song", "duration": "03:45"
+            })))
+            .mount(&server)
+            .await;
+        let yt = YouTubePlatform::new(AoiMusicApi::new(server.uri(), None), None, None);
+        let track = yt.search_and_resolve("https://youtu.be/abcdefghijk", false).await.unwrap();
+        assert_eq!(track.duration_secs, 225);
+        assert_eq!(track.duration_label, "03:45");
+        assert_eq!(duration_label(0), "--:--");
+    }
 
     #[test]
     fn extracts_youtube_video_and_playlist_ids() {

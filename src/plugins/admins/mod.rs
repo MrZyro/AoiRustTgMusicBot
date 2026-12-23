@@ -21,6 +21,65 @@ fn trf(state: &Arc<AppState>, lang: &str, key: &str, args: &[&str]) -> String {
     format_lang(&state.i18n.get(lang, key), args)
 }
 
+/// Explicit skips bypass repeat mode. Publish a new panel only after playback starts.
+async fn skip_tracks(
+    bot: &Bot,
+    state: &Arc<AppState>,
+    chat_id: i64,
+    count: usize,
+    autoplay: bool,
+) -> bool {
+    let seed = state.queue.current(chat_id);
+    let mut next = state.queue.skip_n(chat_id, count);
+    let mut started: Option<crate::core::music::QueuedTrack> = None;
+    while let Some(track) = next.take() {
+        match crate::plugins::play::start_playback(bot, state, chat_id, &track).await {
+            Ok(()) => { started = Some(track); break; }
+            Err(e) => {
+                tracing::warn!("skip: track failed in {chat_id}: {e}");
+                state.queue.remove_track(chat_id, &track.id);
+                next = state.queue.current(chat_id);
+            }
+        }
+    }
+    // Skipping the last track with autoplay ON brings a similar
+    // song instead of ending the session.
+    if started.is_none() && autoplay {
+        if let Some(seed) = seed {
+            if let Some(track) = state
+                .platforms
+                .autoplay_next(&state.queue, chat_id, &seed)
+                .await
+            {
+                match crate::plugins::play::start_playback(bot, state, chat_id, &track).await {
+                    Ok(()) => started = Some(track),
+                    Err(e) => {
+                        tracing::warn!("skip autoplay failed in {chat_id}: {e}");
+                        state.queue.remove_track(chat_id, &track.id);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(track) = started {
+        let _ = state
+            .panels
+            .spawn_now_playing(&state.tg_rich, &state.queue, chat_id, &track, autoplay)
+            .await;
+    } else {
+        let _ = state.voice.stop_stream(chat_id).await;
+        return false;
+    }
+    true
+}
+
+async fn seek_track(state: &AppState, chat_id: i64, delta: i64) -> anyhow::Result<Option<u64>> {
+    let Some(track) = state.queue.current(chat_id) else { return Ok(None) };
+    let pos = track.seek_target(delta);
+    state.voice.seek_stream(chat_id, pos).await?;
+    Ok(state.queue.commit_position(chat_id, &track.id, pos, false).then_some(pos))
+}
+
 pub async fn handle_admin_music_command(
     bot: &Bot,
     msg: &Message,
@@ -118,45 +177,7 @@ pub async fn handle_admin_music_command(
         }
         "skip" => {
             let count = args.trim().parse::<usize>().unwrap_or(1).max(1);
-            let seed = state.queue.current(target_chat);
-            let mut next = state.queue.skip_n(target_chat, count);
-            let mut started: Option<crate::core::music::QueuedTrack> = None;
-            while let Some(track) = next.take() {
-                match crate::plugins::play::start_playback(bot, state, target_chat, &track).await {
-                    Ok(()) => { started = Some(track); break; }
-                    Err(e) => {
-                        tracing::warn!("skip: track failed in {target_chat}: {e}");
-                        state.queue.remove_track(target_chat, &track.id);
-                        next = state.queue.current(target_chat);
-                    }
-                }
-            }
-            // Skipping the last track with autoplay ON brings a similar
-            // song instead of ending the session.
-            if started.is_none() && autoplay {
-                if let Some(seed) = seed {
-                    if let Some(track) = state
-                        .platforms
-                        .autoplay_next(&state.queue, target_chat, &seed)
-                        .await
-                    {
-                        match crate::plugins::play::start_playback(bot, state, target_chat, &track).await {
-                            Ok(()) => started = Some(track),
-                            Err(e) => {
-                                tracing::warn!("skip autoplay failed in {target_chat}: {e}");
-                                state.queue.remove_track(target_chat, &track.id);
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(track) = started {
-                let _ = state
-                    .panels
-                    .spawn_now_playing(&state.tg_rich, &state.queue, target_chat, &track, autoplay)
-                    .await;
-            } else {
-                let _ = state.voice.stop_stream(target_chat).await;
+            if !skip_tracks(bot, state, target_chat, count, autoplay).await {
                 let text = rich_md(&format_lang(
                     &state.i18n.get(&lang, "admin_6"),
                     &[&escape_html(&user_name)],
@@ -170,9 +191,6 @@ pub async fn handle_admin_music_command(
         "stop" | "end" => {
             state.queue.clear(target_chat);
             let _ = state.voice.stop_stream(target_chat).await;
-            if let Some((_, old)) = state.panels.active.remove(&target_chat) {
-                let _ = state.tg_rich.delete_message(target_chat, old.message_id).await;
-            }
             let text = rich_md(&format_lang(
                 &state.i18n.get(&lang, "admin_9"),
                 &[&escape_html(&user_name)],
@@ -230,30 +248,16 @@ pub async fn handle_admin_music_command(
                 .await;
         }
         "seek" | "seekback" => {
-            let secs = args.trim().parse::<i64>().unwrap_or(10);
-            let delta = if cmd.contains("back") { -secs.abs() } else { secs.abs() };
-            let text = match state.queue.seek(target_chat, delta) {
-                Some(pos) => {
-                    // Actually seek the stream (was only moving a counter).
-                    match state.voice.seek_stream(target_chat, pos).await {
-                        Ok(()) => format!(
-                            "{} {}",
-                            pe("FORWARD_ARROW"),
-                            trf(
-                                state,
-                                &lang,
-                                "admin_seeked",
-                                &[&fmt_secs(pos), &escape_html(&user_name)]
-                            )
-                        ),
-                        Err(e) => {
-                            trf(state, &lang, "admin_seek_failed", &[&escape_html(&e.to_string())])
-                        }
-                    }
-                }
-                // admin_23 is the shuffle-success text with a {0} slot;
-                // seek with nothing playing is admin_30.
-                None => rich_md(&state.i18n.get(&lang, "admin_30")),
+            let secs = args.trim().parse::<i64>().unwrap_or(10).saturating_abs();
+            let delta = if cmd.contains("back") { -secs } else { secs };
+            let text = match seek_track(state, target_chat, delta).await {
+                Ok(Some(pos)) => format!(
+                    "{} {}",
+                    pe("FORWARD_ARROW"),
+                    trf(state, &lang, "admin_seeked", &[&fmt_secs(pos), &escape_html(&user_name)])
+                ),
+                Ok(None) => rich_md(&state.i18n.get(&lang, "admin_30")),
+                Err(e) => trf(state, &lang, "admin_seek_failed", &[&escape_html(&e.to_string())]),
             };
             let _ = state
                 .tg_rich
@@ -299,24 +303,7 @@ pub async fn handle_admin_music_command(
             let required = state.config.vote_skip_limit.max(1);
             let (count, passed) = state.queue.vote_skip(target_chat, uid, required);
             if passed {
-                let seed = state.queue.current(target_chat);
-                let mut next = state.queue.advance(target_chat);
-                if next.is_none() && autoplay {
-                    if let Some(seed) = seed {
-                        next = state
-                            .platforms
-                            .autoplay_next(&state.queue, target_chat, &seed)
-                            .await;
-                    }
-                }
-                if let Some(track) = next {
-                    let _ = crate::plugins::play::start_playback(bot, state, target_chat, &track).await;
-                    let _ = state
-                        .panels
-                        .spawn_now_playing(&state.tg_rich, &state.queue, target_chat, &track, autoplay)
-                        .await;
-                } else {
-                    let _ = state.voice.stop_stream(target_chat).await;
+                if !skip_tracks(bot, state, target_chat, 1, autoplay).await {
                     let _ = state
                         .tg_rich
                         .send_message(
@@ -426,9 +413,6 @@ pub async fn handle_admin_music_command(
             for target in &targets {
                 state.queue.clear(*target);
                 let _ = state.voice.stop_stream(*target).await;
-                if let Some((_, old)) = state.panels.active.remove(target) {
-                    let _ = state.tg_rich.delete_message(*target, old.message_id).await;
-                }
             }
             let text = format!(
                 "{} {}",
@@ -630,25 +614,7 @@ pub async fn handle_admin_callback(
                 .tg_rich
                 .answer_callback(&q.id.0, Some(&tr(state, &lang, "admin_voteskip_passed")), false)
                 .await;
-            let seed = state.queue.current(chat_id);
-            let mut next = state.queue.advance(chat_id);
-            if next.is_none() && autoplay {
-                if let Some(seed) = seed {
-                    next = state
-                        .platforms
-                        .autoplay_next(&state.queue, chat_id, &seed)
-                        .await;
-                }
-            }
-            if let Some(next) = next {
-                let _ = crate::plugins::play::start_playback(bot, state, chat_id, &next).await;
-                let _ = state
-                    .panels
-                    .spawn_now_playing(&state.tg_rich, &state.queue, chat_id, &next, autoplay)
-                    .await;
-            } else {
-                let _ = state.voice.stop_stream(chat_id).await;
-            }
+            skip_tracks(bot, state, chat_id, 1, autoplay).await;
         } else {
             let _ = state
                 .tg_rich
@@ -678,14 +644,18 @@ pub async fn handle_admin_callback(
         let autoplay = state.db.is_autoplay(chat_id);
 
         match action {
-            "Pp" => {
-                let paused = !state.queue.is_paused(chat_id);
-                state.queue.set_paused(chat_id, paused);
-                if paused {
-                    let _ = state.voice.pause_stream(chat_id).await;
+            "Pp" | "Pause" | "Resume" => {
+                let paused = action == "Pause" || (action == "Pp" && !state.queue.is_paused(chat_id));
+                let result = if paused {
+                    state.voice.pause_stream(chat_id).await
                 } else {
-                    let _ = state.voice.resume_stream(chat_id).await;
+                    state.voice.resume_stream(chat_id).await
+                };
+                if result.is_err() {
+                    let _ = state.tg_rich.answer_callback(&q.id.0, Some(&tr(state, &lang, "playback_failed")), true).await;
+                    return Ok(());
                 }
+                state.queue.set_paused(chat_id, paused);
                 let alert = if paused {
                     trf(state, &lang, "admin_paused_by", &[&user_name])
                 } else {
@@ -697,33 +667,15 @@ pub async fn handle_admin_callback(
                     .refresh_panel(&state.tg_rich, &state.queue, chat_id, autoplay)
                     .await;
             }
-            "Pause" => {
-                state.queue.set_paused(chat_id, true);
-                let _ = state.voice.pause_stream(chat_id).await;
-                let _ = state
-                    .tg_rich
-                    .answer_callback(&q.id.0, Some(&tr(state, &lang, "admin_paused")), false)
-                    .await;
-                state
-                    .panels
-                    .refresh_panel(&state.tg_rich, &state.queue, chat_id, autoplay)
-                    .await;
-            }
-            "Resume" => {
-                state.queue.set_paused(chat_id, false);
-                let _ = state.voice.resume_stream(chat_id).await;
-                let _ = state
-                    .tg_rich
-                    .answer_callback(&q.id.0, Some(&tr(state, &lang, "admin_resumed")), false)
-                    .await;
-                state
-                    .panels
-                    .refresh_panel(&state.tg_rich, &state.queue, chat_id, autoplay)
-                    .await;
-            }
             "Replay" => {
-                if let Some(track) = state.queue.replay_current(chat_id) {
-                    let _ = crate::plugins::play::start_playback(bot, state, chat_id, &track).await;
+                if let Some(mut track) = state.queue.current(chat_id) {
+                    track.position_secs = 0;
+                    if crate::plugins::play::start_playback(bot, state, chat_id, &track).await.is_err()
+                        || !state.queue.commit_position(chat_id, &track.id, 0, true)
+                    {
+                        let _ = state.tg_rich.answer_callback(&q.id.0, Some(&tr(state, &lang, "playback_failed")), true).await;
+                        return Ok(());
+                    }
                     let _ = state
                         .tg_rich
                         .answer_callback(&q.id.0, Some(&tr(state, &lang, "admin_replaying")), false)
@@ -744,55 +696,25 @@ pub async fn handle_admin_callback(
                     .tg_rich
                     .answer_callback(&q.id.0, Some(&tr(state, &lang, "admin_skipped")), false)
                     .await;
-                let seed = state.queue.current(chat_id);
-                let mut next = state.queue.advance(chat_id);
-                if next.is_none() && autoplay {
-                    if let Some(seed) = seed {
-                        next = state
-                            .platforms
-                            .autoplay_next(&state.queue, chat_id, &seed)
-                            .await;
-                    }
-                }
-                if let Some(next) = next {
-                    let _ = crate::plugins::play::start_playback(bot, state, chat_id, &next).await;
-                    let _ = state
-                        .panels
-                        .spawn_now_playing(&state.tg_rich, &state.queue, chat_id, &next, autoplay)
-                        .await;
-                } else {
-                    let _ = state.voice.stop_stream(chat_id).await;
-                    if let Some((_, old)) = state.panels.active.remove(&chat_id) {
-                        let _ = state.tg_rich.delete_message(chat_id, old.message_id).await;
-                    }
-                }
+                skip_tracks(bot, state, chat_id, 1, autoplay).await;
             }
             "Stop" => {
                 state.queue.clear(chat_id);
                 let _ = state.voice.stop_stream(chat_id).await;
-                if let Some((_, old)) = state.panels.active.remove(&chat_id) {
-                    let _ = state.tg_rich.delete_message(chat_id, old.message_id).await;
-                }
                 let _ = state
                     .tg_rich
                     .answer_callback(&q.id.0, Some(&tr(state, &lang, "admin_stopped")), false)
                     .await;
             }
-            "Mute" => {
-                let _ = state.voice.mute_stream(chat_id, true).await;
-                state.queue.set_muted(chat_id, true);
-                let _ = state
-                    .tg_rich
-                    .answer_callback(&q.id.0, Some(&tr(state, &lang, "admin_muted")), false)
-                    .await;
-            }
-            "Unmute" => {
-                let _ = state.voice.mute_stream(chat_id, false).await;
-                state.queue.set_muted(chat_id, false);
-                let _ = state
-                    .tg_rich
-                    .answer_callback(&q.id.0, Some(&tr(state, &lang, "admin_unmuted")), false)
-                    .await;
+            "Mute" | "Unmute" => {
+                let muted = action == "Mute";
+                if state.voice.mute_stream(chat_id, muted).await.is_err() {
+                    let _ = state.tg_rich.answer_callback(&q.id.0, Some(&tr(state, &lang, "playback_failed")), true).await;
+                    return Ok(());
+                }
+                state.queue.set_muted(chat_id, muted);
+                let key = if muted { "admin_muted" } else { "admin_unmuted" };
+                let _ = state.tg_rich.answer_callback(&q.id.0, Some(&tr(state, &lang, key)), false).await;
             }
             "Shuffle" => {
                 let n = state.queue.shuffle(chat_id);
@@ -817,53 +739,20 @@ pub async fn handle_admin_callback(
                     .answer_callback(&q.id.0, Some(&trf(state, &lang, "admin_loop_alert", &[&format!("{next_mode:?}")])), false)
                     .await;
             }
-            "1" => {
-                let pos = state.queue.seek(chat_id, -10).unwrap_or(0);
-                let _ = state.voice.seek_stream(chat_id, pos).await;
-                let _ = state
-                    .tg_rich
-                    .answer_callback(&q.id.0, Some(&trf(state, &lang, "admin_seek_back_10", &[&fmt_secs(pos)])), false)
-                    .await;
-                state
-                    .panels
-                    .refresh_panel(&state.tg_rich, &state.queue, chat_id, autoplay)
-                    .await;
-            }
-            "2" => {
-                let pos = state.queue.seek(chat_id, 10).unwrap_or(0);
-                let _ = state.voice.seek_stream(chat_id, pos).await;
-                let _ = state
-                    .tg_rich
-                    .answer_callback(&q.id.0, Some(&trf(state, &lang, "admin_seek_fwd_10", &[&fmt_secs(pos)])), false)
-                    .await;
-                state
-                    .panels
-                    .refresh_panel(&state.tg_rich, &state.queue, chat_id, autoplay)
-                    .await;
-            }
-            "3" => {
-                let pos = state.queue.seek(chat_id, -30).unwrap_or(0);
-                let _ = state.voice.seek_stream(chat_id, pos).await;
-                let _ = state
-                    .tg_rich
-                    .answer_callback(&q.id.0, Some(&trf(state, &lang, "admin_seek_back_30", &[&fmt_secs(pos)])), false)
-                    .await;
-                state
-                    .panels
-                    .refresh_panel(&state.tg_rich, &state.queue, chat_id, autoplay)
-                    .await;
-            }
-            "4" => {
-                let pos = state.queue.seek(chat_id, 30).unwrap_or(0);
-                let _ = state.voice.seek_stream(chat_id, pos).await;
-                let _ = state
-                    .tg_rich
-                    .answer_callback(&q.id.0, Some(&trf(state, &lang, "admin_seek_fwd_30", &[&fmt_secs(pos)])), false)
-                    .await;
-                state
-                    .panels
-                    .refresh_panel(&state.tg_rich, &state.queue, chat_id, autoplay)
-                    .await;
+            "1" | "2" | "3" | "4" => {
+                let (delta, key) = match action {
+                    "1" => (-10, "admin_seek_back_10"),
+                    "2" => (10, "admin_seek_fwd_10"),
+                    "3" => (-30, "admin_seek_back_30"),
+                    _ => (30, "admin_seek_fwd_30"),
+                };
+                let (alert, failed) = match seek_track(state, chat_id, delta).await {
+                    Ok(Some(pos)) => (trf(state, &lang, key, &[&fmt_secs(pos)]), false),
+                    Ok(None) => (tr(state, &lang, "admin_nothing_playing"), true),
+                    Err(_) => (tr(state, &lang, "playback_failed"), true),
+                };
+                let _ = state.tg_rich.answer_callback(&q.id.0, Some(&alert), failed).await;
+                state.panels.refresh_panel(&state.tg_rich, &state.queue, chat_id, autoplay).await;
             }
             _ => {
                 let _ = state.tg_rich.answer_callback(&q.id.0, None, false).await;

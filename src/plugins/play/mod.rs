@@ -439,14 +439,14 @@ async fn download_replied_media(
                 .unwrap_or(if is_video { "mp4" } else { "mp3" })
                 .to_string();
             tokio::fs::create_dir_all("downloads").await?;
-            let local = format!("downloads/tg_{}.{ext}", reply.id.0);
+            let local = format!("downloads/tg_{}_{}.{ext}", msg.chat.id.0, reply.id.0);
             let mut dst = tokio::fs::File::create(&local).await?;
             bot.download_file(&file.path, &mut dst).await?;
             Ok(crate::platforms::TrackMetadata {
                 id: format!("tg_{}", reply.id.0),
                 title,
                 duration_secs: duration,
-                duration_label: crate::config::seconds_to_time(duration),
+                duration_label: crate::platforms::duration_label(duration),
                 stream_url: Some(local),
                 source_url: String::new(),
                 thumbnail: None,
@@ -708,7 +708,9 @@ pub async fn handle_play_command(
         }
     }
 
-    let kind = if is_live {
+    let kind = if meta.platform == "telegram" {
+        if video { StreamKind::TelegramVideo } else { StreamKind::TelegramAudio }
+    } else if is_live {
         StreamKind::LiveRadio
     } else if video {
         StreamKind::Video
@@ -1074,7 +1076,7 @@ pub async fn handle_play_callback(
                     "{}. {} <code>[{}]</code>",
                     i + 1,
                     escape_html(&cand.title),
-                    escape_html(&crate::config::seconds_to_time(cand.duration_secs))
+                    escape_html(&crate::platforms::duration_label(cand.duration_secs))
                 ));
                 // Callback data is just `play_` + 11-char video id,
                 // well inside Telegram's 64-byte limit.
@@ -1615,12 +1617,12 @@ pub fn playback_controls_markup(chat_id: i64) -> teloxide::types::InlineKeyboard
     use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup};
     InlineKeyboardMarkup::new(vec![
         vec![
-            InlineKeyboardButton::callback("⏸️ Pause", format!("ADMIN Pp|{chat_id}")),
-            InlineKeyboardButton::callback("🔁 Replay", format!("ADMIN Replay|{chat_id}")),
-            InlineKeyboardButton::callback("⏭️ Skip", format!("ADMIN Skip|{chat_id}")),
-            InlineKeyboardButton::callback("⏹️ Stop", format!("ADMIN Stop|{chat_id}")),
+            InlineKeyboardButton::callback("⏸️", format!("ADMIN Pp|{chat_id}")),
+            InlineKeyboardButton::callback("🔁", format!("ADMIN Replay|{chat_id}")),
+            InlineKeyboardButton::callback("⏭️", format!("ADMIN Skip|{chat_id}")),
+            InlineKeyboardButton::callback("⏹️", format!("ADMIN Stop|{chat_id}")),
         ],
-        vec![InlineKeyboardButton::callback("❌ ᴄʟᴏsᴇ", "close")],
+        vec![InlineKeyboardButton::callback("❌", "close")],
     ])
 }
 

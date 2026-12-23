@@ -15,10 +15,54 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # Cache downloaded .deb files so a slow apt mirror is only hit once.
+      # The install step below also skips packages the runner image already
+      # ships (clang, cmake, g++, ffmpeg, ...) and uses
+      # --no-install-recommends, which avoids pulling in hundreds of
+      # recommended packages (mesa, pulseaudio, VA drivers, ...) that the
+      # build and tests do not need. Previously this step took 9+ minutes.
+      - name: Cache apt archives
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/apt-archives
+          key: apt-ubuntu-22.04-v1-${{ hashFiles('.github/workflows/release.yml') }}
+          restore-keys: |
+            apt-ubuntu-22.04-v1-
+
       - name: Install native build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config libssl-dev clang cmake ffmpeg g++ zlib1g-dev
+          set -e
+          packages="pkg-config libssl-dev clang cmake ffmpeg g++ zlib1g-dev"
+          missing=""
+          for pkg in $packages; do
+            if dpkg -s "$pkg" >/dev/null 2>&1; then
+              echo "already installed: $pkg"
+            else
+              missing="$missing $pkg"
+            fi
+          done
+          if [ -n "$missing" ]; then
+            echo "installing missing packages:$missing"
+            mkdir -p "$HOME/.cache/apt-archives/partial"
+            chmod 777 "$HOME/.cache/apt-archives" "$HOME/.cache/apt-archives/partial"
+            sudo apt-get update -o Acquire::Retries=3
+            sudo apt-get install -y --no-install-recommends \
+              -o Acquire::Retries=3 \
+              -o Acquire::http::Pipeline-Depth=5 \
+              -o APT::Keep-Downloaded-Packages=true \
+              -o Dir::Cache::archives="$HOME/.cache/apt-archives" \
+              $missing
+            sudo chown -R "$USER" "$HOME/.cache/apt-archives" || true
+            rm -f "$HOME/.cache/apt-archives/lock"
+            rm -rf "$HOME/.cache/apt-archives/partial"
+          else
+            echo "all native build dependencies already present on runner"
+          fi
+          pkg-config --version
+          clang --version | head -n 1
+          cmake --version | head -n 1
+          ffmpeg -version | head -n 1
+          g++ --version | head -n 1
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable

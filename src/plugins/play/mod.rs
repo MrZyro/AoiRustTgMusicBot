@@ -107,7 +107,16 @@ pub async fn ensure_assistant_in_group(
                 match bot.unban_chat_member(ChatId(target_chat), UserId(uid)).await {
                     Ok(_) => warn!("assistant was banned in chat {target_chat}; unbanned"),
                     Err(e) => {
-                        warn!("assistant unban failed for chat {target_chat}: {e}")
+                        warn!("assistant unban failed for chat {target_chat}: {e}");
+                        // Banned assistant + no restrict rights: every
+                        // invite link will read INVITE_HASH_EXPIRED to it,
+                        // so retrying invites only wastes calls. Tell the
+                        // group exactly what an admin must do instead.
+                        // No cooldown: the next /play retries the unban,
+                        // so granting permission fixes it immediately.
+                        return Err(anyhow::anyhow!(
+                            "the assistant account is banned in this group and I do not have permission to unban it. A group admin needs to unban the assistant account, or give me the 'Ban users' permission, then try /play again"
+                        ));
                     }
                 }
             }

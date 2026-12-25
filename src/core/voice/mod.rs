@@ -483,6 +483,19 @@ impl VoiceEngine {
                     return;
                 }
                 Err(e) => {
+                    // Voice chat ended / assistant no longer in the call:
+                    // no other track can stream either, so stop instead
+                    // of burning the whole retry budget (and downloads)
+                    // on autoplay picks that will all fail the same way.
+                    let msg = e.to_string();
+                    if msg.contains("GROUPCALL_FORBIDDEN")
+                        || msg.contains("GROUPCALL_INVALID")
+                    {
+                        warn!(
+                            "Auto-advance stopped in chat {chat_id}: voice chat unavailable ({e})"
+                        );
+                        break;
+                    }
                     warn!("Auto-advance track failed in chat {chat_id}: {e}; trying next");
                     next = self.queue.get().and_then(|q| q.advance(chat_id));
                     // Queue dry (the failed track was the autoplay pick):

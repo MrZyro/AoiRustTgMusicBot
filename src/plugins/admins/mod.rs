@@ -45,17 +45,36 @@ async fn skip_tracks(
     // Skipping the last track with autoplay ON brings a similar
     // song instead of ending the session.
     if started.is_none() && autoplay {
-        if let Some(seed) = seed {
-            if let Some(track) = state
-                .platforms
-                .autoplay_next(&state.queue, chat_id, &seed)
-                .await
-            {
+        if let Some(mut seed) = seed {
+            // One broken autoplay pick (e.g. media API 502/403 on
+            // download) must not end the session: fetch a fresh
+            // autoplay track seeded by the failed one (so it is
+            // excluded) and retry, bounded like auto-advance.
+            for _ in 0..10 {
+                let Some(track) = state
+                    .platforms
+                    .autoplay_next(&state.queue, chat_id, &seed)
+                    .await
+                else {
+                    break;
+                };
                 match crate::plugins::play::start_playback(bot, state, chat_id, &track).await {
-                    Ok(()) => started = Some(track),
+                    Ok(()) => {
+                        started = Some(track);
+                        break;
+                    }
                     Err(e) => {
+                        // Voice chat ended / assistant no longer in
+                        // the call: no other track can stream either.
+                        let msg = e.to_string();
                         tracing::warn!("skip autoplay failed in {chat_id}: {e}");
                         state.queue.remove_track(chat_id, &track.id);
+                        if msg.contains("GROUPCALL_FORBIDDEN")
+                            || msg.contains("GROUPCALL_INVALID")
+                        {
+                            break;
+                        }
+                        seed = track;
                     }
                 }
             }

@@ -6,7 +6,11 @@
 //! AFK/filter/note/report triggers) that Python ran as separate
 //! `on_message` watcher groups.
 
-use crate::core::{AppState, BotInfo};
+mod audit;
+#[cfg(test)]
+mod routing_tests;
+use audit::AuditLog;
+use crate::core::AppState;
 use crate::plugins::{admins, manage, play, sudo, tools};
 use crate::utils::premium_emoji::escape_html;
 use crate::utils::rich_msg::format_lang;
@@ -21,7 +25,7 @@ use teloxide::types::{
     ChatId, ChatJoinRequest, ChatMemberStatus, ChatMemberUpdated, ChatPermissions,
     InlineKeyboardButton, InlineKeyboardMarkup, InlineQueryResult, InlineQueryResultArticle,
     InputMessageContent, InputMessageContentText, MessageEntityKind, ParseMode, ReplyParameters,
-    User, UserId,
+    UpdateKind, User, UserId,
 };
 use tracing::info;
 
@@ -169,7 +173,7 @@ pub struct MsgKinds {
 /// Does any active lock in `locks` match this message? Lock names follow
 /// manage::LOCK_TYPES (`all,msg,media,sticker,gif,game,inline,url,photo,
 /// video,audio,voice,document,forward,bot,command,emoji`) plus the
-/// Python-only `text/poll/contact/location` aliases.
+/// `text/poll/contact/location` types.
 pub fn lock_matches(locks: &HashSet<String>, k: &MsgKinds) -> Option<&'static str> {
     let hit = |name: &'static str, cond: bool| -> Option<&'static str> {
         if cond && locks.contains(name) {
@@ -376,23 +380,30 @@ fn username_cache() -> &'static DashMap<String, u64> {
     CACHE.get_or_init(DashMap::new)
 }
 
+// Teloxide normally queues a chat's updates behind one another. A call
+// ending must be able to interrupt a slow /play or /playplaylist in that chat.
+fn update_key(update: &Update) -> Option<ChatId> {
+    match &update.kind {
+        UpdateKind::Message(msg) | UpdateKind::ChannelPost(msg)
+            if msg.video_chat_ended().is_some() => None,
+        _ => update.chat().map(|chat| chat.id),
+    }
+}
+
 pub async fn run_bot(state: Arc<AppState>) -> anyhow::Result<()> {
     let bot = Bot::new(state.config.bot_token.clone());
     state.voice.attach_bot(bot.clone());
-    let me = bot.get_me().await?;
-    let bot_id = me.id.0;
-    let username = me.username().to_string();
-    let name = me.first_name.clone();
+    let me = state.tg_rich.bot_info().await?;
+    let bot_id = me.id;
+    info!("Bot authenticated as @{} (id={bot_id})", me.username);
     if let Ok(mut info_guard) = state.bot_info.write() {
-        *info_guard = BotInfo {
-            id: bot_id,
-            username: username.clone(),
-            name: name.clone(),
-        };
+        *info_guard = me;
     }
-    info!("Bot authenticated as @{username} (id={bot_id})");
 
     if state.config.set_cmds {
+        if let Err(e) = state.tg_rich.configure_callbacks().await {
+            tracing::warn!("Could not set callback mode (Bot API 10.5), using server default: {e}");
+        }
         use teloxide::types::BotCommand;
         // Default (English) command-menu descriptions; localized menus
         // would need set_my_commands with a language_code per language.
@@ -440,14 +451,17 @@ pub async fn run_bot(state: Arc<AppState>) -> anyhow::Result<()> {
     // set for chat_member).
     let handler = dptree::entry()
         .branch(Update::filter_message().endpoint(handle_message))
+        .branch(Update::filter_channel_post().endpoint(handle_channel_post))
         .branch(Update::filter_edited_message().endpoint(handle_edited_message))
         .branch(Update::filter_chat_member().endpoint(handle_chat_member))
         .branch(Update::filter_chat_join_request().endpoint(handle_chat_join_request))
         .branch(Update::filter_callback_query().endpoint(handle_callback))
         .branch(Update::filter_inline_query().endpoint(handle_inline_query));
 
+    let audit = AuditLog::start(state.clone());
     Dispatcher::builder(bot, handler)
-        .dependencies(dptree::deps![state])
+        .distribution_function(update_key)
+        .dependencies(dptree::deps![state, audit])
         .enable_ctrlc_handler()
         .build()
         .dispatch()
@@ -464,6 +478,10 @@ pub async fn run_bot(state: Arc<AppState>) -> anyhow::Result<()> {
 fn admin_cache() -> &'static DashMap<(i64, u64), (bool, Instant)> {
     static CACHE: OnceLock<DashMap<(i64, u64), (bool, Instant)>> = OnceLock::new();
     CACHE.get_or_init(DashMap::new)
+}
+
+pub(crate) fn clear_admin_cache(chat_id: i64) {
+    admin_cache().retain(|(chat, _), _| *chat != chat_id);
 }
 
 async fn is_admin_cached(bot: &Bot, state: &AppState, chat_id: i64, user_id: u64) -> bool {
@@ -589,8 +607,10 @@ async fn enforce_message(
     }
 
     // 2. Message-type locks.
-    if lock_matches(&locks, &kinds).is_some() {
-        let _ = bot.delete_message(msg.chat.id, msg.id).await;
+    if let Some(kind) = lock_matches(&locks, &kinds) {
+        if let Err(e) = bot.delete_message(msg.chat.id, msg.id).await {
+            tracing::warn!("Cannot enforce lock {kind} in {chat_id} (check Delete messages permission): {e}");
+        }
         return true;
     }
 
@@ -860,8 +880,21 @@ async fn dispatch_command(
     manage::handle_manage_command(bot, msg, state, cmd, args).await
 }
 
-async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> ResponseResult<()> {
+// A linked /cplay channel delivers service messages as channel_post.
+async fn handle_channel_post(msg: Message, state: Arc<AppState>) -> ResponseResult<()> {
+    if msg.video_chat_ended().is_some() {
+        let _ = state.voice.stop_stream(msg.chat.id.0).await;
+    }
+    Ok(())
+}
+
+async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>, audit: AuditLog) -> ResponseResult<()> {
     let chat_id = msg.chat.id.0;
+    // Service events need no sender and must bypass command/lock filters.
+    if msg.video_chat_ended().is_some() {
+        let _ = state.voice.stop_stream(chat_id).await;
+        return Ok(());
+    }
     let is_group = msg.chat.is_group() || msg.chat.is_supergroup();
     let sender_id = msg.from.as_ref().map(|u| u.id.0).unwrap_or(0);
     let privileged = state.is_owner_or_sudo(sender_id);
@@ -1204,7 +1237,7 @@ async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Respons
     // ── Commands ──
     if let Some((raw_cmd, args, mention)) = parse_command_full(text) {
         if let Some(mention) = mention {
-            if mention != state.bot_username().to_ascii_lowercase() {
+            if !state.bot_info.read().is_ok_and(|me| me.matches_username(&mention)) {
                 return Ok(()); // command addressed to another bot
             }
         }
@@ -1251,15 +1284,12 @@ async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>) -> Respons
             return Ok(());
         }
 
-        // Logger: command audit trail (args omitted — may hold secrets).
-        if state.db.setting_bool(0, "logger", false) {
-            info!(
-                "command chat={chat_id} user={sender_id} cmd=/{cmd} group={is_group}"
-            );
-        }
-
         let handled =
             dispatch_command(&bot, &msg, &state, &cmd, &args, resolved_key).await?;
+        if handled && state.logger_enabled() && cmd != "logger" {
+            info!("command chat={chat_id} user={sender_id} cmd=/{cmd} group={is_group}");
+            audit.command(chat_id, sender_id, &cmd);
+        }
 
         if !handled {
             if let Some(note) = note_content {
@@ -1336,7 +1366,12 @@ async fn handle_edited_message(
     if !(msg.chat.is_group() || msg.chat.is_supergroup()) {
         return Ok(());
     }
-    if !state.db.setting_bool(chat_id, "antiedit", false) {
+    // An edited caption can introduce a link even with /antiedit off.
+    // Do not rerun flood counting or execute edited commands.
+    if !state.db.setting_bool(chat_id, "antiedit", false)
+        && !state.db.locks_cache.get(&chat_id)
+            .is_some_and(|locks| lock_matches(&locks, &message_kinds(&msg)).is_some())
+    {
         return Ok(());
     }
     let Some(sender) = msg.from.as_ref() else {
@@ -1381,6 +1416,7 @@ async fn handle_chat_member(
     }
     let chat_id = chat.id.0;
     let user = &update.new_chat_member.user;
+    admin_cache().remove(&(chat_id, user.id.0));
     if user.is_bot {
         return Ok(());
     }
@@ -1710,15 +1746,7 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, state: Arc<AppState>) -> Re
                         return Ok(());
                     }
                 }
-                if state
-                    .panels
-                    .active
-                    .get(&chat_id)
-                    .map(|p| p.message_id == msg_id)
-                    .unwrap_or(false)
-                {
-                    state.panels.active.remove(&chat_id);
-                }
+                state.panels.active.remove_if(&chat_id, |_, p| p.message_id == msg_id);
                 let _ = state.tg_rich.delete_message(chat_id, msg_id).await;
             }
             let _ = state.tg_rich.answer_callback(&q.id.0, None, false).await;

@@ -5,7 +5,7 @@ use crate::core::database::collections;
 use crate::core::AppState;
 use crate::utils::inline;
 use crate::utils::premium_emoji::{escape_html, pe, to_small_caps};
-use crate::utils::rich_msg::{format_lang, pbtn, pbtn_url, rich_md, BtnStyle, RichBtn, RichKeyboard};
+use crate::utils::rich_msg::{rich_rejected, rich_section, rich_table, format_lang, pbtn, pbtn_url, rich_md, BtnStyle, RichBtn, RichKeyboard};
 use crate::utils::sysinfo::{collect_snapshot, format_uptime};
 use std::sync::Arc;
 use tracing::warn;
@@ -32,6 +32,18 @@ async fn send_photo_or_text(
     kb: Option<&RichKeyboard>,
     reply_to: Option<i32>,
 ) {
+    let mut html = rich_section(caption);
+    if photo_url.starts_with("https://") {
+        html.insert_str(0, &format!(r#"<img src="{}"/>"#, escape_html(photo_url)));
+    }
+    match state.tg_rich.send_rich_message(chat_id, &html, kb, reply_to).await {
+        Ok(_) => return,
+        Err(e) if rich_rejected(&e) => tracing::debug!("Rich panel unavailable: {e}"),
+        Err(e) => {
+            warn!("Could not send panel in {chat_id}: {e}");
+            return;
+        }
+    }
     if let Err(e) = state
         .tg_rich
         .send_photo_cached(chat_id, photo_url, caption, kb, reply_to)
@@ -147,7 +159,7 @@ pub fn paginate_help_keyboard(state: &AppState, lang: &str, page_n: usize, close
     }
 
     let all_rows: Vec<Vec<RichBtn>> = cells.chunks(HELP_COLS).map(|c| c.to_vec()).collect();
-    let max_pages = (all_rows.len() + HELP_ROWS_PER_PAGE - 1) / HELP_ROWS_PER_PAGE;
+    let max_pages = all_rows.len().div_ceil(HELP_ROWS_PER_PAGE);
     let page = page_n.min(max_pages.saturating_sub(1));
 
     let start = page * HELP_ROWS_PER_PAGE;
@@ -362,19 +374,46 @@ async fn render_queue(
         }
     }
     kb.extend(inline::queue_back_markup(&state.i18n, lang, cplay));
+    let mut html = format!("<h2>{}</h2>", lines[0].trim());
+    html.push_str(&rich_table(
+        ["#", &t(state, lang, "panel_title_label"), &t(state, lang, "panel_np_duration"),
+         &t(state, lang, "panel_np_played_by")],
+        tracks.iter().take(15).enumerate().map(|(i, track)| [
+            if i == 0 { "▶".into() } else { (i + 1).to_string() },
+            track.title.clone(), track.duration_label.clone(), track.requested_by.clone(),
+        ]),
+    ));
+    if tracks.len() > 15 {
+        let more = tf(state, lang, "playlist_more", &[&(tracks.len() - 15).to_string()]);
+        html.push_str(&format!("<footer>{more}</footer>"));
+        lines.push(more);
+    }
     // Keep timer edits from overwriting the queue until the user returns.
     if let Some(mut panel) = state.panels.active.get_mut(&chat_id) {
         if panel.message_id == msg_id {
             panel.queue_open = true;
         }
     }
-    if state.tg_rich.edit_message(chat_id, msg_id, &lines.join("\n"), Some(&kb), None).await.is_err() {
+    if state.tg_rich.edit_card(chat_id, msg_id, &html, &lines.join("\n"), Some(&kb)).await.is_err() {
         if let Some(mut panel) = state.panels.active.get_mut(&chat_id) {
             if panel.message_id == msg_id {
                 panel.queue_open = false;
             }
         }
     }
+}
+
+fn playing_now_html(
+    state: &AppState, lang: &str, track: &crate::core::music::QueuedTrack, queued: usize,
+) -> String {
+    let heading = escape_html(&t(state, lang, "panel_np_now_playing"));
+    let title = escape_html(&track.title);
+    let details = rich_table(
+        [&t(state, lang, "panel_np_duration"), &t(state, lang, "panel_np_played_by"),
+         &t(state, lang, "panel_np_queue")],
+        [[track.duration_label.clone(), track.requested_by.clone(), queued.to_string()]],
+    );
+    format!("<h2>🎵 {heading}</h2><aside><b>{title}</b></aside>{details}")
 }
 
 fn playing_now_text(
@@ -485,7 +524,7 @@ pub async fn handle_bot_and_tools_command(
             let kb = inline::setting_markup(&state.i18n, &lang);
             let _ = state
                 .tg_rich
-                .send_message(chat_id, &text, Some(&kb), Some(msg.id.0), true)
+                .send_card(chat_id, &rich_section(&text), &text, Some(&kb), Some(msg.id.0))
                 .await;
             Ok(true)
         }
@@ -495,7 +534,7 @@ pub async fn handle_bot_and_tools_command(
             let kb = inline::languages_keyboard(&state.i18n, &lang);
             let _ = state
                 .tg_rich
-                .send_message(chat_id, &text, Some(&kb), Some(msg.id.0), true)
+                .send_card(chat_id, &rich_section(&text), &text, Some(&kb), Some(msg.id.0))
                 .await;
             Ok(true)
         }
@@ -511,24 +550,9 @@ pub async fn handle_bot_and_tools_command(
                     &[&state.bot_mention()]
                 ))
             );
-            let msg_id = match state
-                .tg_rich
-                .send_photo_cached(
-                    chat_id,
-                    &state.config.ping_img_url,
-                    &checking,
-                    None,
-                    Some(msg.id.0),
-                )
-                .await
-            {
-                Ok(id) => Some(id),
-                Err(_) => state
-                    .tg_rich
-                    .send_message(chat_id, &checking, None, Some(msg.id.0), true)
-                    .await
-                    .ok(),
-            };
+            // Measure a single Telegram round trip, not remote image loading.
+            let msg_id = state.tg_rich
+                .send_message(chat_id, &checking, None, Some(msg.id.0), true).await.ok();
 
             let latency_ms = t0.elapsed().as_millis();
             let sys = collect_snapshot(state.started_at);
@@ -548,15 +572,14 @@ pub async fn handle_bot_and_tools_command(
                     &format!("{:.1}", sys.cpu_percent),
                     &pe("FOLDER"),
                     &format!("{:.1}", sys.disk_percent),
-                    &pe("TIMER"),
                 ],
             );
             let kb = inline::support_group_markup(&state.i18n, &lang, &state.config);
+            let html = rich_section(&final_caption);
             if let Some(mid) = msg_id {
-                let _ = state
-                    .tg_rich
-                    .edit_message(chat_id, mid, &final_caption, Some(&kb), None)
-                    .await;
+                let _ = state.tg_rich.edit_card(chat_id, mid, &html, &final_caption, Some(&kb)).await;
+            } else {
+                let _ = state.tg_rich.send_card(chat_id, &html, &final_caption, Some(&kb), Some(msg.id.0)).await;
             }
             Ok(true)
         }
@@ -596,10 +619,10 @@ pub async fn handle_bot_and_tools_command(
             let cur = &tracks[0];
             let cplay = if channel { "c" } else { "g" };
             let text = playing_now_text(state, &lang, cur, tracks.len().saturating_sub(1));
-            let kb = inline::queue_markup(&state.i18n, &lang, &cur.id, cplay);
+            let kb = inline::queue_markup(&state.i18n, &lang, cplay);
             let _ = state
                 .tg_rich
-                .send_message(chat_id, &text, Some(&kb), Some(msg.id.0), true)
+                .send_card(chat_id, &playing_now_html(state, &lang, cur, tracks.len() - 1), &text, Some(&kb), Some(msg.id.0))
                 .await;
             Ok(true)
         }
@@ -802,7 +825,7 @@ pub async fn handle_bot_and_tools_command(
             }
             let _ = state
                 .tg_rich
-                .send_message(chat_id, &text, None, Some(msg.id.0), true)
+                .send_card(chat_id, &rich_section(&text), &text, None, Some(msg.id.0))
                 .await;
             Ok(true)
         }
@@ -823,7 +846,7 @@ pub async fn handle_bot_and_tools_command(
             if kb.len() == 1 {
                 text.push_str(&t(state, &lang, "privacy_no_links"));
             }
-            let _ = state.tg_rich.send_message(chat_id, &text, Some(&kb), Some(msg.id.0), true).await;
+            let _ = state.tg_rich.send_card(chat_id, &rich_section(&text), &text, Some(&kb), Some(msg.id.0)).await;
             Ok(true)
         }
 
@@ -834,6 +857,7 @@ pub async fn handle_bot_and_tools_command(
                 let _ = state.tg_rich.send_message(chat_id, &t(state, &lang, "reload_admin_only"), None, Some(msg.id.0), true).await;
                 return Ok(true);
             }
+            crate::core::bot::clear_admin_cache(chat_id);
             state.db.load_caches().await;
             let text = tf(
                 state,
@@ -866,7 +890,18 @@ pub async fn handle_bot_and_tools_command(
                 }
                 lines.join("\n")
             };
-            let _ = state.tg_rich.send_message(chat_id, &text, None, Some(msg.id.0), true).await;
+            let html = if top.is_empty() {
+                rich_section(&text)
+            } else {
+                let table = rich_table(
+                    ["#", &t(state, &lang, "panel_title_label"), "▶"],
+                    top.iter().enumerate().map(|(i, (title, count))| [
+                        (i + 1).to_string(), title.clone(), count.to_string()
+                    ]),
+                );
+                format!("<h2>{}</h2>{table}", text.lines().next().unwrap_or_default())
+            };
+            let _ = state.tg_rich.send_card(chat_id, &html, &text, None, Some(msg.id.0)).await;
             Ok(true)
         }
 
@@ -1239,7 +1274,7 @@ pub async fn handle_tools_callback(
         let kb = paginate_help_keyboard(state, &lang, 0, false);
         let _ = state
             .tg_rich
-            .edit_message(chat_id, msg_id, &caption, Some(&kb), None)
+            .edit_card(chat_id, msg_id, &rich_section(&caption), &caption, Some(&kb))
             .await;
         let _ = state.tg_rich.answer_callback(&q.id.0, None, false).await;
         return Ok(true);
@@ -1253,14 +1288,14 @@ pub async fn handle_tools_callback(
             let kb = inline::private_panel(&state.i18n, &lang, &state.config, &state.bot_username());
             let _ = state
                 .tg_rich
-                .edit_message(chat_id, msg_id, &caption, Some(&kb), None)
+                .edit_card(chat_id, msg_id, &rich_section(&caption), &caption, Some(&kb))
                 .await;
         } else {
             let text = settings_caption(state, &lang, &chat_title, chat_id);
             let kb = inline::setting_markup(&state.i18n, &lang);
             let _ = state
                 .tg_rich
-                .edit_message(chat_id, msg_id, &text, Some(&kb), None)
+                .edit_card(chat_id, msg_id, &rich_section(&text), &text, Some(&kb))
                 .await;
         }
         let _ = state.tg_rich.answer_callback(&q.id.0, None, false).await;
@@ -1272,7 +1307,7 @@ pub async fn handle_tools_callback(
         let kb = inline::setting_markup(&state.i18n, &lang);
         let _ = state
             .tg_rich
-            .edit_message(chat_id, msg_id, &text, Some(&kb), None)
+            .edit_card(chat_id, msg_id, &rich_section(&text), &text, Some(&kb))
             .await;
         let _ = state.tg_rich.answer_callback(&q.id.0, None, false).await;
         return Ok(true);
@@ -1288,7 +1323,7 @@ pub async fn handle_tools_callback(
         let kb = paginate_help_keyboard(state, &lang, page, close);
         let _ = state
             .tg_rich
-            .edit_message(chat_id, msg_id, &caption, Some(&kb), None)
+            .edit_card(chat_id, msg_id, &rich_section(&caption), &caption, Some(&kb))
             .await;
         let _ = state.tg_rich.answer_callback(&q.id.0, None, false).await;
         return Ok(true);
@@ -1308,7 +1343,7 @@ pub async fn handle_tools_callback(
         )]];
         let _ = state
             .tg_rich
-            .edit_message(chat_id, msg_id, &text, Some(&kb), None)
+            .edit_card(chat_id, msg_id, &rich_section(&text), &text, Some(&kb))
             .await;
         let _ = state.tg_rich.answer_callback(&q.id.0, None, false).await;
         return Ok(true);
@@ -1332,7 +1367,7 @@ pub async fn handle_tools_callback(
         )]];
         let _ = state
             .tg_rich
-            .edit_message(chat_id, msg_id, &text, Some(&kb), None)
+            .edit_card(chat_id, msg_id, &rich_section(&text), &text, Some(&kb))
             .await;
         let _ = state.tg_rich.answer_callback(&q.id.0, None, false).await;
         return Ok(true);
@@ -1344,7 +1379,7 @@ pub async fn handle_tools_callback(
         let kb = inline::languages_keyboard(&state.i18n, &lang);
         let _ = state
             .tg_rich
-            .edit_message(chat_id, msg_id, &text, Some(&kb), None)
+            .edit_card(chat_id, msg_id, &rich_section(&text), &text, Some(&kb))
             .await;
         let _ = state.tg_rich.answer_callback(&q.id.0, None, false).await;
         return Ok(true);
@@ -1403,7 +1438,7 @@ pub async fn handle_tools_callback(
         let text = rich_md(&state.i18n.get(&new_lang, "lang_1"));
         if let Err(e) = state
             .tg_rich
-            .edit_message(chat_id, msg_id, &text, Some(&kb), None)
+            .edit_card(chat_id, msg_id, &rich_section(&text), &text, Some(&kb))
             .await
         {
             // Caption/text edit can fail (e.g. photo panel); send a fresh
@@ -1432,7 +1467,7 @@ pub async fn handle_tools_callback(
         }
         let text = lyrics_status_text(state, &lang, chat_id);
         let kb = lyrics_status_keyboard(state, &lang, chat_id);
-        let _ = state.tg_rich.edit_message(chat_id, msg_id, &text, Some(&kb), None).await;
+        let _ = state.tg_rich.edit_card(chat_id, msg_id, &rich_section(&text), &text, Some(&kb)).await;
         let _ = state.tg_rich.answer_callback(&q.id.0, Some(&t(state, &lang, "saved_ok")), false).await;
         return Ok(true);
     }
@@ -1648,7 +1683,7 @@ pub async fn handle_tools_callback(
             let kb = inline::stats_buttons(&state.i18n, &lang, is_sudo);
             let _ = state
                 .tg_rich
-                .edit_message(chat_id, msg_id, &caption, Some(&kb), None)
+                .edit_card(chat_id, msg_id, &rich_section(&caption), &caption, Some(&kb))
                 .await;
             let _ = state.tg_rich.answer_callback(&q.id.0, None, false).await;
             return Ok(true);
@@ -1681,7 +1716,7 @@ pub async fn handle_tools_callback(
                 ],
             );
             let kb = inline::get_stats_markup(&state.i18n, &lang);
-            let _ = state.tg_rich.edit_message(chat_id, msg_id, &text, Some(&kb), None).await;
+            let _ = state.tg_rich.edit_card(chat_id, msg_id, &rich_section(&text), &text, Some(&kb)).await;
             let _ = state.tg_rich.answer_callback(&q.id.0, None, false).await;
             return Ok(true);
         }
@@ -1726,7 +1761,7 @@ pub async fn handle_tools_callback(
             let kb = inline::back_stats_buttons(&state.i18n, &lang);
             let _ = state
                 .tg_rich
-                .edit_message(chat_id, msg_id, &text, Some(&kb), None)
+                .edit_card(chat_id, msg_id, &rich_section(&text), &text, Some(&kb))
                 .await;
             let _ = state.tg_rich.answer_callback(&q.id.0, None, false).await;
             return Ok(true);
@@ -1803,7 +1838,7 @@ pub async fn handle_tools_callback(
             &[&pe("CHART_STATS"), &escape_html(kind), &body],
         );
         let kb = inline::back_stats_buttons(&state.i18n, &lang);
-        let _ = state.tg_rich.edit_message(chat_id, msg_id, &text, Some(&kb), None).await;
+        let _ = state.tg_rich.edit_card(chat_id, msg_id, &rich_section(&text), &text, Some(&kb)).await;
         let _ = state.tg_rich.answer_callback(&q.id.0, None, false).await;
         return Ok(true);
     }
@@ -1838,7 +1873,7 @@ pub async fn handle_tools_callback(
         } else {
             chat_id
         };
-        if !state.can_control_playback(bot, chat_id, uid).await {
+        if !state.can_control_playback(bot, target_chat, uid).await {
             let _ = state
                 .tg_rich
                 .answer_callback(&q.id.0, Some(&t(state, &lang, "admin_only")), true)
@@ -1882,10 +1917,10 @@ pub async fn handle_tools_callback(
         } else if let Some(cur) = state.queue.current(target_chat) {
             let tracks = state.queue.list(target_chat);
             let text = playing_now_text(state, &lang, &cur, tracks.len().saturating_sub(1));
-            let kb = inline::queue_markup(&state.i18n, &lang, &cur.id, cplay);
+            let kb = inline::queue_markup(&state.i18n, &lang, cplay);
             let _ = state
                 .tg_rich
-                .edit_message(chat_id, msg_id, &text, Some(&kb), None)
+                .edit_card(chat_id, msg_id, &playing_now_html(state, &lang, &cur, tracks.len().saturating_sub(1)), &text, Some(&kb))
                 .await;
         }
         let _ = state.tg_rich.answer_callback(&q.id.0, None, false).await;

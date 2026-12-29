@@ -542,6 +542,15 @@ impl Database {
     }
 
     pub async fn set_lock(&self, chat_id: i64, lock_type: &str, locked: bool) -> Result<()> {
+        if let Some(col) = self.collection(collections::MGMT_LOCKS) {
+            let opts = UpdateOptions::builder().upsert(true).build();
+            col.update_one(
+                doc! { "chat_id": chat_id },
+                doc! { "$set": { (lock_type): locked } },
+            )
+            .with_options(opts)
+            .await?;
+        }
         let mut entry = self.locks_cache.entry(chat_id).or_default();
         if locked {
             entry.insert(lock_type.to_string());
@@ -549,15 +558,6 @@ impl Database {
             entry.remove(lock_type);
         }
         drop(entry);
-        if let Some(col) = self.collection(collections::MGMT_LOCKS) {
-            let opts = UpdateOptions::builder().upsert(true).build();
-            col.update_one(
-                doc! { "chat_id": chat_id },
-                doc! { "$set": { lock_type: locked } },
-            )
-            .with_options(opts)
-            .await?;
-        }
         Ok(())
     }
 

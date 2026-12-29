@@ -11,7 +11,7 @@ use crate::core::database::Database;
 use crate::core::music::{QueueManager, QueuedTrack, StreamKind};
 use crate::utils::i18n::I18n;
 use crate::utils::premium_emoji::escape_html;
-use crate::utils::rich_msg::{format_lang, pbtn, pbtn_icon, BtnStyle, RichKeyboard, TgRichClient};
+use crate::utils::rich_msg::{rich_rejected, format_lang, pbtn, pbtn_icon, BtnStyle, RichKeyboard, TgRichClient};
 use dashmap::DashMap;
 use std::sync::Arc;
 use tokio::time::{interval, Duration};
@@ -601,11 +601,11 @@ impl PanelManager {
             &texts,
         );
         let html = rich_panel_html(track, &texts, &rows);
-        let (message_id, is_rich) = match tg.send_rich_panel(chat_id, &html).await {
+        let (message_id, is_rich) = match tg.send_rich_message(chat_id, &html, None, None).await {
             Ok(id) => (id, true),
             Err(e) => {
                 let reason = e.to_string();
-                if !reason.contains("Bad Request") && !reason.contains("Not Found") {
+                if !rich_rejected(&e) {
                     return Err(e);
                 }
                 tracing::warn!("Using plain player in {chat_id}: {reason}");
@@ -666,7 +666,7 @@ impl PanelManager {
         );
         if panel.is_rich {
             let html = rich_panel_html(track, &texts, &rows);
-            tg.edit_rich_panel(chat_id, panel.message_id, &html).await
+            tg.edit_rich_panel(chat_id, panel.message_id, &html, None).await
         } else {
             let body = now_playing_body(track, &tracks, autoplay, &texts);
             tg.edit_message(chat_id, panel.message_id, &body, Some(&rows), Some(false))

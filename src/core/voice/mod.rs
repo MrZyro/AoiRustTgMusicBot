@@ -13,7 +13,7 @@ use crate::core::music::{QueueManager, QueuedTrack, StreamKind};
 use crate::core::userbot::AssistantManager;
 use crate::platforms::Platforms;
 use crate::utils::i18n::I18n;
-use crate::utils::premium_emoji::{format_now_playing_card_labels, pe, to_small_caps};
+use crate::utils::premium_emoji::{pe, to_small_caps};
 use crate::utils::rich_msg::{format_lang, TgRichClient};
 use crate::utils::rich_panels::PanelManager;
 use anyhow::{anyhow, Result};
@@ -25,8 +25,10 @@ use std::sync::{Arc, OnceLock};
 #[allow(unused_imports)]
 use std::time::{Duration, Instant};
 use teloxide::prelude::*;
-use teloxide::types::{LinkPreviewOptions, ParseMode};
+use teloxide::types::ParseMode;
 use tokio::process::Command;
+use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +39,12 @@ pub enum CallStatus {
     Reconnecting,
 }
 
+enum Control {
+    Pause,
+    Resume,
+    Mute(bool),
+}
+
 #[derive(Debug, Clone)]
 pub struct ActiveCall {
     pub chat_id: i64,
@@ -45,7 +53,11 @@ pub struct ActiveCall {
     pub muted: bool,
     pub is_video: bool,
     pub current_track: QueuedTrack,
+    // Shared by all tracks in one join, never reused after a stop.
+    session: Arc<CancellationToken>,
 }
+
+type AutoplaySetting = Arc<dyn Fn(i64) -> bool + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct VoiceEngine {
@@ -57,7 +69,7 @@ pub struct VoiceEngine {
     bot: Arc<OnceLock<Bot>>,
     player: Arc<OnceLock<(PanelManager, TgRichClient)>>,
     platforms: Arc<OnceLock<Platforms>>,
-    autoplay_fn: Arc<OnceLock<Arc<dyn Fn(i64) -> bool + Send + Sync>>>,
+    autoplay_fn: Arc<OnceLock<AutoplaySetting>>,
     /// Wired from main (`attach_i18n`) so stream-ended notices follow
     /// each chat's language; unset = built-in English defaults.
     i18n: Arc<OnceLock<Arc<I18n>>>,
@@ -68,9 +80,71 @@ pub struct VoiceEngine {
     autoend_fn: Arc<OnceLock<Arc<dyn Fn() -> bool + Send + Sync>>>,
     autoend_flag: Arc<AtomicBool>,
     autoending: Arc<DashMap<i64, ()>>,
-    advancing: Arc<DashMap<i64, ()>>,
+    transitions: Arc<DashMap<i64, std::sync::Weak<Mutex<()>>>>,
+    sessions: Arc<DashMap<i64, std::sync::Weak<CancellationToken>>>,
     #[cfg(feature = "voice-native")]
     tgcalls_by_assistant: Arc<DashMap<usize, Arc<tgcalls::Calls>>>,
+}
+
+#[cfg(feature = "voice-native")]
+fn voice_unavailable(error: &anyhow::Error) -> bool {
+    if matches!(
+        error.downcast_ref::<tgcalls::TgCallsError>(),
+        Some(
+            tgcalls::TgCallsError::NotJoined
+                | tgcalls::TgCallsError::WorkerGone
+                | tgcalls::TgCallsError::NoActiveGroupCall
+        )
+    ) {
+        return true;
+    }
+    let message = error.to_string();
+    [
+        "GROUPCALL_FORBIDDEN",
+        "GROUPCALL_INVALID",
+        "GROUPCALL_JOIN_MISSING",
+        "GROUPCALL_DISCARDED",
+    ]
+    .iter()
+    .any(|code| message.contains(code))
+}
+
+#[cfg(feature = "voice-native")]
+enum Presence {
+    Joined(usize),
+    Missing,
+    Gone,
+    Unknown,
+}
+
+#[cfg(feature = "voice-native")]
+async fn presence(calls: &tgcalls::Calls, chat_id: i64) -> Presence {
+    match tokio::time::timeout(Duration::from_secs(5), calls.get_participants(chat_id)).await {
+        Ok(Ok(users)) if !users.is_empty() => {
+            if users.iter().any(|p| p.is_self && !p.left) {
+                Presence::Joined(users.iter().filter(|p| !p.left).count())
+            } else {
+                Presence::Missing
+            }
+        }
+        Ok(Err(e)) => {
+            if voice_unavailable(&e.into()) {
+                Presence::Gone
+            } else {
+                Presence::Unknown
+            }
+        }
+        _ => Presence::Unknown,
+    }
+}
+
+#[cfg(feature = "voice-native")]
+fn source(url: &str, video: bool) -> tgcalls::Source {
+    if video {
+        tgcalls::Source::from(url).video(tgcalls::VideoQuality::HD_720)
+    } else {
+        tgcalls::Source::from(url).audio_only()
+    }
 }
 
 impl VoiceEngine {
@@ -97,6 +171,29 @@ impl VoiceEngine {
         let _ = self.autoplay_fn.set(autoplay_fn);
     }
 
+    /// Serialize queue head changes and native teardown per chat. No DashMap
+    /// guard is held across an await. Unrelated chats keep playing independently.
+    pub(crate) async fn transition(&self, chat_id: i64) -> OwnedMutexGuard<()> {
+        if self.transitions.len() > 1024 {
+            self.transitions.retain(|_, lock| lock.strong_count() > 0);
+        }
+        let lock = {
+            let mut slot = self.transitions.entry(chat_id).or_default();
+            slot.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(Mutex::new(()));
+                *slot = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        lock.lock_owned().await
+    }
+
+    fn current_session(&self, chat_id: i64, session: &Arc<CancellationToken>) -> bool {
+        self.active_calls
+            .get(&chat_id)
+            .is_some_and(|c| Arc::ptr_eq(&c.session, session))
+    }
+
     /// Is a stream actually live in this chat right now?
     pub fn active_count(&self) -> usize {
         self.active_calls.len()
@@ -106,9 +203,29 @@ impl VoiceEngine {
         self.active_calls.contains_key(&chat_id)
     }
 
+    /// Start tracking a request before the first lookup, so a VC end can
+    /// invalidate pending work even when no native stream has joined yet.
+    /// Failed lookups leave no strong references behind.
+    pub(crate) fn session_token(&self, chat_id: i64) -> Arc<CancellationToken> {
+        if self.sessions.len() > 1024 {
+            self.sessions.retain(|_, token| token.strong_count() > 0);
+        }
+        let mut slot = self.sessions.entry(chat_id).or_default();
+        slot.upgrade().unwrap_or_else(|| {
+            let session = Arc::new(CancellationToken::new());
+            *slot = Arc::downgrade(&session);
+            session
+        })
+    }
+
     fn cleanup_local_file(track: &QueuedTrack) {
         let path = Path::new(&track.stream_url);
-        if path.starts_with("downloads") && path.exists() {
+        if path.starts_with("downloads")
+            && !path
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+            && path.is_file()
+        {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -126,7 +243,7 @@ impl VoiceEngine {
                 clock.tick().await;
                 if let Some(queue) = queue.get() {
                     for call in calls.iter() {
-                        if call.status == CallStatus::Playing {
+                        if call.status == CallStatus::Playing && !call.session.is_cancelled() {
                             queue.tick_playing(call.chat_id, &call.current_track.id);
                         }
                     }
@@ -182,80 +299,71 @@ impl VoiceEngine {
         }
     }
 
-    /// VC participant count via tgcalls, `None` when unknown (no voice
-    /// build, assistant not connected, query failed/timed out, or an
-    /// empty list — the assistant itself should always be in it, so 0
-    /// means "not loaded yet", not "alone"). Callers must fail open on
-    /// `None`: never kill a stream on unknown listener state.
+    /// Only a confirmed participant list including our own account can
+    /// establish that we're alone. Empty pages and timeouts are inconclusive.
     pub async fn participant_count(&self, chat_id: i64) -> Option<usize> {
         #[cfg(feature = "voice-native")]
         {
-            let assistant_index = self.active_calls.get(&chat_id)?.assistant_index;
-            let calls = self.get_or_init_calls(assistant_index).ok()?;
-            let participants = tokio::time::timeout(
-                Duration::from_secs(5),
-                calls.get_participants(chat_id),
-            )
-            .await
-            .ok()?
-            .ok()?;
-            if participants.is_empty() {
-                None
-            } else {
-                Some(participants.len())
+            let call = self.get_call(chat_id)?;
+            let calls = self.get_or_init_calls(call.assistant_index).ok()?;
+            if let Presence::Joined(n) = presence(&calls, chat_id).await {
+                return Some(n);
             }
         }
-        #[cfg(not(feature = "voice-native"))]
-        {
-            let _ = chat_id;
-            None
-        }
+        let _ = chat_id;
+        None
     }
 
-    /// Autoend enforcement: if /autoend is ON and the assistant is the
-    /// only participant left in the VC, clear the queue and leave —
-    /// even if more tracks are queued. Returns true when it ended the
-    /// session. Called on track finish and on participant-left events.
     pub async fn maybe_autoend(&self, chat_id: i64) -> bool {
-        if !self.is_autoend() || !self.active_calls.contains_key(&chat_id) {
+        let Some(call) = self.get_call(chat_id) else {
+            return false;
+        };
+        if !self.is_autoend() || self.autoending.insert(chat_id, ()).is_some() {
             return false;
         }
-        // Dedupe: track-finish + participant-left can race here.
-        if self.autoending.insert(chat_id, ()).is_some() {
-            return false;
-        }
-        let alone = matches!(self.participant_count(chat_id).await, Some(1));
-        if !alone {
-            self.autoending.remove(&chat_id);
-            return false;
-        }
-        info!("Autoend: assistant alone in VC {chat_id}, leaving");
-        if let Some(q) = self.queue.get() {
-            q.clear(chat_id);
-        }
-        let _ = self.stop_stream(chat_id).await;
-        if let Some(bot) = self.bot.get() {
-            let title = self
-                .tr(chat_id, "stream_ended_title", &to_small_caps("STREAM ENDED"))
-                .await;
-            let text = self
-                .trf(
-                    chat_id,
-                    "autoend_left",
-                    "{0} <b>{1}</b>\n<blockquote>◈ Auto-end: no listeners left in the voice chat, so I left.</blockquote>",
-                    &[&pe("STOP"), &title],
-                )
-                .await;
-            let _ = bot
-                .send_message(ChatId(chat_id), text)
-                .parse_mode(ParseMode::Html)
-                .await;
-        }
+        let alone = self.participant_count(chat_id).await == Some(1);
         self.autoending.remove(&chat_id);
-        true
+        if alone && self.is_autoend() && self.end_session(&call).await {
+            self.ended_notice(chat_id, true).await;
+            return true;
+        }
+        false
     }
 
-    async fn resolve_playable_source(&self, chat_id: i64, track: &mut QueuedTrack) -> Result<String> {
+    async fn ended_notice(&self, chat_id: i64, alone: bool) {
+        let Some(bot) = self.bot.get() else { return };
+        let title = self
+            .tr(
+                chat_id,
+                "stream_ended_title",
+                &to_small_caps("STREAM ENDED"),
+            )
+            .await;
+        let (key, fallback) = if alone {
+            (
+                "autoend_left",
+                "{0} <b>{1}</b>\n<blockquote>No listeners left in the voice chat.</blockquote>",
+            )
+        } else {
+            (
+                "queue_finished_left",
+                "{0} <b>{1}</b>\n<blockquote>Queue finished. Left the voice chat.</blockquote>",
+            )
+        };
+        let text = self
+            .trf(chat_id, key, fallback, &[&pe("STOP"), &title])
+            .await;
+        let _ = bot
+            .send_message(ChatId(chat_id), text)
+            .parse_mode(ParseMode::Html)
+            .await;
+    }
+
+    async fn resolve_playable_source(
+        &self,
+        chat_id: i64,
+        track: &mut QueuedTrack,
+    ) -> Result<String> {
         let raw = track.stream_url.trim().to_string();
         if raw.is_empty() {
             return Err(anyhow!("Empty stream URL for track `{}`", track.title));
@@ -274,7 +382,7 @@ impl VoiceEngine {
         if raw.starts_with("http://") || raw.starts_with("https://") {
             if let Some(api) = self.media_api.get() {
                 let is_video = matches!(track.kind, StreamKind::Video | StreamKind::TelegramVideo);
-                let stem = format!("{chat_id}_{}", track.id);
+                let stem = format!("{chat_id}_{is_video}_{}", track.id);
                 let local_path = api
                     .download_stream_to(&raw, Path::new("downloads"), &stem, is_video)
                     .await
@@ -289,27 +397,20 @@ impl VoiceEngine {
 
     #[cfg(feature = "voice-native")]
     fn get_or_init_calls(&self, assistant_index: usize) -> Result<Arc<tgcalls::Calls>> {
-        if let Some(existing) = self.tgcalls_by_assistant.get(&assistant_index) {
-            return Ok(existing.value().clone());
+        use dashmap::mapref::entry::Entry;
+        match self.tgcalls_by_assistant.entry(assistant_index) {
+            Entry::Occupied(slot) => Ok(slot.get().clone()),
+            Entry::Vacant(slot) => {
+                let calls = self
+                    .assistants
+                    .get()
+                    .and_then(|mgr| mgr.calls.get(&assistant_index).map(|c| c.clone()))
+                    .ok_or_else(|| anyhow!("Assistant #{assistant_index} is not connected"))?;
+                self.spawn_event_listener(assistant_index, &calls);
+                slot.insert(calls.clone());
+                Ok(calls)
+            }
         }
-        let mgr = self
-            .assistants
-            .get()
-            .ok_or_else(|| anyhow!("AssistantManager not attached to VoiceEngine"))?;
-        let client = mgr.get_client(assistant_index).ok_or_else(|| {
-            anyhow!(
-                "Assistant #{assistant_index} is not connected to Telegram MTProto (check STRING_SESSIONS / API_ID / API_HASH)"
-            )
-        })?;
-        let calls = Arc::new(
-            tgcalls::Calls::builder(client)
-                .ffmpeg("ffmpeg")
-                .ffprobe("ffprobe")
-                .build(),
-        );
-        self.tgcalls_by_assistant.insert(assistant_index, calls.clone());
-        self.spawn_event_listener(assistant_index, &calls);
-        Ok(calls)
     }
 
     #[cfg(feature = "voice-native")]
@@ -318,233 +419,181 @@ impl VoiceEngine {
         let engine = self.clone();
         tokio::spawn(async move {
             while let Some((chat, event)) = events.next().await {
-                let chat_id = chat.get();
-                match event {
-                    tgcalls::Event::Group(tgcalls::GroupEvent::StreamEnded(stream_type, _device)) => {
-                        // Video calls emit Audio AND Video end events; only
-                        // the primary stream should advance the queue, else
-                        // every video track skips the next song too.
-                        let is_video = engine
-                            .active_calls
-                            .get(&chat_id)
-                            .map(|c| c.is_video)
-                            .unwrap_or(false);
-                        let primary = if is_video {
-                            tgcalls::StreamType::Video
-                        } else {
-                            tgcalls::StreamType::Audio
-                        };
-                        if stream_type != primary {
-                            continue;
-                        }
-                        if let Some(ts) = engine.last_started.get(&chat_id) {
-                            if ts.elapsed() < Duration::from_secs(2) {
-                                continue;
-                            }
-                        }
-                        if !engine.active_calls.contains_key(&chat_id) {
-                            continue;
-                        }
-                        info!("StreamEnded in chat {chat_id} (assistant #{assistant_index})");
-                        engine.handle_track_finished(chat_id).await;
-                    }
-                    tgcalls::Event::Group(tgcalls::GroupEvent::ParticipantUpdate {
-                        action: tgcalls::ParticipantAction::Left,
-                        is_self: false,
-                        ..
-                    }) => {
-                        // Autoend: last listener may have just left.
-                        // Spawned so a slow participant query never blocks
-                        // this assistant's other voice events.
-                        let engine = engine.clone();
-                        tokio::spawn(async move {
-                            engine.maybe_autoend(chat_id).await;
-                        });
-                    }
-                    tgcalls::Event::Group(
-                        tgcalls::GroupEvent::Left | tgcalls::GroupEvent::Ended,
-                    ) => {
-                        info!("Voice chat {chat_id} left/ended (assistant #{assistant_index})");
-                        engine.active_calls.remove(&chat_id);
-                        if let Some(q) = engine.queue.get() {
-                            q.clear(chat_id);
-                        }
-                    }
-                    _ => {}
+                if let tgcalls::Event::Group(group) = event {
+                    engine.on_group_event(assistant_index, chat.get(), group);
                 }
             }
         });
     }
 
-    async fn handle_track_finished(&self, chat_id: i64) {
-        // Dedupe: duplicate StreamEnded events must not double-advance.
-        if self.advancing.insert(chat_id, ()).is_some() {
+    #[cfg(feature = "voice-native")]
+    fn on_group_event(&self, assistant_index: usize, chat_id: i64, event: tgcalls::GroupEvent) {
+        use tgcalls::{GroupEvent, ParticipantAction, StreamType};
+        let Some(call) = self.get_call(chat_id) else {
+            return;
+        };
+        if call.assistant_index != assistant_index {
             return;
         }
-        let finished = self
-            .active_calls
-            .get(&chat_id)
-            .map(|c| c.current_track.clone());
-        // Autoend: queue may still have tracks, but if nobody is
-        // listening anymore the assistant leaves instead of advancing.
-        // (Queue-empty already leaves below regardless of autoend.)
-        if self.maybe_autoend(chat_id).await {
-            if let Some(prev) = &finished {
-                Self::cleanup_local_file(prev);
+        let engine = self.clone();
+        match event {
+            GroupEvent::Ended
+            | GroupEvent::Left
+            | GroupEvent::ParticipantUpdate {
+                action: ParticipantAction::Left,
+                is_self: true,
+                ..
+            } => {
+                // Cancel before waiting for an in-flight download/skip.
+                call.session.cancel();
+                tokio::spawn(async move {
+                    engine.end_session(&call).await;
+                });
             }
-            self.advancing.remove(&chat_id);
-            return;
-        }
-        let mut next = self.queue.get().and_then(|q| q.advance(chat_id));
-
-        // Autoplay: queue a similar track when the queue runs dry.
-        if next.is_none() {
-            let autoplay_on = self
-                .autoplay_fn
-                .get()
-                .map(|f| f(chat_id))
-                .unwrap_or(false);
-            if autoplay_on {
-                if let (Some(prev), Some(platforms), Some(queue)) =
-                    (finished.clone(), self.platforms.get(), self.queue.get())
+            GroupEvent::StreamEnded(kind, _) => {
+                let primary = if call.is_video {
+                    StreamType::Video
+                } else {
+                    StreamType::Audio
+                };
+                let started = engine.last_started.get(&chat_id).map(|t| *t);
+                if kind != primary || started.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
                 {
-                    // Related-song pick that excludes the finished track
-                    // and recent history — never replays the same song.
-                    next = platforms.autoplay_next(queue, chat_id, &prev).await;
-                }
-            }
-        }
-
-        // Try next tracks until one actually streams; one broken track
-        // must not kill the whole queue/session.
-        let mut attempts = 0;
-        while let Some(next_track) = next.take() {
-            attempts += 1;
-            if attempts > 10 {
-                break;
-            }
-            match self.change_stream(chat_id, next_track.clone()).await {
-                Ok(()) => {
-                    if let Some(prev) = &finished {
-                        if prev.stream_url != next_track.stream_url {
-                            Self::cleanup_local_file(prev);
-                        }
-                    }
-                    if let (Some((panels, tg)), Some(queue)) = (self.player.get(), self.queue.get()) {
-                        let autoplay = self.autoplay_fn.get().is_some_and(|f| f(chat_id));
-                        if panels.spawn_now_playing(tg, queue, chat_id, &next_track, autoplay).await.is_ok() {
-                            self.advancing.remove(&chat_id);
-                            return;
-                        }
-                    }
-                    // Fall back to text if the rich panel could not be sent.
-                    if let Some(bot) = self.bot.get() {
-                        let stream_type = match next_track.kind {
-                            StreamKind::Video | StreamKind::TelegramVideo => {
-                                self.tr(chat_id, "stream_type_video", "Video").await
-                            }
-                            StreamKind::LiveRadio => {
-                                self.tr(chat_id, "stream_type_radio", "Radio").await
-                            }
-                            _ => self.tr(chat_id, "stream_type_audio", "Audio").await,
-                        };
-                        let hdr = self
-                            .tr(chat_id, "panel_started_streaming", "sᴛᴀʀᴛᴇᴅ sᴛʀᴇᴀᴍɪɴɢ")
-                            .await;
-                        let t_lbl = self.tr(chat_id, "panel_title_label", "ᴛɪᴛʟᴇ :").await;
-                        let d_lbl = self
-                            .tr(chat_id, "panel_duration_label", "ᴅᴜʀᴀᴛɪᴏɴ :")
-                            .await;
-                        let r_lbl = self
-                            .tr(chat_id, "panel_requested_by_label", "ʀᴇǫᴜᴇsᴛᴇᴅ ʙʏ :")
-                            .await;
-                        let card = format_now_playing_card_labels(
-                            &next_track.title,
-                            &next_track.duration_label,
-                            &next_track.requested_by,
-                            &stream_type,
-                            next_track.source_url.as_deref(),
-                            &[&hdr, &t_lbl, &d_lbl, &r_lbl],
-                        );
-                        let _ = bot
-                            .send_message(ChatId(chat_id), card)
-                            .parse_mode(ParseMode::Html)
-                            .link_preview_options(LinkPreviewOptions {
-                                is_disabled: true,
-                                url: None,
-                                prefer_small_media: false,
-                                prefer_large_media: false,
-                                show_above_text: false,
-                            })
-                            .reply_markup(crate::plugins::play::playback_controls_markup(chat_id))
-                            .await;
-                    }
-                    self.advancing.remove(&chat_id);
                     return;
                 }
-                Err(e) => {
-                    // Voice chat ended / assistant no longer in the call:
-                    // no other track can stream either, so stop instead
-                    // of burning the whole retry budget (and downloads)
-                    // on autoplay picks that will all fail the same way.
-                    let msg = e.to_string();
-                    if msg.contains("GROUPCALL_FORBIDDEN")
-                        || msg.contains("GROUPCALL_INVALID")
-                    {
-                        warn!(
-                            "Auto-advance stopped in chat {chat_id}: voice chat unavailable ({e})"
-                        );
-                        break;
+                // Never block this assistant's event receiver on network I/O.
+                tokio::spawn(async move {
+                    if !engine.maybe_autoend(chat_id).await {
+                        engine.advance(&call, None, started).await;
                     }
-                    warn!("Auto-advance track failed in chat {chat_id}: {e}; trying next");
-                    next = self.queue.get().and_then(|q| q.advance(chat_id));
-                    // Queue dry (the failed track was the autoplay pick):
-                    // fetch a fresh autoplay track instead of leaving —
-                    // one upstream download failure (e.g. media API
-                    // 502/403) must not kill the whole session. The
-                    // failed track is the seed, so it is excluded from
-                    // the next pick; the attempts cap bounds retries.
-                    if next.is_none() {
-                        let autoplay_on = self
-                            .autoplay_fn
-                            .get()
-                            .map(|f| f(chat_id))
-                            .unwrap_or(false);
-                        if autoplay_on {
-                            if let (Some(platforms), Some(queue)) =
-                                (self.platforms.get(), self.queue.get())
-                            {
-                                next = platforms
-                                    .autoplay_next(queue, chat_id, &next_track)
-                                    .await;
-                            }
+                });
+            }
+            GroupEvent::ParticipantUpdate {
+                action: ParticipantAction::Left,
+                ..
+            } => {
+                tokio::spawn(async move {
+                    engine.maybe_autoend(chat_id).await;
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// Cover missed updates (e.g. an assistant reconnect). An RPC timeout
+    /// must never be interpreted as an ended VC.
+    #[cfg(feature = "voice-native")]
+    fn watch_session(&self, call: ActiveCall, calls: Arc<tgcalls::Calls>) {
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let mut missing = false;
+            loop {
+                tokio::select! {
+                    _ = call.session.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                }
+                let connected = engine
+                    .assistants
+                    .get()
+                    .and_then(|m| m.get_instance(call.assistant_index))
+                    .is_some_and(|a| a.healthy.load(Ordering::Relaxed));
+                if connected {
+                    match presence(&calls, call.chat_id).await {
+                        Presence::Gone => {}
+                        Presence::Missing if missing => {}
+                        other => {
+                            missing = matches!(other, Presence::Missing);
+                            continue;
                         }
                     }
                 }
+                engine.end_session(&call).await;
+                return;
+            }
+        });
+    }
+
+    pub async fn skip(&self, chat_id: i64, count: usize) -> bool {
+        let Some(call) = self.get_call(chat_id) else {
+            return false;
+        };
+        let started = self.last_started.get(&chat_id).map(|t| *t);
+        self.advance(&call, Some(count), started).await
+    }
+
+    // A manual skip bypasses repeat. EOF and skip use the same cancellation,
+    // retry and teardown logic, and can never create another voice chat.
+    async fn advance(
+        &self,
+        call: &ActiveCall,
+        skip: Option<usize>,
+        started: Option<Instant>,
+    ) -> bool {
+        let chat_id = call.chat_id;
+        let _transition = self.transition(chat_id).await;
+        if call.session.is_cancelled() || !self.current_session(chat_id, &call.session) {
+            return false;
+        }
+        if self.last_started.get(&chat_id).map(|t| *t) != started {
+            return true; // A concurrent skip/seek already replaced this stream.
+        }
+        let Some(queue) = self.queue.get() else {
+            return false;
+        };
+        let mut next = match skip {
+            Some(count) => queue.skip_n(chat_id, count),
+            None => queue.advance(chat_id),
+        };
+        let mut seed = call.current_track.clone();
+        for _ in 0..10 {
+            if call.session.is_cancelled() {
+                return false;
+            }
+            let autoplay = self.autoplay_fn.get().is_some_and(|f| f(chat_id));
+            if next.is_none() && autoplay {
+                if let Some(platforms) = self.platforms.get() {
+                    next = tokio::select! {
+                        biased;
+                        _ = call.session.cancelled() => return false,
+                        track = platforms.autoplay_next(queue, chat_id, &seed) => track,
+                    };
+                }
+            }
+            let Some(track) = next.take() else { break };
+            match self.change_stream(chat_id, track.clone()).await {
+                Ok(()) => {
+                    if call.session.is_cancelled() {
+                        return false;
+                    }
+                    if let Some(db) = self.db.get() {
+                        db.record_play(chat_id, track.requested_by_id, &track.id, &track.title);
+                    }
+                    if let Some((panels, tg)) = self.player.get() {
+                        if let Err(e) = panels
+                            .spawn_now_playing(tg, queue, chat_id, &track, autoplay)
+                            .await
+                        {
+                            warn!("Could not send player in {chat_id}: {e}");
+                        }
+                    }
+                    return true;
+                }
+                Err(e) => {
+                    if call.session.is_cancelled() {
+                        return false;
+                    }
+                    warn!("Track failed in {chat_id}, trying next: {e}");
+                    // Broken tracks must not loop/re-enter the queue.
+                    next = queue.skip_n(chat_id, 1);
+                    seed = track;
+                }
             }
         }
-        if let Some(prev) = &finished {
-            Self::cleanup_local_file(prev);
+        self.teardown(chat_id).await;
+        if skip.is_none() {
+            self.ended_notice(chat_id, false).await;
         }
-        let _ = self.stop_stream(chat_id).await;
-        if let Some(bot) = self.bot.get() {
-            let title = self
-                .tr(chat_id, "stream_ended_title", &to_small_caps("STREAM ENDED"))
-                .await;
-            let text = self
-                .trf(
-                    chat_id,
-                    "queue_finished_left",
-                    "{0} <b>{1}</b>\n<blockquote>◈ Queue finished. Left the voice chat.</blockquote>",
-                    &[&pe("STOP"), &title],
-                )
-                .await;
-            let _ = bot
-                .send_message(ChatId(chat_id), text)
-                .parse_mode(ParseMode::Html)
-                .await;
-        }
-        self.advancing.remove(&chat_id);
+        false
     }
 
     /// Build FFmpeg arguments for streaming audio or video to Telegram group calls.
@@ -659,238 +708,285 @@ impl VoiceEngine {
         } else {
             assistant_index
         };
-        let is_video = matches!(track.kind, StreamKind::Video | StreamKind::TelegramVideo);
-        let stream_src = self.resolve_playable_source(chat_id, &mut track).await?;
-        info!(
-            "VoiceEngine joining chat {chat_id} via assistant #{assistant_index} (video={is_video}, src={stream_src}): {}",
-            track.title
-        );
-
-        self.last_started.insert(chat_id, Instant::now());
-
         #[cfg(feature = "voice-native")]
         {
             let calls = self.get_or_init_calls(assistant_index)?;
-            let source = if is_video {
-                tgcalls::Source::from(stream_src.as_str()).video(tgcalls::VideoQuality::HD_720)
-            } else {
-                tgcalls::Source::from(stream_src.as_str()).audio_only()
+            let is_video = matches!(track.kind, StreamKind::Video | StreamKind::TelegramVideo);
+            let session = self.session_token(chat_id);
+            let stream_src = tokio::select! {
+                biased;
+                _ = session.cancelled() => return Err(anyhow!("voice chat ended before join")),
+                src = self.resolve_playable_source(chat_id, &mut track) => src?,
             };
-            calls
-                .play(chat_id, source)
-                .await
-                .map_err(|e| {
-                    anyhow!(
-                        "assistant could not join/start the voice chat: {e}.                          Make sure a voice chat is started in the group and the assistant is a member"
-                    )
-                })?;
-            info!("TgCalls streaming live in chat {chat_id} via assistant #{assistant_index}");
-        }
-        #[cfg(not(feature = "voice-native"))]
-        {
-            // NEVER fake success: a no-voice build used to insert an
-            // "active call" and report Playing while nothing happened.
-            return Err(anyhow!(
-                "this binary was built WITHOUT voice support — rebuild with: cargo build --release --features voice-native"
-            ));
-        }
-
-        self.active_calls.insert(
-            chat_id,
-            ActiveCall {
+            info!("Joining chat {chat_id} via assistant #{assistant_index} (video={is_video})");
+            if let Err(e) = calls.play(chat_id, source(&stream_src, is_video)).await {
+                let _ = calls.leave(chat_id).await;
+                Self::cleanup_local_file(&track);
+                return Err(anyhow!("assistant could not start the voice chat: {e}"));
+            }
+            let call = ActiveCall {
                 chat_id,
                 assistant_index,
                 status: CallStatus::Playing,
                 muted: false,
                 is_video,
                 current_track: track,
-            },
-        );
-        Ok(())
+                session,
+            };
+            self.last_started.insert(chat_id, Instant::now());
+            self.active_calls.insert(chat_id, call.clone());
+            // A discard can arrive between the join RPC and publishing the session.
+            if !calls.is_joined(chat_id).await || call.session.is_cancelled() {
+                self.teardown(chat_id).await;
+                return Err(anyhow!("voice chat ended during join"));
+            }
+            self.watch_session(call, calls);
+            Ok(())
+        }
+        #[cfg(not(feature = "voice-native"))]
+        {
+            let _ = (assistant_index, &mut track);
+            Err(anyhow!(
+                "built without voice support (--features voice-native)"
+            ))
+        }
     }
 
-    pub async fn change_stream(&self, chat_id: i64, mut track: QueuedTrack) -> Result<()> {
-        if let Some(existing) = self.active_calls.get(&chat_id) {
-            let assistant_index = existing.assistant_index;
-            drop(existing);
-            let is_video = matches!(track.kind, StreamKind::Video | StreamKind::TelegramVideo);
-            let stream_src = self.resolve_playable_source(chat_id, &mut track).await?;
-            self.last_started.insert(chat_id, Instant::now());
-
-            #[cfg(feature = "voice-native")]
-            {
-                let calls = self.get_or_init_calls(assistant_index)?;
-                let source = if is_video {
-                    tgcalls::Source::from(stream_src.as_str()).video(tgcalls::VideoQuality::HD_720)
-                } else {
-                    tgcalls::Source::from(stream_src.as_str()).audio_only()
-                };
-                calls
-                    .play(chat_id, source)
-                    .await
-                    .map_err(|e| anyhow!("tgcalls switch failed: {e}"))?;
+    /// Replace only an existing stream. Calls::play and Calls::seek both
+    /// create a new group call if the original worker has left.
+    pub(crate) async fn change_stream(&self, chat_id: i64, mut track: QueuedTrack) -> Result<()> {
+        let call = self
+            .get_call(chat_id)
+            .ok_or_else(|| anyhow!("no active voice chat"))?;
+        let is_video = matches!(track.kind, StreamKind::Video | StreamKind::TelegramVideo);
+        let stream_src = tokio::select! {
+            biased;
+            _ = call.session.cancelled() => return Err(anyhow!("voice chat ended")),
+            src = self.resolve_playable_source(chat_id, &mut track) => src?,
+        };
+        #[cfg(feature = "voice-native")]
+        {
+            let calls = self.get_or_init_calls(call.assistant_index)?;
+            let media = source(&stream_src, is_video).build().await;
+            if call.session.is_cancelled() || !self.current_session(chat_id, &call.session) {
+                Self::cleanup_local_file(&track);
+                return Err(anyhow!("voice chat ended"));
             }
-            #[cfg(not(feature = "voice-native"))]
+            if let Err(e) = calls
+                .set_sources(chat_id, tgcalls::StreamMode::Capture, &media)
+                .await
             {
-                return Err(anyhow!(
-                    "built without voice support (--features voice-native)"
-                ));
+                if track.stream_url != call.current_track.stream_url {
+                    Self::cleanup_local_file(&track);
+                }
+                let error = anyhow::Error::new(e);
+                if voice_unavailable(&error) {
+                    self.teardown(chat_id).await;
+                }
+                return Err(error);
             }
-            let _ = (&assistant_index, &stream_src);
-
-            if let Some(mut call) = self.active_calls.get_mut(&chat_id) {
-                call.is_video = is_video;
-                call.current_track = track;
-                call.status = CallStatus::Playing;
+            if let Some(mut current) = self
+                .active_calls
+                .get_mut(&chat_id)
+                .filter(|c| Arc::ptr_eq(&c.session, &call.session))
+            {
+                current.is_video = is_video;
+                current.current_track = track;
+                current.status = CallStatus::Playing;
+                self.last_started.insert(chat_id, Instant::now());
+            }
+            if stream_src != call.current_track.stream_url
+                && !self.queue.get().is_some_and(|q| {
+                    q.list(chat_id)
+                        .iter()
+                        .any(|t| t.stream_url == call.current_track.stream_url)
+                })
+            {
+                Self::cleanup_local_file(&call.current_track);
             }
             Ok(())
-        } else {
-            let assistant_index = self
-                .assistants
-                .get()
-                .and_then(|m| m.assign_for_chat(chat_id))
-                .map(|a| a.index)
-                .unwrap_or(0);
-            self.join_call(chat_id, assistant_index, track).await
+        }
+        #[cfg(not(feature = "voice-native"))]
+        {
+            let _ = (stream_src, is_video);
+            Err(anyhow!(
+                "built without voice support (--features voice-native)"
+            ))
         }
     }
 
     pub async fn pause_stream(&self, chat_id: i64) -> Result<()> {
-        let assistant_index = self
-            .active_calls
-            .get(&chat_id)
-            .map(|c| c.assistant_index)
-            .ok_or_else(|| anyhow!("no active voice chat in {chat_id}"))?;
-        #[cfg(feature = "voice-native")]
-        {
-            let calls = self.get_or_init_calls(assistant_index)?;
-            calls
-                .pause(chat_id)
-                .await
-                .map_err(|e| anyhow!("pause failed: {e}"))?;
-        }
-        #[cfg(not(feature = "voice-native"))]
-        {
-            let _ = assistant_index;
-            return Err(anyhow!("built without voice support (--features voice-native)"));
-        }
-        if let Some(mut call) = self.active_calls.get_mut(&chat_id) {
-            call.status = CallStatus::Paused;
-        }
-        Ok(())
+        self.control(chat_id, Control::Pause).await
     }
 
     pub async fn resume_stream(&self, chat_id: i64) -> Result<()> {
-        let assistant_index = self
-            .active_calls
-            .get(&chat_id)
-            .map(|c| c.assistant_index)
-            .ok_or_else(|| anyhow!("no active voice chat in {chat_id}"))?;
-        #[cfg(feature = "voice-native")]
-        {
-            let calls = self.get_or_init_calls(assistant_index)?;
-            calls
-                .resume(chat_id)
-                .await
-                .map_err(|e| anyhow!("resume failed: {e}"))?;
-        }
-        #[cfg(not(feature = "voice-native"))]
-        {
-            let _ = assistant_index;
-            return Err(anyhow!("built without voice support (--features voice-native)"));
-        }
-        if let Some(mut call) = self.active_calls.get_mut(&chat_id) {
-            call.status = CallStatus::Playing;
-        }
-        Ok(())
+        self.control(chat_id, Control::Resume).await
     }
 
     pub async fn mute_stream(&self, chat_id: i64, muted: bool) -> Result<()> {
-        let assistant_index = self
-            .active_calls
-            .get(&chat_id)
-            .map(|c| c.assistant_index)
+        self.control(chat_id, Control::Mute(muted)).await
+    }
+
+    async fn control(&self, chat_id: i64, action: Control) -> Result<()> {
+        let _transition = self.transition(chat_id).await;
+        let call = self
+            .get_call(chat_id)
+            .filter(|c| !c.session.is_cancelled())
             .ok_or_else(|| anyhow!("no active voice chat in {chat_id}"))?;
         #[cfg(feature = "voice-native")]
         {
-            let calls = self.get_or_init_calls(assistant_index)?;
-            if muted {
-                calls.mute(chat_id).await.map_err(|e| anyhow!("mute failed: {e}"))?;
-            } else {
-                calls.unmute(chat_id).await.map_err(|e| anyhow!("unmute failed: {e}"))?;
+            let calls = self.get_or_init_calls(call.assistant_index)?;
+            let result = match action {
+                Control::Pause => calls.pause(chat_id).await,
+                Control::Resume => calls.resume(chat_id).await,
+                Control::Mute(true) => calls.mute(chat_id).await,
+                Control::Mute(false) => calls.unmute(chat_id).await,
+            };
+            if let Err(e) = result {
+                let error = anyhow::Error::new(e);
+                if voice_unavailable(&error) {
+                    self.teardown(chat_id).await;
+                }
+                return Err(error);
             }
+            if let Some(mut current) = self.active_calls.get_mut(&chat_id) {
+                match action {
+                    Control::Pause => current.status = CallStatus::Paused,
+                    Control::Resume => current.status = CallStatus::Playing,
+                    Control::Mute(muted) => current.muted = muted,
+                }
+            }
+            if let Some(queue) = self.queue.get() {
+                match action {
+                    Control::Pause => queue.set_paused(chat_id, true),
+                    Control::Resume => queue.set_paused(chat_id, false),
+                    Control::Mute(muted) => queue.set_muted(chat_id, muted),
+                }
+            }
+            Ok(())
         }
         #[cfg(not(feature = "voice-native"))]
         {
-            let _ = assistant_index;
-            return Err(anyhow!("built without voice support (--features voice-native)"));
+            let _ = (call, matches!(action, Control::Mute(true)));
+            Err(anyhow!(
+                "built without voice support (--features voice-native)"
+            ))
         }
-        if let Some(mut call) = self.active_calls.get_mut(&chat_id) {
-            call.muted = muted;
-        }
-        Ok(())
     }
 
-    pub async fn seek_stream(&self, chat_id: i64, target_secs: u64) -> Result<()> {
-        let (assistant_index, stream_url, is_video) = {
-            let call = self
-                .active_calls
-                .get(&chat_id)
-                .ok_or_else(|| anyhow!("no active voice chat in {chat_id}"))?;
-            (
-                call.assistant_index,
-                call.current_track.stream_url.clone(),
-                call.is_video,
-            )
-        };
+    /// Caller holds the transition lock across the queue read, seek and commit.
+    pub(crate) async fn seek_stream(&self, chat_id: i64, target_secs: u64) -> Result<()> {
+        let call = self
+            .get_call(chat_id)
+            .ok_or_else(|| anyhow!("no active voice chat"))?;
         #[cfg(feature = "voice-native")]
         {
-            let calls = self.get_or_init_calls(assistant_index)?;
-            let offset = Duration::from_secs(target_secs);
-            let source = if is_video {
-                tgcalls::Source::from(stream_url.as_str()).video(tgcalls::VideoQuality::HD_720)
-            } else {
-                tgcalls::Source::from(stream_url.as_str()).audio_only()
-            };
-            calls
-                .seek(chat_id, source, offset)
+            let calls = self.get_or_init_calls(call.assistant_index)?;
+            let media = source(&call.current_track.stream_url, call.is_video)
+                .seek(Duration::from_secs(target_secs))
+                .build()
+                .await;
+            if call.session.is_cancelled() {
+                return Err(anyhow!("voice chat ended"));
+            }
+            if let Err(e) = calls
+                .set_sources(chat_id, tgcalls::StreamMode::Capture, &media)
                 .await
-                .map_err(|e| anyhow!("seek failed: {e}"))?;
+            {
+                let error = anyhow::Error::new(e);
+                if voice_unavailable(&error) {
+                    self.teardown(chat_id).await;
+                }
+                return Err(error);
+            }
             self.last_started.insert(chat_id, Instant::now());
+            if let Some(mut current) = self.active_calls.get_mut(&chat_id) {
+                current.current_track.position_secs = target_secs;
+            }
+            Ok(())
         }
         #[cfg(not(feature = "voice-native"))]
         {
-            let _ = (assistant_index, stream_url, is_video);
-            return Err(anyhow!("built without voice support (--features voice-native)"));
+            let _ = (call, target_secs);
+            Err(anyhow!(
+                "built without voice support (--features voice-native)"
+            ))
         }
-        if let Some(mut call) = self.active_calls.get_mut(&chat_id) {
-            call.current_track.position_secs = target_secs;
+    }
+
+    async fn end_session(&self, call: &ActiveCall) -> bool {
+        call.session.cancel();
+        let _transition = self.transition(call.chat_id).await;
+        if !self.current_session(call.chat_id, &call.session) {
+            return false;
         }
-        Ok(())
+        self.teardown(call.chat_id).await;
+        true
     }
 
     pub async fn stop_stream(&self, chat_id: i64) -> Result<()> {
-        if let Some((_, call)) = self.active_calls.remove(&chat_id) {
-            self.last_started.remove(&chat_id);
-            #[cfg(feature = "voice-native")]
-            if let Ok(calls) = self.get_or_init_calls(call.assistant_index) {
-                if let Err(e) = calls.leave(chat_id).await {
-                    warn!("leave voice chat {chat_id} failed: {e}");
-                }
+        if let Some(call) = self.get_call(chat_id) {
+            self.end_session(&call).await;
+        } else {
+            // The first download may already hold the transition lock.
+            if let Some(token) = self.sessions.get(&chat_id).and_then(|t| t.upgrade()) {
+                token.cancel();
             }
-            Self::cleanup_local_file(&call.current_track);
-            info!("VoiceEngine left voice chat {chat_id}");
-        }
-        if let Some((panels, tg)) = self.player.get() {
-            if let Some((_, old)) = panels.active.remove(&chat_id) {
-                let _ = tg.delete_message(chat_id, old.message_id).await;
-            }
+            let _transition = self.transition(chat_id).await;
+            self.teardown(chat_id).await;
         }
         Ok(())
     }
 
+    /// Caller holds the chat transition lock. Clear local state before any
+    /// RPC and tear down the native worker even when Telegram already left.
+    async fn teardown(&self, chat_id: i64) {
+        let call = self.active_calls.remove(&chat_id).map(|(_, c)| c);
+        if let Some(token) = self
+            .sessions
+            .remove(&chat_id)
+            .and_then(|(_, t)| t.upgrade())
+        {
+            token.cancel();
+        }
+        self.last_started.remove(&chat_id);
+        if let Some(queue) = self.queue.get() {
+            for track in queue.list(chat_id) {
+                Self::cleanup_local_file(&track);
+            }
+            queue.clear(chat_id);
+        }
+        let panel = self.player.get().and_then(|(panels, tg)| {
+            panels
+                .active
+                .remove(&chat_id)
+                .map(|(_, old)| (tg, old.message_id))
+        });
+        if let Some(call) = call {
+            call.session.cancel();
+            Self::cleanup_local_file(&call.current_track);
+            #[cfg(feature = "voice-native")]
+            if let Ok(calls) = self.get_or_init_calls(call.assistant_index) {
+                if let Err(e) = calls.leave(chat_id).await {
+                    if !matches!(e, tgcalls::TgCallsError::NotJoined) {
+                        warn!("leave voice chat {chat_id} failed: {e}");
+                    }
+                }
+            }
+            info!("Ended playback in {chat_id}");
+        }
+        if let Some((tg, id)) = panel {
+            if let Err(e) = tg.delete_message(chat_id, id).await {
+                warn!("Could not remove player {id} in {chat_id}: {e}");
+            }
+        }
+    }
+
     pub fn active_voice_chats(&self) -> Vec<ActiveCall> {
-        self.active_calls.iter().map(|e| e.value().clone()).collect()
+        self.active_calls
+            .iter()
+            .map(|e| e.value().clone())
+            .collect()
     }
 
     pub fn active_video_chats(&self) -> Vec<ActiveCall> {
@@ -910,21 +1006,254 @@ impl VoiceEngine {
 mod tests {
     use super::*;
 
+    use crate::core::music::LoopMode;
+    use crate::utils::rich_panels::ActivePanel;
+    use wiremock::{
+        matchers::{body_json, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    fn fake_call(engine: &VoiceEngine, chat_id: i64) -> ActiveCall {
+        let track = QueuedTrack {
+            id: "current".into(),
+            title: "Current".into(),
+            stream_url: "https://example.com/audio".into(),
+            duration_secs: 60,
+            duration_label: "1:00".into(),
+            source_url: None,
+            thumbnail: None,
+            kind: StreamKind::Audio,
+            requested_by: "Test".into(),
+            requested_by_id: 1,
+            position_secs: 0,
+        };
+        let call = ActiveCall {
+            chat_id,
+            assistant_index: 1,
+            status: CallStatus::Playing,
+            is_video: false,
+            muted: false,
+            current_track: track.clone(),
+            session: engine.session_token(chat_id),
+        };
+        engine.active_calls.insert(chat_id, call.clone());
+        engine
+            .last_started
+            .insert(chat_id, Instant::now() - Duration::from_secs(10));
+        engine
+            .queue
+            .get_or_init(QueueManager::new)
+            .enqueue(chat_id, track, false)
+            .unwrap();
+        call
+    }
+
+    #[tokio::test]
+    async fn stop_clears_queue_timer_panel_and_files_but_only_in_this_chat() {
+        let engine = VoiceEngine::new();
+        let call = fake_call(&engine, -123);
+        fake_call(&engine, -456);
+        let queue = engine.queue.get().unwrap();
+        let panels = PanelManager::new();
+        let server = MockServer::start().await;
+        Mock::given(path("/deleteMessage"))
+            .and(body_json(serde_json::json!({
+                "chat_id": -123, "message_id": 82
+            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok":true,"result":true})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        panels.active.insert(
+            -123,
+            ActivePanel {
+                chat_id: -123,
+                message_id: 82,
+                vidid: "current".into(),
+                menu_page: None,
+                queue_open: true,
+                is_rich: true,
+            },
+        );
+        engine.attach_player(panels.clone(), TgRichClient::mock(&server));
+        std::fs::create_dir_all("downloads").unwrap();
+        let dir = tempfile::tempdir_in("downloads").unwrap();
+        let mut queued = call.current_track.clone();
+        queued.stream_url = format!(
+            "downloads/{}/test.mp3",
+            dir.path().file_name().unwrap().to_str().unwrap()
+        );
+        std::fs::write(&queued.stream_url, b"test").unwrap();
+        queue.enqueue(-123, queued.clone(), false).unwrap();
+        queue.set_loop(-123, LoopMode::Queue);
+        queue.set_paused(-123, true);
+        queue.set_muted(-123, true);
+        engine.stop_stream(-123).await.unwrap();
+        engine.stop_stream(-123).await.unwrap();
+        assert!(call.session.is_cancelled());
+        assert!(!engine.is_active(-123));
+        assert!(!engine.last_started.contains_key(&-123));
+        assert!(!panels.active.contains_key(&-123));
+        assert!(!Path::new(&queued.stream_url).exists());
+        assert!(queue.list(-123).is_empty());
+        assert!(!queue.is_muted(-123) && !queue.is_paused(-123));
+        assert_eq!(queue.loop_mode(-123), LoopMode::Off);
+        assert!(engine.is_active(-456) && queue.current(-456).is_some());
+        assert!(engine.change_stream(-123, queued).await.is_err());
+        assert!(!engine.skip(-123, 1).await);
+    }
+
+    #[tokio::test]
+    async fn stop_before_first_join_invalidates_pending_requests_only_in_that_chat() {
+        let engine = VoiceEngine::new();
+        let search = engine.session_token(-7);
+        let playlist = engine.session_token(-7);
+        let other_chat = engine.session_token(-8);
+        let lock = engine.transition(-7).await;
+        let worker = engine.clone();
+        let stop = tokio::spawn(async move { worker.stop_stream(-7).await });
+        tokio::time::timeout(Duration::from_secs(2), search.cancelled())
+            .await
+            .unwrap();
+        assert!(playlist.is_cancelled());
+        assert!(!other_chat.is_cancelled());
+        drop(lock);
+        stop.await.unwrap().unwrap();
+        assert!(!engine.session_token(-7).is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn late_eof_and_end_cannot_affect_a_new_session() {
+        let engine = VoiceEngine::new();
+        let old = fake_call(&engine, -7);
+        let playlist = engine.session_token(-7);
+        engine.stop_stream(-7).await.unwrap();
+        let new = fake_call(&engine, -7);
+        assert!(playlist.is_cancelled());
+        assert!(!engine.session_token(-7).is_cancelled());
+        assert!(!engine.end_session(&old).await);
+        assert!(!engine.advance(&old, None, None).await);
+        assert!(engine.current_session(-7, &new.session));
+        assert!(engine.queue.get().unwrap().current(-7).is_some());
+    }
+
+    #[tokio::test]
+    async fn end_interrupts_a_skip_during_media_download() {
+        let engine = VoiceEngine::new();
+        let call = fake_call(&engine, -7);
+        let server = MockServer::start().await;
+        Mock::given(path("/next"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        engine
+            .media_api
+            .set(AoiMusicApi::new(server.uri(), None))
+            .ok()
+            .unwrap();
+        let mut next = call.current_track.clone();
+        next.id = "second".into();
+        next.stream_url = format!("{}/next", server.uri());
+        engine
+            .queue
+            .get()
+            .unwrap()
+            .enqueue(-7, next, false)
+            .unwrap();
+        let other = engine.clone();
+        let skip = tokio::spawn(async move { other.skip(-7, 1).await });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while server.received_requests().await.unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            engine.stop_stream(-7).await.unwrap();
+            assert!(!skip.await.unwrap());
+        })
+        .await
+        .expect("stop must interrupt a stalled download");
+        assert!(engine.queue.get().unwrap().list(-7).is_empty());
+        assert!(!engine.is_active(-7));
+    }
+
+    #[cfg(feature = "voice-native")]
+    #[tokio::test]
+    async fn native_end_and_self_leave_stop_even_with_autoend_off() {
+        use tgcalls::{GroupEvent, ParticipantAction};
+        let engine = VoiceEngine::new();
+        for event in [
+            GroupEvent::Ended,
+            GroupEvent::Left,
+            GroupEvent::ParticipantUpdate {
+                action: ParticipantAction::Left,
+                user_id: 5,
+                is_self: true,
+            },
+        ] {
+            let call = fake_call(&engine, -9);
+            engine.on_group_event(2, -9, GroupEvent::Left);
+            engine.on_group_event(
+                1,
+                -9,
+                GroupEvent::ParticipantUpdate {
+                    action: ParticipantAction::Left,
+                    user_id: 6,
+                    is_self: false,
+                },
+            );
+            tokio::task::yield_now().await;
+            assert!(!call.session.is_cancelled());
+            engine.on_group_event(1, -9, event);
+            assert!(call.session.is_cancelled());
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while engine.is_active(-9) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(engine.queue.get().unwrap().list(-9).is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn ffmpeg_real_pcm_streaming_pipeline() {
-        let ver = VoiceEngine::verify_ffmpeg().await.expect("ffmpeg installed");
+        let ver = VoiceEngine::verify_ffmpeg()
+            .await
+            .expect("ffmpeg installed");
         assert!(ver.to_lowercase().contains("ffmpeg"));
 
         let out = Command::new("ffmpeg")
             .args([
-                "-nostdin", "-hide_banner", "-loglevel", "error",
-                "-f", "lavfi", "-i", "sine=frequency=440:duration=0.2",
-                "-acodec", "pcm_s16le", "-ar", "48000", "-ac", "2", "-f", "s16le", "pipe:1",
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=0.2",
+                "-acodec",
+                "pcm_s16le",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-f",
+                "s16le",
+                "pipe:1",
             ])
             .output()
             .await
             .expect("spawn ffmpeg");
         assert!(out.status.success());
-        assert!(out.stdout.len() >= 30_000, "got {} PCM bytes", out.stdout.len());
+        assert!(
+            out.stdout.len() >= 30_000,
+            "got {} PCM bytes",
+            out.stdout.len()
+        );
     }
 }

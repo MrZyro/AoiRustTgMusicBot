@@ -680,7 +680,11 @@ pub async fn handle_sudo_command(
             return Ok(true);
         }
         "logger" | "autoend" => {
-            let current = state.db.setting_bool(0, cmd, false);
+            let current = if cmd == "logger" {
+                state.logger_enabled()
+            } else {
+                state.voice.is_autoend()
+            };
             match toggle_arg(args) {
                 None => {
                     bot.send_message(msg.chat.id, trf(state, &lang, "sudo_usage_toggle", &[cmd]))
@@ -708,6 +712,16 @@ pub async fn handle_sudo_command(
                     .await?;
                 }
                 Some(Some(next)) => {
+                    if cmd == "logger" && next {
+                        // Only acknowledge ON after Telegram accepts a real probe.
+                        if let Err(e) = state.send_log(&format!("✅ <b>@{}</b> · /logger", state.bot_username())).await {
+                            tracing::warn!("LOGGER_ID test failed: {e}");
+                            bot.send_message(msg.chat.id,
+                                trf(state, &lang, "manage_log_channel_unreachable", &[&escape_html(&e.to_string())]))
+                                .parse_mode(ParseMode::Html).await?;
+                            return Ok(true);
+                        }
+                    }
                     state
                         .db
                         .set_setting(0, cmd, if next { "true" } else { "false" });

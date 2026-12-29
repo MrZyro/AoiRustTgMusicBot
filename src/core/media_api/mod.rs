@@ -55,9 +55,16 @@ pub enum AoiMusicApiError {
     #[error("refusing to forward a link with injection characters")]
     InjectionRejected,
     #[error("http transport error: {0}")]
-    Transport(#[from] reqwest::Error),
+    Transport(#[source] reqwest::Error),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+// Signed stream URLs must not appear in logs or playback error messages.
+impl From<reqwest::Error> for AoiMusicApiError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Transport(error.without_url())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -653,8 +660,17 @@ impl AoiMusicApi {
             }
         }
 
-        let tmp_path = dest_dir.join(format!("{safe_stem}.{ext}.part"));
-        let mut file = tokio::fs::File::create(&tmp_path).await?;
+        // A VC can end while this future is awaiting the next chunk.
+        // Give each writer its own path and remove partial files on drop.
+        struct PartialFile(PathBuf);
+        impl Drop for PartialFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let partial = PartialFile(dest_dir.join(format!("{safe_stem}.{ext}.{}.part", rand::random::<u64>())));
+        let tmp_path = partial.0.as_path();
+        let mut file = tokio::fs::File::create(tmp_path).await?;
         let mut stream = resp.bytes_stream();
         let mut written = 0usize;
         while let Some(chunk) = stream.next().await {
@@ -662,7 +678,7 @@ impl AoiMusicApi {
             written += bytes.len();
             if written > 512 * 1024 * 1024 {
                 drop(file);
-                let _ = tokio::fs::remove_file(&tmp_path).await;
+                let _ = tokio::fs::remove_file(tmp_path).await;
                 return Err(AoiMusicApiError::Api {
                     status: 502,
                     code: "MEDIA_TOO_LARGE".into(),
@@ -677,7 +693,7 @@ impl AoiMusicApi {
         drop(file);
 
         if written < 1024 {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
+            let _ = tokio::fs::remove_file(tmp_path).await;
             return Err(AoiMusicApiError::Api {
                 status: 502,
                 code: "EMPTY_MEDIA_STREAM".to_string(),
@@ -687,7 +703,7 @@ impl AoiMusicApi {
             });
         }
 
-        tokio::fs::rename(&tmp_path, &out_path).await?;
+        tokio::fs::rename(tmp_path, &out_path).await?;
         info!(
             "Downloaded stream ({written} bytes, content-type={content_type}) to {}",
             out_path.display()

@@ -6,7 +6,7 @@ use crate::core::music::{QueuedTrack, StreamKind};
 use crate::core::AppState;
 use crate::utils::inline;
 use crate::utils::premium_emoji::{escape_html, pe};
-use crate::utils::rich_msg::{format_lang, pbtn, rich_md, BtnStyle, RichKeyboard};
+use crate::utils::rich_msg::{rich_section, rich_table, format_lang, pbtn, rich_md, BtnStyle, RichKeyboard};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -14,6 +14,7 @@ use teloxide::prelude::*;
 use teloxide::net::Download;
 use teloxide::types::{ChatId, ChatMemberStatus, FileId, UserId};
 use tracing::warn;
+use tokio_util::sync::CancellationToken;
 
 fn t(state: &AppState, lang: &str, key: &str) -> String {
     state.i18n.get(lang, key)
@@ -300,19 +301,24 @@ pub async fn ensure_assistant_in_group(
             state,
             &lang,
             "assistant_invite_failed",
-            &[&"unknown".to_string()]
+            &["unknown"]
         ))
     }))
 }
 
 /// Assign an assistant, get it into the group, and start streaming.
 /// Retries once with a different assistant if the first is disconnected.
-pub async fn start_playback(
+async fn start_playback(
     bot: &Bot,
     state: &Arc<AppState>,
     target_chat: i64,
     track: &QueuedTrack,
 ) -> anyhow::Result<()> {
+    if state.voice.is_active(target_chat) {
+        state.voice.change_stream(target_chat, track.clone()).await?;
+        state.db.record_play(target_chat, track.requested_by_id, &track.id, &track.title);
+        return Ok(());
+    }
     let lang = state.db.get_lang(target_chat).await;
     let mut last_err: Option<anyhow::Error> = None;
     for attempt in 0..2 {
@@ -322,11 +328,7 @@ pub async fn start_playback(
         let idx = assistant.index;
         let result = async {
             ensure_assistant_in_group(bot, state, target_chat, idx).await?;
-            if state.voice.is_active(target_chat) {
-                state.voice.change_stream(target_chat, track.clone()).await
-            } else {
-                state.voice.join_call(target_chat, idx, track.clone()).await
-            }
+            state.voice.join_call(target_chat, idx, track.clone()).await
         }
         .await;
         match result {
@@ -544,21 +546,16 @@ pub async fn handle_play_command(
             || r.document().is_some()
     });
     if query.is_empty() && !has_reply_media {
-        // play_2 is the channel-play notice and carries a {0} slot for the
-        // linked channel; sending it raw showed "Linked channel: {0}".
-        // Normal /play with no query gets a usage hint instead.
-        let text = if cmd.starts_with('c') {
-            rich_md(&tf(state, &lang, "play_2", &[&target_chat.to_string()]))
-        } else {
-            rich_md(&tf(state, &lang, "play_usage", &[cmd]))
-        };
-        let _ = state
-            .tg_rich
-            .send_message(chat_id, &text, None, Some(msg.id.0), true)
-            .await;
+        let text = tf(state, &lang, "play_usage", &[cmd]);
+        let _ = state.tg_rich.send_card(chat_id, &rich_section(&text), &text, None, Some(msg.id.0)).await;
         return Ok(());
     }
 
+    if is_live && !(query.starts_with("http://") || query.starts_with("https://")) {
+        reply_text(state, chat_id, Some(msg.id.0), &t(state, &lang, "stream_usage")).await;
+        return Ok(());
+    }
+    let session = state.voice.session_token(target_chat);
     let searching_txt = format!(
         "{} {}",
         pe("LOADING"),
@@ -583,13 +580,6 @@ pub async fn handle_play_command(
             None => Err(anyhow::anyhow!(t(state, &lang, "replied_no_media"))),
         }
     } else if is_live {
-        if !(query.starts_with("http://") || query.starts_with("https://")) {
-            let _ = state
-                .tg_rich
-                .send_message(chat_id, &t(state, &lang, "stream_usage"), None, Some(msg.id.0), true)
-                .await;
-            return Ok(());
-        }
         Ok(crate::platforms::TrackMetadata {
             id: format!("live_{}", rand::random::<u32>()),
             title: t(state, &lang, "live_stream_title"),
@@ -607,7 +597,7 @@ pub async fn handle_play_command(
     let mut meta = match resolved {
         Ok(m) => m,
         Err(e) => {
-            warn!("Track resolution failed for `{query}`: {e}");
+            warn!("Track resolution failed in chat {chat_id}: {e}");
             let err_txt = rich_md(&state.i18n.get(&lang, "play_3"));
             if let Some(mid) = status_msg_id {
                 let _ = state
@@ -699,7 +689,7 @@ pub async fn handle_play_command(
         if let Some(stream) = meta.stream_url.clone().filter(|u| u.starts_with("http")) {
             match state
                 .media_api
-                .download_stream_to(&stream, std::path::Path::new("downloads"), &meta.id, video)
+                .download_stream_to(&stream, std::path::Path::new("downloads"), &format!("{target_chat}_{video}_{}", meta.id), video)
                 .await
             {
                 Ok(path) => meta.stream_url = Some(path.to_string_lossy().into_owned()),
@@ -732,91 +722,47 @@ pub async fn handle_play_command(
         position_secs: 0,
     };
 
-    let position = match state.queue.enqueue(target_chat, track.clone(), force) {
-        Ok(pos) => pos,
-        Err(e) => {
-            let txt = format!("{} {}", pe("WARNING"), escape_html(e));
-            if let Some(mid) = status_msg_id {
-                let _ = state
-                    .tg_rich
-                    .edit_message(chat_id, mid, &txt, None, Some(false))
-                    .await;
-            } else {
-                let _ = state
-                    .tg_rich
-                    .send_message(chat_id, &txt, None, Some(msg.id.0), true)
-                    .await;
-            }
-            return Ok(());
-        }
-    };
-
     if let Some(mid) = status_msg_id {
         let _ = state.tg_rich.delete_message(chat_id, mid).await;
     }
-
-    let autoplay = state.db.is_autoplay(target_chat);
-    // Start if this is the head track, OR if the queue has tracks but
-    // nothing is actually streaming (stale queue from an earlier failure —
-    // previously this state was permanent and /play never joined again).
-    let needs_start = position == 0 || !state.voice.is_active(target_chat);
-    if needs_start {
-        let head = state.queue.current(target_chat).unwrap_or_else(|| track.clone());
-        match start_playback(bot, state, target_chat, &head).await {
-            Ok(()) => {
-                let _ = state
-                    .panels
-                    .spawn_now_playing(&state.tg_rich, &state.queue, target_chat, &head, autoplay)
-                    .await;
-                if position > 0 {
-                    let _ = state
-                        .tg_rich
-                        .send_message(
-                            chat_id,
-                            &tf(state, &lang, "added_to_queue", &[&pe("CHECK_CIRCLE"), &position.to_string(), &escape_html(&track.title)]),
-                            None,
-                            Some(msg.id.0),
-                            true,
-                        )
-                        .await;
-                }
-            }
-            Err(e) => {
-                // Roll back so the failed track does not poison the queue.
-                state.queue.remove_track(target_chat, &head.id);
-                warn!("playback start failed in {target_chat}: {e}");
-                let text = tf(
-                    state,
-                    &lang,
-                    "assistant_join_failed",
-                    &[&pe("WARNING"), &escape_html(&e.to_string())],
-                );
-                let _ = state
-                    .tg_rich
-                    .send_message(chat_id, &text, None, Some(msg.id.0), true)
-                    .await;
-            }
+    let position = match enqueue_and_maybe_start(
+        bot, state, target_chat, track.clone(), force, session.as_ref(),
+    ).await {
+        Ok(pos) => pos,
+        Err(e) => {
+            warn!("Could not start playback in {target_chat}: {e}");
+            let text = if session.is_cancelled() {
+                t(state, &lang, "admin_nothing_playing")
+            } else if e == "queue limit reached for this chat" {
+                format!("{} {}", pe("WARNING"), escape_html(&e))
+            } else {
+                tf(state, &lang, "assistant_join_failed", &[&pe("WARNING"), &escape_html(&e)])
+            };
+            reply_text(state, chat_id, Some(msg.id.0), &text).await;
+            return Ok(());
         }
-    } else {
+    };
+    if position > 0 {
         let tpl = state.i18n.get(&lang, "queue_4");
-        let queued_text = rich_md(&format_lang(
-            &tpl,
+        let queued_text = format_lang(
+            &rich_md(&tpl),
             &[
                 &position.to_string(),
                 &escape_html(&track.title),
                 &escape_html(&track.duration_label),
                 &escape_html(&requester),
             ],
-        ));
+        );
+        let table = rich_table(
+            [&t(state, &lang, "panel_np_duration"), &t(state, &lang, "panel_np_played_by")],
+            [[track.duration_label.clone(), requester.clone()]],
+        );
+        let html = format!("<h2>{}</h2><aside><b>{}</b></aside>{table}",
+            queued_text.lines().next().unwrap_or_default(), escape_html(&track.title));
         let kb = vec![vec![pbtn(t(state, &lang, "CLOSE_BUTTON"), "close", Some(BtnStyle::Danger), Some("CLOSE"))]];
         let _ = state
             .tg_rich
-            .send_message(chat_id, &queued_text, Some(&kb), Some(msg.id.0), true)
-            .await;
-        // Refresh the active Now Playing card so "Up Next" updates immediately
-        state
-            .panels
-            .refresh_panel(&state.tg_rich, &state.queue, target_chat, autoplay)
+            .send_card(chat_id, &html, &queued_text, Some(&kb), Some(msg.id.0))
             .await;
     }
 
@@ -880,7 +826,7 @@ pub async fn handle_channelplay(
             state,
             &lang,
             "cplay_1",
-            &[&chat_id.to_string(), &"channelplay".to_string()],
+            &[&chat_id.to_string(), "channelplay"],
         ));
         let _ = state
             .tg_rich
@@ -941,10 +887,10 @@ pub async fn handle_autoplay(
     };
 
     let text = autoplay_panel_text(state, &lang, enabled);
-    let kb = inline::autoplay_markup(&state.i18n, &lang, chat_id, enabled);
+    let kb = inline::autoplay_markup(&state.i18n, &lang, if target_chat == chat_id { "g" } else { "c" }, enabled);
     let _ = state
         .tg_rich
-        .send_message(chat_id, &text, Some(&kb), Some(msg.id.0), true)
+        .send_card(chat_id, &rich_section(&text), &text, Some(&kb), Some(msg.id.0))
         .await;
     state
         .panels
@@ -991,9 +937,16 @@ pub async fn handle_play_callback(
     let msg_id = msg.id.0;
     let lang = state.db.get_lang(msg_chat_id).await;
 
-    if let Some(_cid_str) = data.strip_prefix("AutoplayToggle|") {
-        // Never trust the embedded chat id (cross-chat spoofing).
-        let chat_id = msg_chat_id;
+    if let Some(scope) = data.strip_prefix("AutoplayToggle|") {
+        // Legacy panels contain IDs. Only the actual chat or its DB-linked
+        // channel can be targeted, never an arbitrary callback ID.
+        let chat_id = if scope == "c" {
+            let Some(target) = state.db.get_cmode(msg_chat_id) else {
+                let _ = state.tg_rich.answer_callback(&q.id.0, Some(&t(state, &lang, "radio_no_channel")), true).await;
+                return Ok(true);
+            };
+            target
+        } else { msg_chat_id };
         if !state.can_control_playback(bot, chat_id, q.from.id.0).await {
             let _ = state.tg_rich.answer_callback(&q.id.0, Some(&t(state, &lang, "admin_only")), true).await;
             return Ok(true);
@@ -1010,17 +963,18 @@ pub async fn handle_play_callback(
             .map(|p| p.message_id == msg_id)
             .unwrap_or(false);
 
-        if is_np_panel {
+        if is_np_panel && msg_chat_id == chat_id {
             state
                 .panels
                 .refresh_panel(&state.tg_rich, &state.queue, chat_id, enabled)
                 .await;
         } else {
             let text = autoplay_panel_text(state, &lang, enabled);
-            let kb = inline::autoplay_markup(&state.i18n, &lang, chat_id, enabled);
+            let kb = inline::autoplay_markup(&state.i18n, &lang, if scope == "c" { "c" } else { "g" }, enabled);
+            state.panels.refresh_panel(&state.tg_rich, &state.queue, chat_id, enabled).await;
             let _ = state
                 .tg_rich
-                .edit_message(msg_chat_id, msg_id, &text, Some(&kb), None)
+                .edit_card(msg_chat_id, msg_id, &rich_section(&text), &text, Some(&kb))
                 .await;
         }
         return Ok(true);
@@ -1090,9 +1044,19 @@ pub async fn handle_play_callback(
         }
         kb.push(vec![pbtn(t(state, &lang, "CLOSE_BUTTON"), "close", Some(BtnStyle::Danger), Some("CLOSE"))]);
 
-        let _ = state
-            .tg_rich
-            .send_message(msg_chat_id, &lines.join("\n"), Some(&kb), None, true)
+        let html = if suggestions.is_empty() {
+            format!("{}<footer>{}</footer>", lines[0], lines[1])
+        } else {
+            let table = rich_table(
+                ["#", &t(state, &lang, "panel_title_label"), &t(state, &lang, "panel_np_duration")],
+                suggestions.iter().enumerate().map(|(i, item)| [
+                    (i + 1).to_string(), item.title.clone(), crate::platforms::duration_label(item.duration_secs),
+                ]),
+            );
+            format!("{}{table}", lines[0])
+        };
+        let _ = state.tg_rich
+            .send_card(msg_chat_id, &html, &lines.join("\n"), Some(&kb), None)
             .await;
         return Ok(true);
     }
@@ -1113,6 +1077,7 @@ pub async fn handle_play_callback(
         } else {
             format!("https://www.youtube.com/watch?v={vidid}")
         };
+        let session = state.voice.session_token(msg_chat_id);
         if let Ok(meta) = state.platforms.resolve_any(&query, false).await {
             let track = QueuedTrack {
                 id: meta.id.clone(),
@@ -1127,31 +1092,11 @@ pub async fn handle_play_callback(
                 requested_by_id: q.from.id.0,
                 position_secs: 0,
             };
-            if let Ok(pos) = state.queue.enqueue(msg_chat_id, track.clone(), false) {
-                let autoplay = state.db.is_autoplay(msg_chat_id);
-                if pos == 0 || !state.voice.is_active(msg_chat_id) {
-                    let head = state.queue.current(msg_chat_id).unwrap_or_else(|| track.clone());
-                    match start_playback(bot, state, msg_chat_id, &head).await {
-                        Ok(()) => {
-                            let _ = state
-                                .panels
-                                .spawn_now_playing(&state.tg_rich, &state.queue, msg_chat_id, &head, autoplay)
-                                .await;
-                        }
-                        Err(e) => {
-                            state.queue.remove_track(msg_chat_id, &head.id);
-                            let _ = state
-                                .tg_rich
-                                .send_message(msg_chat_id, &tf(state, &lang, "assistant_join_failed_short", &[&pe("WARNING"), &escape_html(&e.to_string())]), None, None, true)
-                                .await;
-                        }
-                    }
-                } else {
-                    state
-                        .panels
-                        .refresh_panel(&state.tg_rich, &state.queue, msg_chat_id, autoplay)
-                        .await;
-                }
+            if let Err(e) = enqueue_and_maybe_start(
+                bot, state, msg_chat_id, track, false, session.as_ref(),
+            ).await {
+                reply_text(state, msg_chat_id, None, &tf(state, &lang, "assistant_join_failed_short",
+                    &[&pe("WARNING"), &escape_html(&e)])).await;
             }
         }
         return Ok(true);
@@ -1233,32 +1178,39 @@ async fn reply_text(state: &Arc<AppState>, chat_id: i64, reply_to: Option<i32>, 
     let _ = state.tg_rich.send_message(chat_id, text, None, reply_to, true).await;
 }
 
-/// Enqueue one track and start playback when the VC is idle / track is head.
-/// Returns queue position. Shared by radio + playlist playback.
+/// One entry point for /play, suggestions, playlists and radio. A force
+/// replacement is committed only after the new source really started.
 async fn enqueue_and_maybe_start(
     bot: &Bot,
     state: &Arc<AppState>,
-    lang: &str,
     chat_id: i64,
-    target_chat: i64,
     track: QueuedTrack,
     force: bool,
+    session: &CancellationToken,
 ) -> Result<usize, String> {
-    let position = state.queue.enqueue(target_chat, track.clone(), force).map_err(|e| e.to_string())?;
-    if position == 0 || !state.voice.is_active(target_chat) {
-        let head = state.queue.current(target_chat).unwrap_or_else(|| track.clone());
-        if let Err(e) = start_playback(bot, state, target_chat, &head).await {
-            state.queue.remove_track(target_chat, &head.id);
-            return Err(tf(state, lang, "assistant_join_vc_error", &[&e.to_string()]));
-        }
-        let autoplay = state.db.is_autoplay(target_chat);
-        let _ = state.panels.spawn_now_playing(&state.tg_rich, &state.queue, target_chat, &head, autoplay).await;
-    } else {
-        let autoplay = state.db.is_autoplay(target_chat);
-        state.panels.refresh_panel(&state.tg_rich, &state.queue, target_chat, autoplay).await;
+    let _transition = state.voice.transition(chat_id).await;
+    if session.is_cancelled() {
+        return Err("voice chat ended".into());
     }
-    let _ = chat_id;
-    Ok(position)
+    let active = state.voice.is_active(chat_id);
+    let autoplay = state.db.is_autoplay(chat_id);
+    if active && !force {
+        let pos = state.queue.enqueue(chat_id, track, false).map_err(str::to_string)?;
+        state.panels.refresh_panel(&state.tg_rich, &state.queue, chat_id, autoplay).await;
+        return Ok(pos);
+    }
+
+    // Never leave a failed join or force-play at the head of the queue.
+    start_playback(bot, state, chat_id, &track).await.map_err(|e| e.to_string())?;
+    if session.is_cancelled() {
+        return Err("voice chat ended".into());
+    }
+    if !active { state.queue.clear(chat_id); }
+    state.queue.enqueue(chat_id, track.clone(), force).map_err(str::to_string)?;
+    if let Err(e) = state.panels.spawn_now_playing(&state.tg_rich, &state.queue, chat_id, &track, autoplay).await {
+        warn!("Could not send player in {chat_id}: {e}");
+    }
+    Ok(0)
 }
 
 fn playlist_keyboard(state: &AppState, lang: &str) -> RichKeyboard {
@@ -1298,7 +1250,14 @@ pub async fn handle_playlist_command(
                 lines.push(tf(state, &lang, "playlist_more", &[&(list.len() - 30).to_string()]));
             }
             lines.push(t(state, &lang, "playlist_delete_hint"));
-            let _ = state.tg_rich.send_message(chat_id, &lines.join("\n"), Some(&playlist_keyboard(state, &lang)), Some(msg.id.0), true).await;
+            let table = rich_table(
+                ["#", &t(state, &lang, "panel_title_label")],
+                list.iter().take(30).enumerate().map(|(i, (_, title))| [(i + 1).to_string(), title.clone()]),
+            );
+            let footer = lines[1 + list.len().min(30)..].join("<br>");
+            let html = format!("<h2>{}</h2>{table}<footer>{}</footer>", lines[0].trim(), footer.trim());
+            let _ = state.tg_rich.send_card(chat_id, &html, &lines.join("\n"),
+                Some(&playlist_keyboard(state, &lang)), Some(msg.id.0)).await;
             Ok(true)
         }
         "deleteplaylist" | "delplaylist" => {
@@ -1377,14 +1336,20 @@ async fn play_own_playlist(
         reply_text(state, chat_id, reply_to, &t(state, &lang, "playlist_empty_nothing")).await;
         return;
     }
-    let cap = state.config.playlist_fetch_limit.min(25).max(1);
+    let session = state.voice.session_token(chat_id);
+    let cap = state.config.playlist_fetch_limit.clamp(1, 25);
     let total = list.len();
     let requester = requester.to_string();
     reply_text(state, chat_id, reply_to, &tf(state, &lang, "playlist_loading", &[&pe("LOADING"), &total.min(cap).to_string()])).await;
     let (mut queued, mut failed) = (0usize, 0usize);
     for (vidid, _title) in list.iter().take(cap) {
         let query = format!("https://www.youtube.com/watch?v={vidid}");
-        match state.platforms.resolve_any(&query, video).await {
+        let resolved = tokio::select! {
+            biased;
+            _ = session.cancelled() => return,
+            result = state.platforms.resolve_any(&query, video) => result,
+        };
+        match resolved {
             Ok(meta) if meta.stream_url.as_deref().is_some_and(|u| !u.trim().is_empty()) => {
                 let track = QueuedTrack {
                     id: meta.id.clone(),
@@ -1399,8 +1364,9 @@ async fn play_own_playlist(
                     requested_by_id: uid,
                     position_secs: 0,
                 };
-                match enqueue_and_maybe_start(bot, state, &lang, chat_id, chat_id, track, false).await {
+                match enqueue_and_maybe_start(bot, state, chat_id, track, false, session.as_ref()).await {
                     Ok(_) => queued += 1,
+                    Err(_) if session.is_cancelled() => return,
                     Err(e) => {
                         failed += 1;
                         if queued == 0 {
@@ -1463,7 +1429,13 @@ pub async fn handle_radio_command(
         for (key, name, _) in crate::platforms::radio::RadioPlatform::list_stations() {
             lines.push(format!("• <code>/radio {key}</code> — {}", escape_html(name)));
         }
-        reply_text(state, chat_id, Some(msg.id.0), &lines.join("\n")).await;
+        let table = rich_table(
+            ["/radio", &t(state, &lang, "panel_title_label")],
+            crate::platforms::radio::RadioPlatform::list_stations().iter()
+                .map(|(key, name, _)| [format!("/radio {key}"), name.to_string()]),
+        );
+        let html = format!("<h2>{}</h2>{table}", lines[0].trim());
+        let _ = state.tg_rich.send_card(chat_id, &html, &lines.join("\n"), None, Some(msg.id.0)).await;
         return Ok(true);
     }
     let force = cmd == "radioplayforce";
@@ -1495,7 +1467,7 @@ pub async fn handle_radio_command(
         requested_by_id: uid,
         position_secs: 0,
     };
-    match enqueue_and_maybe_start(bot, state, &lang, chat_id, target_chat, track, force).await {
+    match enqueue_and_maybe_start(bot, state, target_chat, track, force, state.voice.session_token(target_chat).as_ref()).await {
         Ok(0) => reply_text(state, chat_id, Some(msg.id.0), &tf(state, &lang, "radio_now_streaming", &[&pe("BROADCAST_LIVE"), &escape_html(&meta.title)])).await,
         Ok(pos) => reply_text(state, chat_id, Some(msg.id.0), &tf(state, &lang, "radio_queued", &[&pe("CHECK_CIRCLE"), &escape_html(&meta.title), &pos.to_string()])).await,
         Err(e) => reply_text(state, chat_id, Some(msg.id.0), &format!("{} {}", pe("WARNING"), escape_html(&e))).await,

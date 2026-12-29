@@ -36,8 +36,12 @@
       "required": true
     },
     "LOGGER_ID": {
-      "description": "Log Group ID (bot and assistant must be admins)",
+      "description": "Log group ID. The bot needs permission to send messages.",
       "required": true
+    },
+    "LOGGER_THREAD_ID": {
+      "description": "Optional forum topic ID in the log group",
+      "required": false
     },
     "MEDIA_API_URL": {
       "description": "Aoi Music API base URL",

@@ -9,7 +9,7 @@
 
 use crate::core::AppState;
 use crate::utils::premium_emoji::{escape_html, pe, to_small_caps};
-use crate::utils::rich_msg::format_lang;
+use crate::utils::rich_msg::{format_lang, rich_table};
 use chrono::{Duration, Utc};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -23,6 +23,7 @@ use teloxide::types::{
 pub const LOCK_TYPES: &[&str] = &[
     "all", "msg", "media", "sticker", "gif", "game", "inline", "url", "photo",
     "video", "audio", "voice", "document", "forward", "bot", "command", "emoji",
+    "text", "poll", "contact", "location",
 ];
 
 /// Har manage command jo ye handler claim karta hai. Iske bahar ka command
@@ -297,15 +298,17 @@ async fn usage(
 /// Mod action ko set kiye hue log channel par bhejo (agar set hai).
 async fn log_action(bot: &Bot, state: &Arc<AppState>, chat_id: i64, text: &str) {
     let log_chat = state.db.setting_i64(chat_id, "log_channel", 0);
-    if log_chat != 0 && log_chat != chat_id {
+    if log_chat != 0 {
         let lang = state.db.get_lang(chat_id).await;
-        let _ = bot
+        if let Err(e) = bot
             .send_message(
                 ChatId(log_chat),
                 trf(state, &lang, "manage_mod_log", &[&chat_id.to_string(), text]),
             )
             .parse_mode(ParseMode::Html)
-            .await;
+            .await {
+            tracing::warn!("Moderation log delivery to {log_chat} failed: {e}");
+        }
     }
 }
 
@@ -1670,13 +1673,46 @@ pub async fn handle_manage_command(
         }
 
         // ── Locks & nightmode ──
-        "locktypes" => {
-            say(bot, reply_chat, trf(state, &lang, "manage_lock_types", &[&to_small_caps(&tr(state, &lang, "manage_title_lock_types")), &LOCK_TYPES.join(", ")])).await?;
+        "locktypes" | "locks" => {
+            let mut active: Vec<String> = state.db.locks_cache.get(&chat_id)
+                .map(|s| s.iter().cloned().collect()).unwrap_or_default();
+            active.sort();
+            let heading = tr(state, &lang, "manage_title_lock_types");
+            let text = if cmd == "locktypes" {
+                trf(state, &lang, "manage_lock_types", &[&to_small_caps(&heading), &LOCK_TYPES.join(", ")])
+            } else if active.is_empty() {
+                tr(state, &lang, "manage_no_active_locks")
+            } else {
+                trf(state, &lang, "manage_active_locks", &[&escape_html(&active.join(", "))])
+            };
+            let mut html = format!("<h2>🔐 {}</h2>", escape_html(&heading));
+            if cmd == "locks" && active.is_empty() {
+                html.push_str(&format!("<aside>{text}</aside>"));
+            } else {
+                let table = rich_table(
+                    ["/lock", "🔒"],
+                    LOCK_TYPES.iter().filter(|name| cmd == "locktypes" || state.db.is_locked(chat_id, name))
+                        .map(|name| {
+                            let locked = state.db.is_locked(chat_id, name);
+                            [name.to_string(), tr(state, &lang, if locked { "manage_on" } else { "manage_off" })]
+                        }),
+                );
+                html.push_str(&table);
+            }
+            if let Err(e) = state.tg_rich.send_card(raw_chat_id, &html, &text, None, Some(msg.id.0)).await {
+                tracing::warn!("Could not send /{cmd} in {raw_chat_id}: {e}");
+            }
         }
         "lock" | "unlock" => {
             let types: Vec<String> = args
-                .split_whitespace()
-                .map(|t| t.to_ascii_lowercase())
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .filter(|t| !t.is_empty())
+                .map(|t| match t.to_ascii_lowercase().as_str() {
+                    "links" | "link" | "urls" => "url".to_string(),
+                    "stickers" => "sticker".to_string(),
+                    "gifs" => "gif".to_string(),
+                    other => other.to_string(),
+                })
                 .collect();
             if types.is_empty() {
                 return usage(bot, reply_chat, state, &lang, &trf(state, &lang, "manage_usage_lock", &[cmd])).await;
@@ -1686,8 +1722,12 @@ pub async fn handle_manage_command(
             let mut unknown: Vec<String> = Vec::new();
             for t in &types {
                 if LOCK_TYPES.contains(&t.as_str()) {
-                    let _ = state.db.set_lock(chat_id, t, locked).await;
-                    done.push(t.clone());
+                    if let Err(e) = state.db.set_lock(chat_id, t, locked).await {
+                        tracing::warn!("Could not persist /{cmd} {t} in {chat_id}: {e}");
+                        say(bot, reply_chat, trf(state, &lang, "failed_error", &[&escape_html(t)])).await?;
+                    } else {
+                        done.push(t.clone());
+                    }
                 } else {
                     unknown.push(t.clone());
                 }
@@ -1714,21 +1754,10 @@ pub async fn handle_manage_command(
                     &[&escape_html(&unknown.join(", "))],
                 ));
             }
-            say(bot, reply_chat, text).await?;
-        }
-        "locks" => {
-            let mut active: Vec<String> = state
-                .db
-                .locks_cache
-                .get(&chat_id)
-                .map(|s| s.iter().cloned().collect())
-                .unwrap_or_default();
-            active.sort();
-            let text = if active.is_empty() {
-                tr(state, &lang, "manage_no_active_locks")
-            } else {
-                trf(state, &lang, "manage_active_locks", &[&escape_html(&active.join(", "))])
-            };
+            if !done.is_empty() && state.db.setting_i64(chat_id, "log_channel", 0) != raw_chat_id {
+                log_action(bot, state, chat_id,
+                    &format!("<code>/{cmd} {}</code> · 👤 <code>{uid}</code>", done.join(", "))).await;
+            }
             say(bot, reply_chat, text).await?;
         }
         "nightmode" | "rmnight" => {
@@ -2545,12 +2574,11 @@ pub async fn handle_manage_command(
             };
             match bot.get_chat(ChatId(log_chat)).await {
                 Ok(chat) => {
-                    state.db.set_setting(chat_id, "log_channel", &log_chat.to_string());
                     let title = chat
                         .title()
                         .map(|t| t.to_string())
                         .unwrap_or_else(|| tr(state, &lang, "manage_log_chat_fallback"));
-                    let _ = bot
+                    if let Err(e) = bot
                         .send_message(
                             ChatId(log_chat),
                             trf(
@@ -2561,7 +2589,11 @@ pub async fn handle_manage_command(
                             ),
                         )
                         .parse_mode(ParseMode::Html)
-                        .await;
+                        .await {
+                        say(bot, reply_chat, trf(state, &lang, "manage_log_channel_unreachable", &[&escape_html(&e.to_string())])).await?;
+                        return Ok(true);
+                    }
+                    state.db.set_setting(chat_id, "log_channel", &log_chat.to_string());
                     say(bot, reply_chat, format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "manage_log_channel_set", &[&escape_html(&title), &log_chat.to_string()]))).await?;
                 }
                 Err(e) => {

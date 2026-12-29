@@ -118,13 +118,35 @@ impl AppState {
         chat_id: i64,
         user_id: u64,
     ) -> bool {
+        self.playback_access(bot, chat_id, user_id).await.unwrap_or(false)
+    }
+
+    /// Distinguish missing permissions from an unavailable Telegram check.
+    /// Neither failure grants control of the voice chat.
+    pub(crate) async fn playback_access(
+        &self,
+        bot: &teloxide::Bot,
+        chat_id: i64,
+        user_id: u64,
+    ) -> Result<bool, ()> {
+        use teloxide::prelude::*;
+        use teloxide::types::ChatMemberStatus;
+        if user_id == 0 { return Ok(false); }
         if self.is_owner_or_sudo(user_id)
             || self.db.is_auth_user(chat_id, user_id)
             || self.db.is_nonadmin_chat(chat_id)
         {
-            return true;
+            return Ok(true);
         }
-        self.is_chat_admin(bot, chat_id, user_id).await
+        match tokio::time::timeout(std::time::Duration::from_secs(8),
+            bot.get_chat_member(ChatId(chat_id), UserId(user_id)).send()).await {
+            Ok(Ok(member)) => Ok(matches!(member.status(),
+                ChatMemberStatus::Owner | ChatMemberStatus::Administrator)),
+            _ => {
+                tracing::warn!("Telegram could not verify playback permission in {chat_id}");
+                Err(())
+            }
+        }
     }
 
     /// Who may moderate (ban/promote/settings): owner, sudo, chat admin.

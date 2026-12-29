@@ -419,6 +419,7 @@ pub fn rich_section(caption: &str) -> String {
 struct ApiFailure {
     method: String,
     code: i64,
+    retry_after: Option<u64>,
     description: String,
 }
 
@@ -501,6 +502,7 @@ impl TgRichClient {
             Err(ApiFailure {
                 method: method.to_owned(),
                 code: val["error_code"].as_i64().unwrap_or(i64::from(status)),
+                retry_after: val["parameters"]["retry_after"].as_u64(),
                 description: desc.to_owned(),
             }
             .into())
@@ -633,6 +635,46 @@ impl TgRichClient {
         }
         self.edit_message(chat_id, message_id, fallback, kb, None)
             .await
+    }
+
+    /// A progress reply or terminal fallback. Only retry a confirmed rejection,
+    /// never a transport timeout that could already have posted the message.
+    pub(crate) async fn command_reply(&self, chat: i64, reply: i32, html: &str) -> Option<i32> {
+        let send = || self.send_message(chat, html, None, Some(reply), true);
+        let result = match send().await {
+            Ok(id) => return Some(id),
+            Err(e) => {
+                let api = e.downcast_ref::<ApiFailure>();
+                match api.map(|a| (a.code, a.retry_after)) {
+                    Some((429, Some(seconds @ 0..=5))) => {
+                        tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+                        send().await
+                    }
+                    Some((400, _)) => {
+                        // A bad entity or unsupported custom emoji should not
+                        // hide the outcome. Keep the original reply target.
+                        static TAG: Lazy<Regex> = Lazy::new(|| Regex::new(r"<[^>]+>").unwrap());
+                        let plain = TAG
+                            .replace_all(html, "")
+                            .replace("&lt;", "<")
+                            .replace("&gt;", ">")
+                            .replace("&quot;", "\"")
+                            .replace("&amp;", "&");
+                        let text = escape_html(&plain);
+                        self.send_message(chat, &text, None, Some(reply), true)
+                            .await
+                    }
+                    _ => Err(e),
+                }
+            }
+        };
+        match result {
+            Ok(id) => Some(id),
+            Err(e) => {
+                warn!("Failed to deliver command reply chat={chat} message={reply}: {e}");
+                None
+            }
+        }
     }
 
     pub async fn send_message(

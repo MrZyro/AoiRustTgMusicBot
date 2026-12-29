@@ -37,6 +37,14 @@ The bot accepts commands addressed to its active usernames. With `SET_CMDS=True`
 
 Ending a voice chat or removing the assistant stops playback in that chat, cancels pending track changes and clears the queue, loop, votes and player. This works even with `/autoend off`. The separate `/autoend on` option stops playback when the assistant is the only participant left in an open call.
 
+### Playback command feedback
+
+The bot replies to a music command while it works, then edits that reply with the result. For example, if you send `/play` and immediately send `/skip`, the skip reply shows that it is waiting. The bot queues the requested track first, then processes the skip. Each voice chat has its own command queue. An authorized `/stop` or `/end` can interrupt the current request and cancel waiting commands.
+
+If Telegram deletes a progress message or rejects the edit, the bot attempts to post the outcome separately. Check the process logs for Telegram delivery errors if replies are missing.
+
+In a group with several bots, try `/play@YourBotUsername song title` or `/skip@YourBotUsername`, replacing the username with the actual Telegram handle. Telegram privacy settings can affect which unaddressed commands a bot receives. Make sure the bot can send messages in the group or topic. Commands addressed to a different bot are ignored.
+
 ## Logs and group locks
 
 1. Add the bot to a private log group with permission to send messages. Set `LOGGER_ID` to that group's numeric ID, such as `-1001234567890`. For a forum topic, also set `LOGGER_THREAD_ID` to its positive message thread ID. Restart after changing environment variables.

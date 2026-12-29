@@ -1205,3 +1205,18 @@ yt_unknown_title : "অজ্ঞাত"
 yt_dlp_no_stream_url : "yt-dlpএ কোনো ষ্ট্ৰীম URL ঘূৰাই নিদিলে"
 
 play_usage: "🎵 <b>গান বজাওক</b>\n\n<code>/{0} &lt;গানৰ নাম বা লিংক&gt;</code>\nউদাহৰণ · <code>/{0} tum hi ho</code>\n\nঅথবা অডিঅ’ বা ভিডিঅ’ ফাইলৰ উত্তৰত লিখক <code>/{0}</code>"
+
+# Music command feedback
+music_processing: "⏳ /{0} চলি আছে…"
+music_skipping: "⏭ পৰৱৰ্তী গানলৈ গৈ আছোঁ…"
+music_preparing: "🎧 <b>{0}</b> প্ৰস্তুত কৰি আছোঁ…"
+music_waiting: "⏳ /{0} পাইছোঁ। আগৰ আদেশ শেষ হোৱালৈ অপেক্ষা কৰি আছোঁ…"
+music_busy: "⌛ শাৰী ব্যস্ত। /{0} নচলিল। অলপ পিছত আকৌ চেষ্টা কৰক।"
+music_cancelled: "⏹ গান বন্ধ হ’ল। অনুৰোধ বাতিল হ’ল।"
+music_changed: "🔄 গান ইতিমধ্যে সলনি হৈছে। /queue চাওক।"
+music_permission_error: "⚠️ টেলিগ্ৰামত আপোনাৰ এডমিন অধিকাৰ পৰীক্ষা কৰিব পৰা নগ’ল। আকৌ চেষ্টা কৰক।"
+music_failed: "⚠️ /{0} সম্পূৰ্ণ নহ’ল। আকৌ চেষ্টা কৰক।"
+music_skip_failed: "⚠️ পৰৱৰ্তী গানটো লোড নহ’ল। /play ৰ সৈতে আন এটা নাম দিয়ক।"
+music_timeout: "⌛ /{0} ৰ সময় শেষ হ’ল। আকৌ চেষ্টা কৰক।"
+music_private: "🔒 এই গ্ৰুপত বট ব্যৱহাৰৰ অনুমতি নাই।"
+command_unknown: "❔ অচিনাকি আদেশ। /help চাওক।"

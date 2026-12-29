@@ -266,11 +266,12 @@ impl Database {
             return l.clone();
         }
         if let Some(col) = self.collection(collections::LANGUAGE) {
-            if let Ok(Some(doc)) = col.find_one(doc! { "chat_id": chat_id }).await {
-                if let Ok(lang) = doc.get_str("lang") {
-                    self.lang_cache.insert(chat_id, lang.to_string());
-                    return lang.to_string();
-                }
+            // A slow database must not delay every command in a new group.
+            // Cache a missing preference, never a timeout or a database error.
+            let lookup = col.find_one(doc! { "chat_id": chat_id });
+            if let Ok(Ok(row)) = tokio::time::timeout(std::time::Duration::from_secs(2), async { lookup.await }).await {
+                let lang = row.as_ref().and_then(|r| r.get_str("lang").ok()).unwrap_or("en");
+                return self.lang_cache.entry(chat_id).or_insert_with(|| lang.to_string()).clone();
             }
         }
         "en".to_string()

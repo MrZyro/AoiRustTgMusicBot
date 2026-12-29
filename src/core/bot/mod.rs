@@ -7,6 +7,9 @@
 //! `on_message` watcher groups.
 
 mod audit;
+mod playback;
+use playback::PlaybackCommands;
+pub(crate) use playback::{Answer, PlaybackRequest};
 #[cfg(test)]
 mod routing_tests;
 use audit::AuditLog;
@@ -461,7 +464,7 @@ pub async fn run_bot(state: Arc<AppState>) -> anyhow::Result<()> {
     let audit = AuditLog::start(state.clone());
     Dispatcher::builder(bot, handler)
         .distribution_function(update_key)
-        .dependencies(dptree::deps![state, audit])
+        .dependencies(dptree::deps![state, audit, PlaybackCommands::default()])
         .enable_ctrlc_handler()
         .build()
         .dispatch()
@@ -745,17 +748,7 @@ async fn enforce_message(
     false
 }
 
-/// Route one parsed command. Returns whether any handler claimed it;
-/// unclaimed (unknown) commands stay silent by design.
-///
-/// Routing notes:
-/// - play/admins entry points return `()` and claim their names outright,
-///   so their command lists live here.
-/// - sudo/tools/manage handlers match names themselves and return `bool`,
-///   so their commands need no router list — fall-through reaches them.
-///   That is also how `disable/enable/disabled` (tools or manage) and the
-///   rest of the tools family (`privacy`, `reload`, `admincache`, `hot`,
-///   `topplayed`, `lyricsstatus/lyricson/.../lyricsfind`) route.
+/// Route non-playback commands after the ordered music dispatcher.
 async fn dispatch_command(
     bot: &Bot,
     msg: &Message,
@@ -764,16 +757,6 @@ async fn dispatch_command(
     args: &str,
     resolved_key: &str,
 ) -> ResponseResult<bool> {
-    // 1. Play commands (supports localized aliases from strings/cmds/*.yml)
-    if matches!(
-        cmd,
-        "play" | "vplay" | "playforce" | "vplayforce" | "cplay" | "cvplay" | "cplayforce"
-            | "cvplayforce" | "stream" | "cstream" | "streamforce" | "cstreamforce"
-    ) || matches!(resolved_key, "PLAY_COMMAND" | "STREAM_COMMAND")
-    {
-        play::handle_play_command(bot, msg, state, cmd, args).await?;
-        return Ok(true);
-    }
     if cmd == "channelplay" || resolved_key == "CHANNELPLAY_COMMAND" {
         play::handle_channelplay(bot, msg, state, args).await?;
         return Ok(true);
@@ -787,53 +770,13 @@ async fn dispatch_command(
         return Ok(true);
     }
 
-    // 2. Mute split: bare `/mute` / `/unmute` = VC audio (admins);
-    //    with a reply target or any user arg = chat mute (manage).
-    //    `/cmute` / `/cunmute` / `/vcmute` / `/vcunmute` are always VC.
-    let is_plain_mute = matches!(cmd, "mute" | "unmute")
-        || (matches!(resolved_key, "MUTE_COMMAND" | "UNMUTE_COMMAND")
-            && !matches!(cmd, "cmute" | "cunmute" | "vcmute" | "vcunmute"));
-    if is_plain_mute {
-        // Normalize a localized alias that canonicalization missed.
-        let mute_cmd = if cmd == "unmute" || resolved_key == "UNMUTE_COMMAND" {
-            "unmute"
-        } else {
-            "mute"
-        };
-        let has_target = msg
-            .reply_to_message()
-            .map(|r| r.from.is_some())
-            .unwrap_or(false)
-            || !args.trim().is_empty();
-        if has_target {
-            return manage::handle_manage_command(bot, msg, state, mute_cmd, args).await;
-        }
-        admins::handle_admin_music_command(bot, msg, state, mute_cmd, args).await?;
-        return Ok(true);
+    // Bare /mute and /unmute were claimed by the music dispatcher.
+    if matches!(cmd, "mute" | "unmute") {
+        return manage::handle_manage_command(bot, msg, state, cmd, args).await;
     }
-
-    // 3. Playback admin controls (+ reboot / active-call listings)
-    if matches!(
-        cmd,
-        "pause" | "cpause" | "resume" | "cresume" | "skip" | "cskip" | "stop" | "end"
-            | "cstop" | "cend" | "shuffle" | "cshuffle" | "loop" | "cloop" | "seek"
-            | "cseek" | "seekback" | "cseekback" | "vcmute" | "cmute" | "vcunmute"
-            | "cunmute" | "voteskip" | "auth" | "unauth" | "authusers" | "reboot"
-            | "activevoice" | "activevc" | "activevideo" | "activevd" | "ac"
-    ) || matches!(
-        resolved_key,
-        "PAUSE_COMMAND"
-            | "RESUME_COMMAND"
-            | "SKIP_COMMAND"
-            | "STOP_COMMAND"
-            | "SHUFFLE_COMMAND"
-            | "LOOP_COMMAND"
-            | "SEEK_COMMAND"
-            | "SEEK_BACK_COMMAND"
-            | "AUTH_COMMAND"
-            | "UNAUTH_COMMAND"
-            | "AUTHUSERS_COMMAND"
-    ) {
+    if matches!(cmd, "auth" | "unauth" | "authusers" | "reboot"
+        | "activevoice" | "activevc" | "activevideo" | "activevd" | "ac")
+    {
         admins::handle_admin_music_command(bot, msg, state, cmd, args).await?;
         return Ok(true);
     }
@@ -841,13 +784,8 @@ async fn dispatch_command(
     // 4. Play-family panels with their own bool entry points.
     if matches!(
         cmd,
-        "playlist" | "deleteplaylist" | "delplaylist" | "playplaylist" | "vplayplaylist"
-    ) && play::handle_playlist_command(bot, msg, state, cmd, args).await?
-    {
-        return Ok(true);
-    }
-    if matches!(cmd, "radio" | "cradio" | "streamstation" | "radioplayforce")
-        && play::handle_radio_command(bot, msg, state, cmd, args).await?
+        "playlist" | "deleteplaylist" | "delplaylist"
+    ) && play::handle_playlist_command(msg, state, cmd, args).await?
     {
         return Ok(true);
     }
@@ -888,7 +826,7 @@ async fn handle_channel_post(msg: Message, state: Arc<AppState>) -> ResponseResu
     Ok(())
 }
 
-async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>, audit: AuditLog) -> ResponseResult<()> {
+async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>, audit: AuditLog, music: PlaybackCommands) -> ResponseResult<()> {
     let chat_id = msg.chat.id.0;
     // Service events need no sender and must bypass command/lock filters.
     if msg.video_chat_ended().is_some() {
@@ -945,16 +883,23 @@ async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>, audit: Aud
 
     // Maintenance / blacklisted chat / private-bot mode. Owner/sudo bypass.
     if !privileged {
-        if state.db.maintenance_mode.load(std::sync::atomic::Ordering::Relaxed) {
-            return Ok(());
-        }
         if state.db.is_blacklisted_chat(chat_id) {
             return Ok(());
         }
-        if state.config.private_bot_mode
-            && is_group
-            && !state.db.private_chats_cache_contains(chat_id)
-        {
+        let maintenance = state.db.maintenance_mode.load(std::sync::atomic::Ordering::Relaxed);
+        let private = state.config.private_bot_mode && is_group && !state.db.private_chats_cache_contains(chat_id);
+        if maintenance || private {
+            let text = msg.text().or_else(|| msg.caption()).unwrap_or_default();
+            if let Some((raw, args, mention)) = parse_command_full(text) {
+                let cmd = state.i18n.canonical_command(&raw).unwrap_or(&raw);
+                let for_us = mention.as_ref().is_none_or(|name|
+                    state.bot_info.read().is_ok_and(|me| me.matches_username(name)));
+                if for_us && playback::action(cmd, &args, &msg).is_some() {
+                    let lang = state.db.get_lang(chat_id).await;
+                    let text = t(&state, &lang, if maintenance { "cb_maintenance" } else { "music_private" });
+                    state.tg_rich.command_reply(chat_id, msg.id.0, &text).await;
+                }
+            }
             return Ok(());
         }
     }
@@ -1236,6 +1181,7 @@ async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>, audit: Aud
 
     // ── Commands ──
     if let Some((raw_cmd, args, mention)) = parse_command_full(text) {
+        let addressed = mention.is_some();
         if let Some(mention) = mention {
             if !state.bot_info.read().is_ok_and(|me| me.matches_username(&mention)) {
                 return Ok(()); // command addressed to another bot
@@ -1284,8 +1230,21 @@ async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>, audit: Aud
             return Ok(());
         }
 
-        let handled =
-            dispatch_command(&bot, &msg, &state, &cmd, &args, resolved_key).await?;
+        let handled = if let Some(action) = playback::action(&cmd, &args, &msg) {
+            music.submit(&bot, &msg, &state, &cmd, &args, action).await;
+            true
+        } else {
+            match dispatch_command(&bot, &msg, &state, &cmd, &args, resolved_key).await {
+                Ok(handled) => handled,
+                Err(err) => {
+                    tracing::warn!("Telegram command handler failed in {chat_id}: {err}");
+                    let lang = state.db.get_lang(chat_id).await;
+                    let text = tf(&state, &lang, "music_failed", &[&escape_html(&cmd)]);
+                    state.tg_rich.command_reply(chat_id, msg.id.0, &text).await;
+                    return Ok(());
+                }
+            }
+        };
         if handled && state.logger_enabled() && cmd != "logger" {
             info!("command chat={chat_id} user={sender_id} cmd=/{cmd} group={is_group}");
             audit.command(chat_id, sender_id, &cmd);
@@ -1300,7 +1259,12 @@ async fn handle_message(bot: Bot, msg: Message, state: Arc<AppState>, audit: Aud
                     .await;
                 return Ok(());
             }
-            // Unknown command: stay silent (no spam).
+            // In groups, unaddressed commands may belong to another bot.
+            if text.trim_start().starts_with('/') && (addressed || msg.chat.is_private()) {
+                let lang = state.db.get_lang(chat_id).await;
+                state.tg_rich.command_reply(chat_id, msg.id.0, &t(&state, &lang, "command_unknown")).await;
+            }
+            return Ok(());
         }
 
         // Post-process command-message cleanup (Python watchers ran after
@@ -1579,7 +1543,7 @@ async fn handle_chat_join_request(
 
 // ── Callbacks / inline ──────────────────────────────────────────────────
 
-async fn handle_callback(bot: Bot, q: CallbackQuery, state: Arc<AppState>) -> ResponseResult<()> {
+async fn handle_callback(bot: Bot, q: CallbackQuery, state: Arc<AppState>, music: PlaybackCommands) -> ResponseResult<()> {
     let lang = match q.regular_message() {
         Some(m) => state.db.get_lang(m.chat.id.0).await,
         None => "en".to_string(),
@@ -1722,6 +1686,23 @@ async fn handle_callback(bot: Bot, q: CallbackQuery, state: Arc<AppState>) -> Re
             return Ok(());
         }
 
+        if let Some((cmd, args, action)) = playback::button_action(data) {
+            // The callback's chat and the clicker's actual user ID determine
+            // the target and permission check, never IDs embedded in data.
+            let Some(mut msg) = q.regular_message().cloned() else {
+                let _ = state.tg_rich.answer_callback(&q.id.0, Some(&t(&state, &lang, "music_changed")), true).await;
+                return Ok(());
+            };
+            if action == playback::Action::Control &&
+                state.panels.active.get(&msg.chat.id.0).is_some_and(|panel| panel.message_id != msg.id.0) {
+                let _ = state.tg_rich.answer_callback(&q.id.0, Some(&t(&state, &lang, "music_changed")), true).await;
+                return Ok(());
+            }
+            let _ = state.tg_rich.answer_callback(&q.id.0, None, false).await;
+            msg.from = Some(q.from.clone());
+            music.submit(&bot, &msg, &state, cmd, &args, action).await;
+            return Ok(());
+        }
         if data == "close" {
             if let Some(msg) = q.regular_message() {
                 let chat_id = msg.chat.id.0;

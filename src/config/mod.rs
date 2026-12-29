@@ -32,6 +32,7 @@ pub struct AppConfig {
 
     // --- Owner & Logging ---
     pub logger_id: i64,
+    pub logger_thread_id: Option<i32>,
     pub owner_ids: Vec<u64>,
 
     // --- Assistant String Sessions ---
@@ -213,6 +214,10 @@ impl AppConfig {
         };
 
         let logger_id = get_str("LOGGER_ID").parse::<i64>().unwrap_or(0);
+        let logger_thread_id = get_opt("LOGGER_THREAD_ID").map(|raw| {
+            raw.parse::<i32>().ok().filter(|id| *id > 0)
+                .ok_or(ConfigError::InvalidInt("LOGGER_THREAD_ID", raw))
+        }).transpose()?;
         let owner_ids = parse_u64_list(&get_str("OWNER_ID"));
 
         // Preserve STRING_SESSIONS (comma-separated) + fallback STRING_SESSION..STRING_SESSION5 + STRING1..2
@@ -301,6 +306,7 @@ impl AppConfig {
             mongo_db_uri,
             mongo_db_name,
             logger_id,
+            logger_thread_id,
             owner_ids,
             string_sessions,
             assistant_workers: get_usize("ASSISTANT_WORKERS", 4).max(1),
@@ -454,11 +460,13 @@ mod tests {
         map.insert("MONGO_DB_URI", "mongodb://localhost:27017");
         map.insert("OWNER_ID", "111, 222 333");
         map.insert("LOGGER_ID", "-1001234567890");
+        map.insert("LOGGER_THREAD_ID", "78");
         map.insert("STRING_SESSIONS", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA, BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB");
         map.insert("MEDIA_API_KEY", "aoi_music_secret");
 
         let cfg = AppConfig::from_lookup(|k| map.get(k).map(|v| (*v).to_string())).unwrap();
         assert_eq!(cfg.api_id, 123456);
+        assert_eq!(cfg.logger_thread_id, Some(78));
         assert_eq!(cfg.mongo_db_name, "queen");
         assert_eq!(cfg.owner_ids, vec![111, 222, 333]);
         assert_eq!(cfg.string_sessions.len(), 2);

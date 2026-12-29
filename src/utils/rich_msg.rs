@@ -1,4 +1,4 @@
-//! Telegram Bot API 9.4+ rich message & styled custom-emoji inline button client.
+//! Telegram Bot API 10.5 rich message & styled custom-emoji inline button client.
 //!
 //! 1:1 port of `AoiMusic/utils/rich_msg.py`:
 //! - Inline buttons with `style` (`"primary"` blue, `"success"` green, `"danger"` red).
@@ -9,7 +9,7 @@
 //!   `editMessageCaption`, `editMessageReplyMarkup`, `deleteMessage`, `answerCallbackQuery`,
 //!   and `getUserProfilePhotos`/`getFile` for caching the bot's own avatar.
 
-use crate::utils::premium_emoji::fallback_emoji;
+use crate::utils::premium_emoji::{escape_html, fallback_emoji};
 use anyhow::{anyhow, Result};
 use dashmap::DashMap;
 use once_cell::sync::Lazy;
@@ -176,21 +176,19 @@ pub fn keyboard_to_json(rows: &RichKeyboard) -> Value {
 
 /// Format a Python-style `{0}`, `{1}`, `{}` template string from `strings/langs/*.yml`.
 pub fn format_lang(template: &str, args: &[&str]) -> String {
-    let mut out = template.to_string();
-    for (i, arg) in args.iter().enumerate() {
-        let indexed = format!("{{{i}}}");
-        if out.contains(&indexed) {
-            out = out.replace(&indexed, arg);
-        }
-    }
-    for arg in args {
-        if let Some(pos) = out.find("{}") {
-            out.replace_range(pos..pos + 2, arg);
+    // Substitute once. A user name or title containing "{1}" or "{}"
+    // must not be processed again as part of the template.
+    static SLOT: Lazy<Regex> = Lazy::new(|| Regex::new(r"\{([0-9]*)\}").unwrap());
+    let mut sequential = args.iter();
+    SLOT.replace_all(template, |caps: &regex::Captures<'_>| {
+        let value = if caps[1].is_empty() {
+            sequential.next()
         } else {
-            break;
-        }
-    }
-    out
+            caps[1].parse::<usize>().ok().and_then(|i| args.get(i))
+        };
+        value.copied().unwrap_or(&caps[0]).to_string()
+    })
+    .into_owned()
 }
 
 static RE_MD_LINK: Lazy<Regex> =
@@ -249,7 +247,10 @@ pub fn truncate_html(html: &str, limit: usize) -> String {
         } else if chars[i] == '&' {
             // Entity: &name; / &#123; / &#x1F600; (bounded scan).
             let mut j = i + 1;
-            while j < chars.len() && j - i <= 10 && (chars[j].is_ascii_alphanumeric() || chars[j] == '#') {
+            while j < chars.len()
+                && j - i <= 10
+                && (chars[j].is_ascii_alphanumeric() || chars[j] == '#')
+            {
                 j += 1;
             }
             if j < chars.len() && chars[j] == ';' && j > i + 1 {
@@ -291,9 +292,8 @@ pub fn truncate_html(html: &str, limit: usize) -> String {
     let mut out = String::new();
     let mut out_len = 0usize;
     let mut stack: Vec<String> = Vec::new();
-    let closing_len = |stack: &[String]| -> usize {
-        stack.iter().map(|n| n.chars().count() + 3).sum()
-    };
+    let closing_len =
+        |stack: &[String]| -> usize { stack.iter().map(|n| n.chars().count() + 3).sum() };
     for tok in &tokens {
         let tok_len = tok.chars().count();
         match tag_name(tok) {
@@ -313,7 +313,8 @@ pub fn truncate_html(html: &str, limit: usize) -> String {
             }
             Some((false, name, self_closing)) => {
                 let opens = !self_closing && !VOID_TAGS.contains(&name.as_str());
-                let reserve = 1 + closing_len(&stack) + if opens { name.chars().count() + 3 } else { 0 };
+                let reserve =
+                    1 + closing_len(&stack) + if opens { name.chars().count() + 3 } else { 0 };
                 if out_len + tok_len + reserve > limit {
                     break;
                 }
@@ -347,6 +348,90 @@ fn url_host(url: &str) -> &str {
     rest.split(['/', '?', '#']).next().unwrap_or("")
 }
 
+/// Build a compact native table. Cells and headings are always plain data.
+pub fn rich_table<const N: usize>(
+    headers: [&str; N],
+    rows: impl IntoIterator<Item = [String; N]>,
+) -> String {
+    let mut html = String::from("<table bordered striped compact><tr>");
+    for header in headers {
+        html.push_str(&format!(
+            "<th>{}</th>",
+            escape_html(header.trim_end_matches([' ', ':']))
+        ));
+    }
+    html.push_str("</tr>");
+    for row in rows {
+        html.push_str("<tr>");
+        for cell in row {
+            html.push_str(&format!("<td>{}</td>", escape_html(&cell)));
+        }
+        html.push_str("</tr>");
+    }
+    html.push_str("</table>");
+    html
+}
+
+/// Convert the bot's existing localized HTML captions into native blocks.
+/// Never split arbitrary formatted content across tags.
+pub fn rich_section(caption: &str) -> String {
+    let body = caption.trim();
+    let body = body
+        .strip_prefix("<blockquote>")
+        .and_then(|s| s.strip_suffix("</blockquote>"))
+        .unwrap_or(body);
+    let Some((title, rest)) = body.split_once("\n\n") else {
+        return format!("<aside>{}</aside>", body.replace('\n', "<br>"));
+    };
+    if title.contains('\n') || title.contains("<blockquote") || title.contains("<pre>") {
+        return body.replace('\n', "<br>");
+    }
+    let heading = format!("<h2>{title}</h2>");
+    // Stats/health panels use one labeled value per line in all locales.
+    if let Some(metrics) = rest
+        .strip_prefix("<blockquote>")
+        .and_then(|s| s.strip_suffix("</blockquote>"))
+    {
+        let rows: Option<String> = metrics
+            .lines()
+            .map(|line| {
+                let (key, value) = line.split_once("</b> ")?;
+                if !key.contains("<b>") || !value.starts_with("<code>") {
+                    return None;
+                }
+                Some(format!("<tr><td>{key}</b></td><td>{value}</td></tr>"))
+            })
+            .collect();
+        if let Some(rows) = rows {
+            return format!("{heading}<table bordered striped compact>{rows}</table>");
+        }
+    }
+    let content = rest.replace('\n', "<br>");
+    if content.contains("<blockquote") || content.contains("<pre>") {
+        format!("{heading}{content}")
+    } else {
+        format!("{heading}<p>{content}</p>")
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Telegram API {method} failed: {description}")]
+struct ApiFailure {
+    method: String,
+    code: i64,
+    description: String,
+}
+
+pub(crate) fn rich_rejected(err: &anyhow::Error) -> bool {
+    // Retry only explicit rejections. Retrying timeouts can double-post.
+    err.downcast_ref::<ApiFailure>()
+        .is_some_and(|e| matches!(e.code, 400 | 404))
+}
+
+fn reply_parameters(message_id: i32) -> Value {
+    json!({"message_id": message_id, "allow_sending_without_reply": true})
+}
+
 #[derive(Clone)]
 pub struct TgRichClient {
     http: reqwest::Client,
@@ -374,6 +459,13 @@ impl TgRichClient {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn mock(server: &wiremock::MockServer) -> Self {
+        let mut tg = Self::new("test".into());
+        tg.api_base = server.uri();
+        tg
+    }
+
     fn track_photo(&self, chat_id: i64, message_id: i32, is_photo: bool) {
         if self.msg_is_photo.len() > 4096 {
             self.msg_is_photo.clear();
@@ -387,8 +479,18 @@ impl TgRichClient {
 
     async fn post_json(&self, method: &str, payload: &Value) -> Result<Value> {
         let url = format!("{}/{method}", self.api_base);
-        let resp = self.http.post(&url).json(payload).send().await.map_err(|e| anyhow!("telegram request failed: {}", e.without_url()))?;
-        let val: Value = resp.json().await.map_err(|e| anyhow!("telegram response parse failed: {}", e.without_url()))?;
+        let resp = self
+            .http
+            .post(&url)
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| anyhow!("telegram request failed: {}", e.without_url()))?;
+        let status = resp.status().as_u16();
+        let val: Value = resp
+            .json()
+            .await
+            .map_err(|e| anyhow!("telegram response parse failed: {}", e.without_url()))?;
         if val.get("ok").and_then(Value::as_bool) == Some(true) {
             Ok(val.get("result").cloned().unwrap_or(Value::Null))
         } else {
@@ -396,24 +498,141 @@ impl TgRichClient {
                 .get("description")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown telegram api error");
-            Err(anyhow!("Telegram API {method} failed: {desc}"))
+            Err(ApiFailure {
+                method: method.to_owned(),
+                code: val["error_code"].as_i64().unwrap_or(i64::from(status)),
+                description: desc.to_owned(),
+            }
+            .into())
         }
     }
 
-    pub async fn send_rich_panel(&self, chat_id: i64, html: &str) -> Result<i32> {
-        let result = self.post_json("sendRichMessage", &json!({
-            "chat_id": chat_id, "rich_message": { "html": html }
-        })).await?;
-        result["message_id"].as_i64()
+    /// Bot API 10.5 returns BotFullInfo. The primary username is optional,
+    /// and commands can be addressed to any of the bot's active usernames.
+    pub async fn bot_info(&self) -> Result<crate::core::BotInfo> {
+        #[derive(Deserialize)]
+        struct BotFullInfo {
+            id: u64,
+            first_name: String,
+            username: Option<String>,
+            #[serde(default)]
+            active_usernames: Vec<String>,
+        }
+        let info: BotFullInfo = serde_json::from_value(self.post_json("getMe", &json!({})).await?)?;
+        let username = info
+            .username
+            .filter(|name| !name.is_empty())
+            .or_else(|| info.active_usernames.first().cloned())
+            .ok_or_else(|| anyhow!("getMe returned no active bot username for deep links"))?;
+        Ok(crate::core::BotInfo {
+            id: info.id,
+            username,
+            active_usernames: info.active_usernames,
+            name: info.first_name,
+        })
+    }
+
+    /// Playback authorization depends on the real message chat. Preserve
+    /// privacy, inline mode, and every other unrelated BotFather setting.
+    pub async fn configure_callbacks(&self) -> Result<()> {
+        self.post_json("setMySettings", &json!({"callback_query_mode": "default"}))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn send_log(&self, chat_id: i64, thread: Option<i32>, html: &str) -> Result<()> {
+        if chat_id == 0 {
+            return Err(anyhow!("LOGGER_ID = 0"));
+        }
+        let mut payload = json!({
+            "chat_id": chat_id, "text": html, "parse_mode": "HTML",
+            "disable_notification": true, "link_preview_options": {"is_disabled": true}
+        });
+        if let Some(id) = thread {
+            payload["message_thread_id"] = json!(id);
+        }
+        self.post_json("sendMessage", &payload).await?;
+        Ok(())
+    }
+
+    pub async fn send_rich_message(
+        &self,
+        chat_id: i64,
+        html: &str,
+        kb: Option<&RichKeyboard>,
+        reply: Option<i32>,
+    ) -> Result<i32> {
+        let mut payload = json!({"chat_id": chat_id, "rich_message": {"html": html}});
+        if let Some(kb) = kb {
+            payload["reply_markup"] = keyboard_to_json(kb);
+        }
+        if let Some(id) = reply {
+            payload["reply_parameters"] = reply_parameters(id);
+        }
+        let result = self.post_json("sendRichMessage", &payload).await?;
+        result["message_id"]
+            .as_i64()
             .and_then(|id| i32::try_from(id).ok())
             .ok_or_else(|| anyhow!("sendRichMessage returned no message id"))
     }
 
-    pub async fn edit_rich_panel(&self, chat_id: i64, message_id: i32, html: &str) -> Result<()> {
-        self.post_json("editMessageText", &json!({
+    pub async fn send_card(
+        &self,
+        chat_id: i64,
+        html: &str,
+        fallback: &str,
+        kb: Option<&RichKeyboard>,
+        reply: Option<i32>,
+    ) -> Result<i32> {
+        match self.send_rich_message(chat_id, html, kb, reply).await {
+            Err(e) if rich_rejected(&e) => {
+                debug!("Using text fallback in {chat_id}: {e}");
+                self.send_message(chat_id, fallback, kb, reply, true).await
+            }
+            result => result,
+        }
+    }
+
+    pub async fn edit_rich_panel(
+        &self,
+        chat_id: i64,
+        message_id: i32,
+        html: &str,
+        kb: Option<&RichKeyboard>,
+    ) -> Result<()> {
+        let mut payload = json!({
             "chat_id": chat_id, "message_id": message_id, "rich_message": { "html": html }
-        })).await?;
-        Ok(())
+        });
+        if let Some(kb) = kb {
+            payload["reply_markup"] = keyboard_to_json(kb);
+        }
+        match self.post_json("editMessageText", &payload).await {
+            Ok(_) => Ok(()),
+            Err(e) if e.to_string().contains("message is not modified") => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn edit_card(
+        &self,
+        chat_id: i64,
+        message_id: i32,
+        html: &str,
+        fallback: &str,
+        kb: Option<&RichKeyboard>,
+    ) -> Result<()> {
+        if !self
+            .msg_is_photo
+            .get(&(chat_id, message_id))
+            .is_some_and(|v| *v)
+        {
+            match self.edit_rich_panel(chat_id, message_id, html, kb).await {
+                Err(e) if rich_rejected(&e) => debug!("Using text edit in {chat_id}: {e}"),
+                result => return result,
+            }
+        }
+        self.edit_message(chat_id, message_id, fallback, kb, None)
+            .await
     }
 
     pub async fn send_message(
@@ -428,19 +647,16 @@ impl TgRichClient {
             "chat_id": chat_id,
             "text": truncate_html(html, 4096),
             "parse_mode": "HTML",
-            "disable_web_page_preview": disable_web_page_preview,
+            "link_preview_options": {"is_disabled": disable_web_page_preview},
         });
         if let Some(kb) = keyboard {
             payload["reply_markup"] = keyboard_to_json(kb);
         }
         if let Some(reply_id) = reply_to_message_id {
-            payload["reply_to_message_id"] = json!(reply_id);
+            payload["reply_parameters"] = reply_parameters(reply_id);
         }
         let res = self.post_json("sendMessage", &payload).await?;
-        let msg_id = res
-            .get("message_id")
-            .and_then(Value::as_i64)
-            .unwrap_or(0) as i32;
+        let msg_id = res.get("message_id").and_then(Value::as_i64).unwrap_or(0) as i32;
         if msg_id > 0 {
             self.track_photo(chat_id, msg_id, false);
         }
@@ -466,7 +682,7 @@ impl TgRichClient {
             payload["reply_markup"] = keyboard_to_json(kb);
         }
         if let Some(reply_id) = reply_to_message_id {
-            payload["reply_to_message_id"] = json!(reply_id);
+            payload["reply_parameters"] = reply_parameters(reply_id);
         }
         let res = self.post_json("sendPhoto", &payload).await?;
         Ok(self.photo_result(chat_id, &res))
@@ -496,7 +712,13 @@ impl TgRichClient {
         reply_to_message_id: Option<i32>,
     ) -> Result<i32> {
         Ok(self
-            .send_photo_value(chat_id, photo_url, caption_html, keyboard, reply_to_message_id)
+            .send_photo_value(
+                chat_id,
+                photo_url,
+                caption_html,
+                keyboard,
+                reply_to_message_id,
+            )
             .await?
             .0)
     }
@@ -532,7 +754,13 @@ impl TgRichClient {
         }
         // 2) URL — Telegram fetches it; cache the returned file_id.
         let url_err = match self
-            .send_photo_value(chat_id, photo_url, caption_html, keyboard, reply_to_message_id)
+            .send_photo_value(
+                chat_id,
+                photo_url,
+                caption_html,
+                keyboard,
+                reply_to_message_id,
+            )
             .await
         {
             Ok((msg_id, file_id)) => {
@@ -551,7 +779,15 @@ impl TgRichClient {
         match self.download_photo(photo_url).await {
             Ok((bytes, filename, mime)) => {
                 match self
-                    .send_photo_bytes(chat_id, bytes, &filename, &mime, caption_html, keyboard, reply_to_message_id)
+                    .send_photo_bytes(
+                        chat_id,
+                        bytes,
+                        &filename,
+                        &mime,
+                        caption_html,
+                        keyboard,
+                        reply_to_message_id,
+                    )
                     .await
                 {
                     Ok((msg_id, file_id)) => {
@@ -635,11 +871,20 @@ impl TgRichClient {
             form = form.text("reply_markup", keyboard_to_json(kb).to_string());
         }
         if let Some(reply_id) = reply_to_message_id {
-            form = form.text("reply_to_message_id", reply_id.to_string());
+            form = form.text("reply_parameters", reply_parameters(reply_id).to_string());
         }
         let url = format!("{}/sendPhoto", self.api_base);
-        let resp = self.http.post(&url).multipart(form).send().await.map_err(|e| anyhow!("telegram request failed: {}", e.without_url()))?;
-        let val: Value = resp.json().await.map_err(|e| anyhow!("telegram response parse failed: {}", e.without_url()))?;
+        let resp = self
+            .http
+            .post(&url)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| anyhow!("telegram request failed: {}", e.without_url()))?;
+        let val: Value = resp
+            .json()
+            .await
+            .map_err(|e| anyhow!("telegram response parse failed: {}", e.without_url()))?;
         if val.get("ok").and_then(Value::as_bool) == Some(true) {
             let res = val.get("result").cloned().unwrap_or(Value::Null);
             Ok(self.photo_result(chat_id, &res))
@@ -667,7 +912,15 @@ impl TgRichClient {
             .unwrap_or("card.png")
             .to_string();
         Ok(self
-            .send_photo_bytes(chat_id, bytes, &filename, "image/png", caption_html, keyboard, reply_to_message_id)
+            .send_photo_bytes(
+                chat_id,
+                bytes,
+                &filename,
+                "image/png",
+                caption_html,
+                keyboard,
+                reply_to_message_id,
+            )
             .await?
             .0)
     }
@@ -700,7 +953,7 @@ impl TgRichClient {
                     "message_id": message_id,
                     "text": truncate_html(html, 4096),
                     "parse_mode": "HTML",
-                    "disable_web_page_preview": true,
+                    "link_preview_options": {"is_disabled": true},
                 })
             };
             if let Some(kb) = keyboard {
@@ -745,7 +998,9 @@ impl TgRichClient {
                         }
                     }
                 } else {
-                    warn!("edit_message {primary_method} failed chat={chat_id} msg={message_id}: {e}");
+                    warn!(
+                        "edit_message {primary_method} failed chat={chat_id} msg={message_id}: {e}"
+                    );
                     Err(e)
                 }
             }
@@ -775,9 +1030,8 @@ impl TgRichClient {
             "chat_id": chat_id,
             "message_id": message_id,
         });
-        let _ = self.post_json("deleteMessage", &payload).await;
         self.msg_is_photo.remove(&(chat_id, message_id));
-        Ok(())
+        self.post_json("deleteMessage", &payload).await.map(|_| ())
     }
 
     pub async fn answer_callback(
@@ -820,12 +1074,22 @@ impl TgRichClient {
         let Some(fid) = file_id else {
             return Ok(false);
         };
-        let file_res = self.post_json("getFile", &json!({ "file_id": fid })).await?;
+        let file_res = self
+            .post_json("getFile", &json!({ "file_id": fid }))
+            .await?;
         let Some(file_path) = file_res.get("file_path").and_then(Value::as_str) else {
             return Ok(false);
         };
         let dl_url = format!("{}/{file_path}", self.file_base);
-        let bytes = self.http.get(&dl_url).send().await.map_err(|e| anyhow!("avatar download failed: {}", e.without_url()))?.bytes().await.map_err(|e| anyhow!("avatar download failed: {}", e.without_url()))?;
+        let bytes = self
+            .http
+            .get(&dl_url)
+            .send()
+            .await
+            .map_err(|e| anyhow!("avatar download failed: {}", e.without_url()))?
+            .bytes()
+            .await
+            .map_err(|e| anyhow!("avatar download failed: {}", e.without_url()))?;
         if bytes.len() < 256 {
             return Ok(false);
         }
@@ -842,17 +1106,190 @@ impl TgRichClient {
 mod tests {
     use super::*;
 
+    use wiremock::{
+        matchers::{body_partial_json, method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    #[test]
+    fn user_input_cannot_change_table_structure_or_template_slots() {
+        let html = rich_table(["A", "B"], [["<td>&".to_owned(), "रवि".to_owned()]]);
+        assert!(html.contains("<table bordered striped compact>"));
+        assert!(html.contains("<td>&lt;td&gt;&amp;</td><td>रवि</td>"));
+        assert_eq!(
+            format_lang("{0} · {1}", &["{1} {}", "name"]),
+            "{1} {} · name"
+        );
+    }
+
+    #[test]
+    fn health_panel_has_one_row_per_metric_in_every_language() {
+        let i18n = crate::utils::i18n::I18n::load("strings").unwrap();
+        assert_eq!(i18n.langs.len(), 7);
+        for lang in i18n.available_languages() {
+            let text = format_lang(&i18n.get(&lang, "ping_status_panel"), &["x"; 11]);
+            let html = rich_section(&text);
+            assert_eq!(html.matches("<tr>").count(), 5, "{lang}: {html}");
+            assert!(!html.contains('{'));
+        }
+    }
+
+    #[tokio::test]
+    async fn bot_full_info_supports_secondary_usernames_and_chat_callbacks() {
+        let server = MockServer::start().await;
+        let tg = TgRichClient::mock(&server);
+        Mock::given(path("/getMe"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"ok":true, "result":{
+                    "id":73, "first_name":"Aoi", "is_bot":true,
+                    "active_usernames":["PlayerBot","MusicAgent"], "has_topic_sidebar":true
+                }})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let info = tg.bot_info().await.unwrap();
+        assert!(info.matches_username("playerbot"));
+        assert!(info.matches_username("MUSICagent"));
+        assert!(!info.matches_username("OtherBot"));
+        Mock::given(path("/setMySettings"))
+            .and(wiremock::matchers::body_json(
+                json!({"callback_query_mode":"default"}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"ok":true,"result":true})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        tg.configure_callbacks().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rich_roundtrip_keeps_reply_and_controls() {
+        let server = MockServer::start().await;
+        let tg = TgRichClient::mock(&server);
+        let rows = vec![vec![pbtn("Back", "queue_back_timer g", None, None)]];
+        let body = "<h2>Queue</h2>";
+        for endpoint in ["sendRichMessage", "editMessageText"] {
+            Mock::given(method("POST"))
+                .and(path(format!("/{endpoint}")))
+                .and(body_partial_json(json!({
+                    "chat_id": -123, "rich_message": {"html": body},
+                    "reply_markup": keyboard_to_json(&rows)
+                })))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"ok":true,"result":{"message_id":9}})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let mid = tg
+            .send_card(-123, body, "Queue", Some(&rows), Some(7))
+            .await
+            .unwrap();
+        tg.edit_card(-123, mid, body, "Queue", Some(&rows))
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].body_json::<Value>().unwrap()["reply_parameters"],
+            reply_parameters(7)
+        );
+        assert_eq!(requests[1].body_json::<Value>().unwrap()["message_id"], 9);
+    }
+
+    #[tokio::test]
+    async fn only_explicit_rich_rejections_fall_back_to_text() {
+        for status in [400, 404, 429, 500] {
+            let server = MockServer::start().await;
+            let tg = TgRichClient::mock(&server);
+            Mock::given(path("/sendRichMessage"))
+                .respond_with(ResponseTemplate::new(status).set_body_json(json!({
+                    "ok":false, "error_code":status, "description":"rejected"
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let fallback = matches!(status, 400 | 404);
+            Mock::given(path("/sendMessage"))
+                .and(body_partial_json(json!({
+                    "text":"Queue", "reply_parameters":reply_parameters(7),
+                    "link_preview_options":{"is_disabled":true}
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "ok":true,"result":{"message_id":9}
+                })))
+                .expect(u64::from(fallback))
+                .mount(&server)
+                .await;
+            let result = tg
+                .send_card(-123, "<h2>Queue</h2>", "Queue", None, Some(7))
+                .await;
+            assert_eq!(result.is_ok(), fallback);
+        }
+    }
+
+    #[tokio::test]
+    async fn logs_use_the_configured_group_and_optional_topic_and_report_failures() {
+        let server = MockServer::start().await;
+        let tg = TgRichClient::mock(&server);
+        assert!(tg.send_log(0, None, "probe").await.is_err());
+        Mock::given(path("/sendMessage"))
+            .and(body_partial_json(json!({
+                "chat_id":-100123, "message_thread_id":33, "disable_notification":true,
+                "text":"probe", "parse_mode":"HTML"
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok":true,"result":{}})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        tg.send_log(-100123, Some(33), "probe").await.unwrap();
+        Mock::given(path("/sendMessage"))
+            .and(body_partial_json(json!({"chat_id":-100456})))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+                "ok":false,"description":"Forbidden: bot was kicked"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let error = tg.send_log(-100456, None, "probe").await.unwrap_err();
+        assert!(error.to_string().contains("bot was kicked"));
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1]
+            .body_json::<Value>()
+            .unwrap()
+            .get("message_thread_id")
+            .is_none());
+    }
+
     #[test]
     fn callback_notifications_fit_long_song_titles() {
         assert_eq!(callback_text("🎵 Track"), "🎵 Track");
-        assert_eq!(callback_text(&"🎵".repeat(201)), format!("{}…", "🎵".repeat(199)));
+        assert_eq!(
+            callback_text(&"🎵".repeat(201)),
+            format!("{}…", "🎵".repeat(199))
+        );
     }
 
     #[test]
     fn buttons_use_normal_emoji_and_labels_never_blank() {
         let kb: RichKeyboard = vec![
-            vec![pbtn_icon("ADMIN Pp|-1001", Some(BtnStyle::Primary), "PAUSE")],
-            vec![pbtn("ᴄʟᴏsᴇ", "close", Some(BtnStyle::Danger), Some("CLOSE"))],
+            vec![pbtn_icon(
+                "ADMIN Pp|-1001",
+                Some(BtnStyle::Primary),
+                "PAUSE",
+            )],
+            vec![pbtn(
+                "ᴄʟᴏsᴇ",
+                "close",
+                Some(BtnStyle::Danger),
+                Some("CLOSE"),
+            )],
             vec![pbtn("", "noop", None, None)],
         ];
         let v = keyboard_to_json(&kb);
@@ -870,7 +1307,10 @@ mod tests {
 
     #[test]
     fn truncate_html_closes_tags_and_keeps_entities() {
-        let html = format!("<blockquote><b>{}</b> &amp; more</blockquote>", "x".repeat(2000));
+        let html = format!(
+            "<blockquote><b>{}</b> &amp; more</blockquote>",
+            "x".repeat(2000)
+        );
         let out = truncate_html(&html, 1024);
         assert!(out.chars().count() <= 1024, "len {}", out.chars().count());
         assert!(out.ends_with("</b></blockquote>"), "{out}");
@@ -881,10 +1321,16 @@ mod tests {
         assert!(!out2.contains("&am…") && !out2.contains("&…"), "{out2}");
         // Short input untouched; tg-emoji tags close too.
         assert_eq!(truncate_html("<b>hi</b>", 1024), "<b>hi</b>");
-        let html3 = format!("<tg-emoji emoji-id=\"123\">🎵</tg-emoji>{}", "z".repeat(2000));
+        let html3 = format!(
+            "<tg-emoji emoji-id=\"123\">🎵</tg-emoji>{}",
+            "z".repeat(2000)
+        );
         let out3 = truncate_html(&html3, 100);
         assert!(out3.chars().count() <= 100);
-        assert!(out3.contains("</tg-emoji>") || !out3.contains("<tg-emoji"), "{out3}");
+        assert!(
+            out3.contains("</tg-emoji>") || !out3.contains("<tg-emoji"),
+            "{out3}"
+        );
     }
 
     #[test]

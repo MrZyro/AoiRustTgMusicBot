@@ -9,6 +9,7 @@ use base64::Engine;
 use dashmap::DashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(feature = "mtproto")]
 use std::time::Duration;
 use std::sync::Arc;
 use thiserror::Error;
@@ -117,6 +118,8 @@ pub struct AssistantManager {
     clients: Arc<DashMap<usize, ferogram::Client>>,
     #[cfg(feature = "mtproto")]
     shutdowns: Arc<DashMap<usize, ferogram::ShutdownToken>>,
+    #[cfg(feature = "voice-native")]
+    pub(super) calls: Arc<DashMap<usize, Arc<tgcalls::Calls>>>,
 }
 
 impl AssistantManager {
@@ -164,6 +167,8 @@ impl AssistantManager {
             clients: Arc::new(DashMap::new()),
             #[cfg(feature = "mtproto")]
             shutdowns: Arc::new(DashMap::new()),
+            #[cfg(feature = "voice-native")]
+            calls: Arc::new(DashMap::new()),
         }
     }
 
@@ -211,8 +216,6 @@ impl AssistantManager {
                 .api_id(effective_api_id as i32)
                 .api_hash(api_hash)
                 .session_backend(backend)
-                // Drain task (below) consumes instantly, so the default
-                // 2048-slot update queue is wasted RAM per assistant.
                 .update_queue_capacity(256)
                 .connect();
             match tokio::time::timeout(Duration::from_secs(30), connect_fut).await {
@@ -232,33 +235,31 @@ impl AssistantManager {
                                 inst.index, decoded.dc_id, inst.user_id.load(Ordering::Relaxed)
                             );
                             self.shutdowns.insert(inst.index, shutdown);
-                            // BACKPRESSURE fix: ferogram queues every MTProto
-                            // update (all messages/typing/VC events in every
-                            // group the assistant sits in) into a bounded
-                            // channel. With no consumer it fills up and then
-                            // drops + warns on every update forever
-                            // ("update channel is full; dropping update").
-                            // No feature consumes assistant updates yet (bot
-                            // commands come via teloxide, voice events via
-                            // tgcalls), so drain and discard. This task is
-                            // the ONE allowed stream_updates() consumer per
-                            // client — a future real handler must replace
-                            // this loop, not add a second consumer. The
-                            // stream ends (None) on disconnect, so no
-                            // separate cancellation is needed.
-                            let drain_client = client.clone();
-                            let drain_index = inst.index;
-                            tokio::spawn(async move {
-                                let mut stream = drain_client.stream_updates();
-                                while stream.next().await.is_some() {
-                                    // Discard: see comment above.
-                                }
-                                info!(
-                                    "Assistant #{drain_index} update drain ended (disconnected)"
-                                );
-                            });
-                            self.clients.insert(inst.index, client);
+                            // Ferogram has ONE update receiver. Route raw group-call
+                            // updates through the same Calls instance used for playback.
+                            // Discarding them hides GroupCallDiscarded and self-leave.
+                            #[cfg(feature = "voice-native")]
+                            let dispatcher = {
+                                let calls = tgcalls::Calls::new(client.clone());
+                                let mut dispatcher = ferogram::filters::Dispatcher::new();
+                                dispatcher.middleware(calls.clone());
+                                self.calls.insert(inst.index, Arc::new(calls));
+                                dispatcher
+                            };
+                            self.clients.insert(inst.index, client.clone());
                             inst.healthy.store(true, Ordering::SeqCst);
+                            let instance = Arc::clone(inst);
+                            tokio::spawn(async move {
+                                let mut stream = client.stream_updates();
+                                while let Some(update) = stream.next().await {
+                                    #[cfg(feature = "voice-native")]
+                                    dispatcher.dispatch(update).await;
+                                    #[cfg(not(feature = "voice-native"))]
+                                    let _ = update;
+                                }
+                                instance.healthy.store(false, Ordering::SeqCst);
+                                warn!("Assistant #{} update stream disconnected", instance.index);
+                            });
                         }
                         Ok(Err(e)) => {
                             warn!("Assistant #{} session NOT authorized ({e}) — string session is revoked/expired, generate a new one", inst.index);

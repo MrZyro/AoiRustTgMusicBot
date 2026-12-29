@@ -64,9 +64,13 @@
       "required": true
     },
     "LOGGER_ID": {
-      "description": "Private Log Group ID (bot & assistant must be admins with voice chat enabled)",
+      "description": "Private log group ID. The bot needs permission to send messages.",
       "placeholder": "-1001234567890",
       "required": true
+    },
+    "LOGGER_THREAD_ID": {
+      "description": "Optional forum topic ID in the log group",
+      "required": false
     },
     "MEDIA_API_URL": {
       "description": "Aoi Music API base URL",

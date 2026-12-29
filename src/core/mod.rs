@@ -22,7 +22,15 @@ use std::time::Instant;
 pub struct BotInfo {
     pub id: u64,
     pub username: String,
+    pub active_usernames: Vec<String>,
     pub name: String,
+}
+
+impl BotInfo {
+    pub fn matches_username(&self, name: &str) -> bool {
+        self.username.eq_ignore_ascii_case(name)
+            || self.active_usernames.iter().any(|alias| alias.eq_ignore_ascii_case(name))
+    }
 }
 
 impl Default for BotInfo {
@@ -30,6 +38,7 @@ impl Default for BotInfo {
         Self {
             id: 0,
             username: "AoiMusicBot".to_string(),
+            active_usernames: Vec::new(),
             name: "AoiMusic".to_string(),
         }
     }
@@ -52,6 +61,14 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn logger_enabled(&self) -> bool {
+        self.config.logger_id != 0 && self.db.setting_bool(0, "logger", true)
+    }
+
+    pub async fn send_log(&self, text: &str) -> anyhow::Result<()> {
+        self.tg_rich.send_log(self.config.logger_id, self.config.logger_thread_id, text).await
+    }
+
     pub fn bot_username(&self) -> String {
         self.bot_info
             .read()

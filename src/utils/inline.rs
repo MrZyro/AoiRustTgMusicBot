@@ -446,11 +446,11 @@ pub fn back_stats_buttons(i18n: &I18n, lang: &str) -> RichKeyboard {
     ]]
 }
 
-pub fn queue_markup(i18n: &I18n, lang: &str, vidid: &str, cplay: &str) -> RichKeyboard {
+pub fn queue_markup(i18n: &I18n, lang: &str, cplay: &str) -> RichKeyboard {
     vec![vec![
         pbtn(
             i18n.get(lang, "QU_B_1"),
-            format!("GetQueued {cplay}|{vidid}"),
+            format!("GetQueued {cplay}"),
             Some(BtnStyle::Primary),
             Some("QUEUE_LIST"),
         ),
@@ -470,7 +470,7 @@ pub fn queue_back_markup(i18n: &I18n, lang: &str, cplay: &str) -> RichKeyboard {
     ]]
 }
 
-pub fn autoplay_markup(i18n: &I18n, lang: &str, chat_id: i64, enabled: bool) -> RichKeyboard {
+pub fn autoplay_markup(i18n: &I18n, lang: &str, scope: &str, enabled: bool) -> RichKeyboard {
     vec![
         vec![pbtn(
             if enabled {
@@ -478,7 +478,7 @@ pub fn autoplay_markup(i18n: &I18n, lang: &str, chat_id: i64, enabled: bool) -> 
             } else {
                 i18n.get(lang, "autoplay_turn_on")
             },
-            format!("AutoplayToggle|{chat_id}"),
+            format!("AutoplayToggle|{scope}"),
             Some(if enabled { BtnStyle::Danger } else { BtnStyle::Success }),
             Some(if enabled { "BAN_BLOCK" } else { "SPARKLES_AI" }),
         )],

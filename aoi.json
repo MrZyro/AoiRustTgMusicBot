@@ -64,13 +64,9 @@
       "required": true
     },
     "LOGGER_ID": {
-      "description": "Private log group ID. The bot needs permission to send messages.",
+      "description": "Private Log Group ID (bot & assistant must be admins with voice chat enabled)",
       "placeholder": "-1001234567890",
       "required": true
-    },
-    "LOGGER_THREAD_ID": {
-      "description": "Optional forum topic ID in the log group",
-      "required": false
     },
     "MEDIA_API_URL": {
       "description": "Aoi Music API base URL",
@@ -85,12 +81,12 @@
     },
     "SUPPORT_CHANNEL": {
       "description": "Updates channel URL",
-      "value": "https://t.me/Telegram",
+      "value": "https://t.me/aoinetwork",
       "required": false
     },
     "SUPPORT_GROUP": {
       "description": "Support group URL",
-      "value": "https://t.me/Telegram",
+      "value": "https://t.me/aoidevchat",
       "required": false
     },
     "SPOTIFY_CLIENT_ID": {

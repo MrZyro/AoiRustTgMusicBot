@@ -4,6 +4,7 @@
 
 use crate::core::music::{QueuedTrack, StreamKind};
 use crate::core::AppState;
+use crate::core::bot::{Answer, PlaybackRequest};
 use crate::utils::inline;
 use crate::utils::premium_emoji::{escape_html, pe};
 use crate::utils::rich_msg::{rich_section, rich_table, format_lang, pbtn, rich_md, BtnStyle, RichKeyboard};
@@ -315,8 +316,13 @@ async fn start_playback(
     track: &QueuedTrack,
 ) -> anyhow::Result<()> {
     if state.voice.is_active(target_chat) {
-        state.voice.change_stream(target_chat, track.clone()).await?;
-        state.db.record_play(target_chat, track.requested_by_id, &track.id, &track.title);
+        state
+            .voice
+            .change_stream(target_chat, track.clone())
+            .await?;
+        state
+            .db
+            .record_play(target_chat, track.requested_by_id, &track.id, &track.title);
         return Ok(());
     }
     let lang = state.db.get_lang(target_chat).await;
@@ -327,18 +333,30 @@ async fn start_playback(
         };
         let idx = assistant.index;
         let result = async {
-            ensure_assistant_in_group(bot, state, target_chat, idx).await?;
+            let session = state.voice.session_token(target_chat);
+            tokio::select! {
+                biased;
+                _ = session.cancelled() => return Err(anyhow::anyhow!("voice chat ended")),
+                result = tokio::time::timeout(Duration::from_secs(45),
+                    ensure_assistant_in_group(bot, state, target_chat, idx)) =>
+                        result.map_err(|_| anyhow::anyhow!("playback timed out"))??,
+            }
             state.voice.join_call(target_chat, idx, track.clone()).await
         }
         .await;
         match result {
             Ok(()) => {
-                state.db.record_play(target_chat, track.requested_by_id, &track.id, &track.title);
+                state
+                    .db
+                    .record_play(target_chat, track.requested_by_id, &track.id, &track.title);
                 return Ok(());
             }
             Err(e) => {
                 let msg = e.to_string();
-                warn!("start_playback attempt {} via assistant #{idx} failed: {msg}", attempt + 1);
+                warn!(
+                    "start_playback attempt {} via assistant #{idx} failed: {msg}",
+                    attempt + 1
+                );
                 let disconnected = msg.contains("not connected")
                     || msg.contains("not authorized")
                     || msg.contains("no healthy assistant");
@@ -441,9 +459,18 @@ async fn download_replied_media(
                 .unwrap_or(if is_video { "mp4" } else { "mp3" })
                 .to_string();
             tokio::fs::create_dir_all("downloads").await?;
-            let local = format!("downloads/tg_{}_{}.{ext}", msg.chat.id.0, reply.id.0);
-            let mut dst = tokio::fs::File::create(&local).await?;
+            // A cancelled or timed-out request must not truncate a file
+            // currently playing or leave a partial Telegram download.
+            struct PartialDownload(String);
+            impl Drop for PartialDownload {
+                fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+            }
+            let local = format!("downloads/tg_{}_{}_{}.{ext}", msg.chat.id.0, reply.id.0, msg.id.0);
+            let partial = PartialDownload(format!("{local}.part"));
+            let mut dst = tokio::fs::File::create(&partial.0).await?;
             bot.download_file(&file.path, &mut dst).await?;
+            drop(dst);
+            tokio::fs::rename(&partial.0, &local).await?;
             Ok(crate::platforms::TrackMetadata {
                 id: format!("tg_{}", reply.id.0),
                 title,
@@ -459,84 +486,36 @@ async fn download_replied_media(
     )
 }
 
-pub async fn handle_play_command(
-    bot: &Bot,
-    msg: &Message,
-    state: &Arc<AppState>,
-    cmd: &str,
-    args: &str,
-) -> ResponseResult<()> {
+pub(crate) async fn handle_play_command(job: &PlaybackRequest) -> Answer {
+    let (state, bot, msg) = (&job.state, &job.bot, &job.msg);
+    let (cmd, args, lang) = (job.cmd.as_str(), job.args.as_str(), job.lang.as_str());
+    let target_chat = job.target;
     let chat_id = msg.chat.id.0;
-    let lang = state.db.get_lang(chat_id).await;
-    let target_chat = if cmd.starts_with('c') {
-        match state.db.get_cmode(chat_id) {
-            Some(cid) => cid,
-            None => {
-                let text = rich_md(&state.i18n.get(&lang, "cplay_4"));
-                let _ = state
-                    .tg_rich
-                    .send_message(chat_id, &text, None, Some(msg.id.0), true)
-                    .await;
-                return Ok(());
-            }
-        }
-    } else {
-        chat_id
-    };
-
-    // Voice chat only exists in groups/channels.
     if !cmd.starts_with('c') && !(msg.chat.is_group() || msg.chat.is_supergroup()) {
-        let _ = state
-            .tg_rich
-            .send_message(
-                chat_id,
-                &t(state, &lang, "play_group_only"),
-                None,
-                Some(msg.id.0),
-                true,
-            )
-            .await;
-        return Ok(());
+        return job.tr("play_group_only").into();
     }
-    let requester_id_early = msg.from.as_ref().map(|u| u.id.0).unwrap_or(0);
-    let force_early = cmd.contains("force");
-    if force_early
-        && !state
-            .can_control_playback(bot, target_chat, requester_id_early)
-            .await
-    {
-        let _ = state
-            .tg_rich
-            .send_message(chat_id, &t(state, &lang, "force_play_admin_only"), None, Some(msg.id.0), true)
-            .await;
-        return Ok(());
-    }
-    if !state.db.is_playtype_everyone(target_chat)
-        && !state
-            .can_control_playback(bot, target_chat, requester_id_early)
-            .await
-    {
-        let _ = state
-            .tg_rich
-            .send_message(chat_id, &t(state, &lang, "play_admins_only"), None, Some(msg.id.0), true)
-            .await;
-        return Ok(());
-    }
-
-    let video = cmd.contains("vplay");
     let force = cmd.contains("force");
+    let video = cmd.contains("vplay");
     let is_live = cmd.contains("stream");
-
-    // /videomode off (sudo, global) or per-chat videomode=off: video play is
-    // blocked honestly instead of silently downgrading to audio.
-    if video && !video_mode_allowed(state, target_chat) {
-        let _ = state
-            .tg_rich
-            .send_message(chat_id, &t(state, &lang, "videomode_disabled_play"), None, Some(msg.id.0), true)
-            .await;
-        return Ok(());
+    let uid = msg.from.as_ref().map_or(0, |u| u.id.0);
+    if force || !state.db.is_playtype_everyone(target_chat) {
+        match state.playback_access(bot, target_chat, uid).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return job
+                    .tr(if force {
+                        "force_play_admin_only"
+                    } else {
+                        "play_admins_only"
+                    })
+                    .into()
+            }
+            Err(()) => return job.tr("music_permission_error").into(),
+        }
     }
-
+    if video && !video_mode_allowed(state, target_chat) {
+        return job.tr("videomode_disabled_play").into();
+    }
     let query = args.trim();
     let has_reply_media = msg.reply_to_message().is_some_and(|r| {
         r.audio().is_some()
@@ -546,204 +525,232 @@ pub async fn handle_play_command(
             || r.document().is_some()
     });
     if query.is_empty() && !has_reply_media {
-        let text = tf(state, &lang, "play_usage", &[cmd]);
-        let _ = state.tg_rich.send_card(chat_id, &rich_section(&text), &text, None, Some(msg.id.0)).await;
-        return Ok(());
+        let text = tf(state, lang, "play_usage", &[cmd]);
+        return Answer::Card {
+            html: rich_section(&text),
+            text,
+            keyboard: vec![],
+        };
     }
-
     if is_live && !(query.starts_with("http://") || query.starts_with("https://")) {
-        reply_text(state, chat_id, Some(msg.id.0), &t(state, &lang, "stream_usage")).await;
-        return Ok(());
+        return job.tr("stream_usage").into();
     }
-    let session = state.voice.session_token(target_chat);
-    let searching_txt = format!(
-        "{} {}",
-        pe("LOADING"),
-        rich_md(&state.i18n.get(&lang, "play_1"))
-    );
-    let status_msg_id = state
-        .tg_rich
-        .send_message(chat_id, &searching_txt, None, Some(msg.id.0), true)
-        .await
-        .ok();
 
     let requester = msg
         .from
         .as_ref()
         .map(|u| u.full_name())
         .unwrap_or_else(|| "User".to_string());
-    let requester_id = msg.from.as_ref().map(|u| u.id.0).unwrap_or(0);
 
-    let resolved = if query.is_empty() && has_reply_media {
-        match download_replied_media(bot, msg, state, video).await {
-            Some(res) => res,
-            None => Err(anyhow::anyhow!(t(state, &lang, "replied_no_media"))),
-        }
-    } else if is_live {
-        Ok(crate::platforms::TrackMetadata {
-            id: format!("live_{}", rand::random::<u32>()),
-            title: t(state, &lang, "live_stream_title"),
-            duration_secs: 0,
-            duration_label: "LIVE".into(),
-            stream_url: Some(query.to_string()),
-            source_url: query.to_string(),
-            thumbnail: None,
-            platform: "Live",
-        })
-    } else {
-        state.platforms.resolve_any(query, video).await
-    };
-
-    let mut meta = match resolved {
-        Ok(m) => m,
-        Err(e) => {
-            warn!("Track resolution failed in chat {chat_id}: {e}");
-            let err_txt = rich_md(&state.i18n.get(&lang, "play_3"));
-            if let Some(mid) = status_msg_id {
-                let _ = state
-                    .tg_rich
-                    .edit_message(chat_id, mid, &err_txt, None, Some(false))
-                    .await;
-            } else {
-                let _ = state
-                    .tg_rich
-                    .send_message(chat_id, &err_txt, None, Some(msg.id.0), true)
-                    .await;
+    let lookup = async {
+        if query.is_empty() && has_reply_media {
+            match download_replied_media(bot, msg, state, video).await {
+                Some(res) => res,
+                None => Err(anyhow::anyhow!(t(state, lang, "replied_no_media"))),
             }
-            return Ok(());
+        } else if is_live {
+            Ok(crate::platforms::TrackMetadata {
+                id: format!("live_{}", rand::random::<u32>()),
+                title: t(state, lang, "live_stream_title"),
+                duration_secs: 0,
+                duration_label: "LIVE".into(),
+                stream_url: Some(query.to_string()),
+                source_url: query.to_string(),
+                thumbnail: None,
+                platform: "Live",
+            })
+        } else {
+            state.platforms.resolve_any(query, video).await
         }
     };
-
-    if !is_live
-        && meta.duration_secs > 0
-        && meta.duration_secs > state.config.duration_limit_secs
-    {
-        let tpl = state.i18n.get(&lang, "play_6");
-        let text = rich_md(&format_lang(
-            &tpl,
+    let mut meta = tokio::select! {
+        biased;
+        _ = job.session.cancelled() => return job.tr("music_cancelled").into(),
+        resolved = tokio::time::timeout(Duration::from_secs(60), lookup) => match resolved {
+            Ok(Ok(meta)) => meta,
+            Ok(Err(e)) => {
+                warn!("Track resolution failed in chat {chat_id}: {e}");
+                return rich_md(&job.tr("play_3")).into();
+            }
+            Err(_) => return tf(state, lang, "music_timeout", &[cmd]).into(),
+        }
+    };
+    if !is_live && meta.duration_secs > state.config.duration_limit_secs {
+        return format_lang(
+            &rich_md(&job.tr("play_6")),
             &[
                 &state.config.duration_limit_min.to_string(),
                 &(meta.duration_secs / 60).to_string(),
             ],
-        ));
-        if let Some(mid) = status_msg_id {
-            let _ = state.tg_rich.edit_message(chat_id, mid, &text, None, Some(false)).await;
-        } else {
-            let _ = state.tg_rich.send_message(chat_id, &text, None, Some(msg.id.0), true).await;
-        }
-        return Ok(());
+        )
+        .into();
     }
-    if !is_live && meta.stream_url.as_deref().map(|u| u.trim().is_empty()).unwrap_or(true) {
-        // Never queue a webpage URL as if it were a stream.
-        let text = tf(state, &lang, "no_direct_stream", &[&pe("WARNING")]);
-        if let Some(mid) = status_msg_id {
-            let _ = state.tg_rich.edit_message(chat_id, mid, &text, None, Some(false)).await;
-        } else {
-            let _ = state.tg_rich.send_message(chat_id, &text, None, Some(msg.id.0), true).await;
-        }
-        return Ok(());
+    if !is_live
+        && meta
+            .stream_url
+            .as_deref()
+            .is_none_or(|url| url.trim().is_empty())
+    {
+        return tf(state, lang, "no_direct_stream", &["⚠️"]).into();
     }
-
-    // /set_video_limit <minutes>: video tracks longer than the limit are refused.
     if video && !is_live {
-        let limit_min = video_limit_minutes(state, target_chat);
-        if limit_min > 0 && meta.duration_secs > (limit_min as u64) * 60 {
-            let text = tf(
+        let limit = video_limit_minutes(state, target_chat);
+        if limit > 0 && meta.duration_secs > (limit as u64) * 60 {
+            return tf(
                 state,
-                &lang,
+                lang,
                 "video_over_limit",
-                &[&(meta.duration_secs / 60).to_string(), &limit_min.to_string()],
-            );
-            if let Some(mid) = status_msg_id {
-                let _ = state.tg_rich.edit_message(chat_id, mid, &text, None, Some(false)).await;
+                &[&(meta.duration_secs / 60).to_string(), &limit.to_string()],
+            )
+            .into();
+        }
+    }
+    if force
+        || !state.voice.is_active(target_chat)
+        || !state
+            .db
+            .is_instant_play(target_chat, state.config.instant_play)
+    {
+        job.update(&tf(
+            state,
+            lang,
+            "music_preparing",
+            &[&escape_html(&meta.title)],
+        ))
+        .await;
+    }
+    let prepare = async {
+        // Settings quality enforcement (video): re-resolve the stream at the
+        // chat's configured height via the media API. Audio quality has no
+        // bitrate parameter in the media API, so it cannot be enforced here.
+        if video && !is_live {
+            if let Some(height) = video_quality_height(&state.db.get_video_quality(target_chat)) {
+                let source = if meta.source_url.trim().is_empty() {
+                    format!("https://www.youtube.com/watch?v={}", meta.id)
+                } else {
+                    meta.source_url.clone()
+                };
+                match state
+                    .media_api
+                    .stream_url(&source, "video", Some(height))
+                    .await
+                {
+                    Ok(Some(url)) if !url.trim().is_empty() => meta.stream_url = Some(url),
+                    Ok(_) => {}
+                    Err(e) => warn!(
+                        "video quality re-resolve ({height}p) failed, keeping original stream: {e}"
+                    ),
+                }
+            }
+        }
+
+        // Instant-play enforcement: Python's instant mode skips the download
+        // wait and streams directly. With instant OFF we pre-download the
+        // resolved stream to local disk first (like Python), falling back to
+        // the direct stream if the download fails.
+        if !is_live
+            && !state
+                .db
+                .is_instant_play(target_chat, state.config.instant_play)
+        {
+            if let Some(stream) = meta.stream_url.clone().filter(|u| u.starts_with("http")) {
+                match state
+                    .media_api
+                    .download_stream_to(
+                        &stream,
+                        std::path::Path::new("downloads"),
+                        &format!("{target_chat}_{video}_{}", meta.id),
+                        video,
+                    )
+                    .await
+                {
+                    Ok(path) => meta.stream_url = Some(path.to_string_lossy().into_owned()),
+                    Err(e) => {
+                        warn!("instant-play off: pre-download failed, streaming directly: {e}")
+                    }
+                }
+            }
+        }
+
+        let kind = if meta.platform == "telegram" {
+            if video {
+                StreamKind::TelegramVideo
             } else {
-                let _ = state.tg_rich.send_message(chat_id, &text, None, Some(msg.id.0), true).await;
+                StreamKind::TelegramAudio
             }
-            return Ok(());
-        }
-    }
+        } else if is_live {
+            StreamKind::LiveRadio
+        } else if video {
+            StreamKind::Video
+        } else {
+            StreamKind::Audio
+        };
 
-    // Settings quality enforcement (video): re-resolve the stream at the
-    // chat's configured height via the media API. Audio quality has no
-    // bitrate parameter in the media API, so it cannot be enforced here.
-    if video && !is_live {
-        if let Some(height) = video_quality_height(&state.db.get_video_quality(target_chat)) {
-            let source = if meta.source_url.trim().is_empty() {
-                format!("https://www.youtube.com/watch?v={}", meta.id)
-            } else {
-                meta.source_url.clone()
-            };
-            match state.media_api.stream_url(&source, "video", Some(height)).await {
-                Ok(Some(url)) if !url.trim().is_empty() => meta.stream_url = Some(url),
-                Ok(_) => {}
-                Err(e) => warn!("video quality re-resolve ({height}p) failed, keeping original stream: {e}"),
-            }
+        QueuedTrack {
+            id: meta.id.clone(),
+            title: meta.title.clone(),
+            duration_secs: meta.duration_secs,
+            duration_label: meta.duration_label.clone(),
+            stream_url: meta
+                .stream_url
+                .clone()
+                .unwrap_or_else(|| meta.source_url.clone()),
+            source_url: Some(meta.source_url.clone()),
+            thumbnail: meta.thumbnail.clone(),
+            kind,
+            requested_by: requester.clone(),
+            requested_by_id: uid,
+            position_secs: 0,
         }
-    }
-
-    // Instant-play enforcement: Python's instant mode skips the download
-    // wait and streams directly. With instant OFF we pre-download the
-    // resolved stream to local disk first (like Python), falling back to
-    // the direct stream if the download fails.
-    if !is_live && !state.db.is_instant_play(target_chat, state.config.instant_play) {
-        if let Some(stream) = meta.stream_url.clone().filter(|u| u.starts_with("http")) {
-            match state
-                .media_api
-                .download_stream_to(&stream, std::path::Path::new("downloads"), &format!("{target_chat}_{video}_{}", meta.id), video)
-                .await
-            {
-                Ok(path) => meta.stream_url = Some(path.to_string_lossy().into_owned()),
-                Err(e) => warn!("instant-play off: pre-download failed, streaming directly: {e}"),
-            }
-        }
-    }
-
-    let kind = if meta.platform == "telegram" {
-        if video { StreamKind::TelegramVideo } else { StreamKind::TelegramAudio }
-    } else if is_live {
-        StreamKind::LiveRadio
-    } else if video {
-        StreamKind::Video
-    } else {
-        StreamKind::Audio
     };
-
-    let track = QueuedTrack {
-        id: meta.id.clone(),
-        title: meta.title.clone(),
-        duration_secs: meta.duration_secs,
-        duration_label: meta.duration_label.clone(),
-        stream_url: meta.stream_url.clone().unwrap_or_else(|| meta.source_url.clone()),
-        source_url: Some(meta.source_url.clone()),
-        thumbnail: meta.thumbnail.clone(),
-        kind,
-        requested_by: requester.clone(),
-        requested_by_id: requester_id,
-        position_secs: 0,
+    let track = tokio::select! {
+        biased;
+        _ = job.session.cancelled() => return job.tr("music_cancelled").into(),
+        prepared = tokio::time::timeout(Duration::from_secs(90), prepare) => match prepared {
+            Ok(track) => track,
+            Err(_) => return tf(state, lang, "music_timeout", &[cmd]).into(),
+        }
     };
-
-    if let Some(mid) = status_msg_id {
-        let _ = state.tg_rich.delete_message(chat_id, mid).await;
-    }
     let position = match enqueue_and_maybe_start(
-        bot, state, target_chat, track.clone(), force, session.as_ref(),
-    ).await {
+        bot,
+        state,
+        target_chat,
+        track.clone(),
+        force,
+        job.session.as_ref(),
+    )
+    .await
+    {
         Ok(pos) => pos,
         Err(e) => {
             warn!("Could not start playback in {target_chat}: {e}");
-            let text = if session.is_cancelled() {
-                t(state, &lang, "admin_nothing_playing")
+            let text = if job.session.is_cancelled() {
+                job.tr("music_cancelled")
+            } else if e == "playback timed out" {
+                tf(state, lang, "music_timeout", &[cmd])
+            } else if e.contains("Media download failed")
+                || e.contains("http://")
+                || e.contains("https://")
+            {
+                rich_md(&job.tr("play_3"))
             } else if e == "queue limit reached for this chat" {
                 format!("{} {}", pe("WARNING"), escape_html(&e))
             } else {
-                tf(state, &lang, "assistant_join_failed", &[&pe("WARNING"), &escape_html(&e)])
+                tf(
+                    state,
+                    lang,
+                    "assistant_join_failed",
+                    &[&pe("WARNING"), &escape_html(&e)],
+                )
             };
-            reply_text(state, chat_id, Some(msg.id.0), &text).await;
-            return Ok(());
+            return text.into();
         }
     };
+    if job.session.is_cancelled() {
+        return job.tr("music_cancelled").into();
+    }
     if position > 0 {
-        let tpl = state.i18n.get(&lang, "queue_4");
+        let tpl = state.i18n.get(lang, "queue_4");
         let queued_text = format_lang(
             &rich_md(&tpl),
             &[
@@ -754,19 +761,35 @@ pub async fn handle_play_command(
             ],
         );
         let table = rich_table(
-            [&t(state, &lang, "panel_np_duration"), &t(state, &lang, "panel_np_played_by")],
+            [
+                &t(state, lang, "panel_np_duration"),
+                &t(state, lang, "panel_np_played_by"),
+            ],
             [[track.duration_label.clone(), requester.clone()]],
         );
-        let html = format!("<h2>{}</h2><aside><b>{}</b></aside>{table}",
-            queued_text.lines().next().unwrap_or_default(), escape_html(&track.title));
-        let kb = vec![vec![pbtn(t(state, &lang, "CLOSE_BUTTON"), "close", Some(BtnStyle::Danger), Some("CLOSE"))]];
-        let _ = state
-            .tg_rich
-            .send_card(chat_id, &html, &queued_text, Some(&kb), Some(msg.id.0))
-            .await;
+        let html = format!(
+            "<h2>{}</h2><aside><b>{}</b></aside>{table}",
+            queued_text.lines().next().unwrap_or_default(),
+            escape_html(&track.title)
+        );
+        let kb = vec![vec![pbtn(
+            t(state, lang, "CLOSE_BUTTON"),
+            "close",
+            Some(BtnStyle::Danger),
+            Some("CLOSE"),
+        )]];
+        return Answer::Card {
+            html,
+            text: queued_text,
+            keyboard: kb,
+        };
     }
-
-    Ok(())
+    format!(
+        "▶️ <b>{}</b> · {}",
+        job.tr("panel_np_now_playing"),
+        escape_html(&track.title)
+    )
+    .into()
 }
 
 pub async fn handle_channelplay(
@@ -923,7 +946,7 @@ pub async fn handle_playmode(
     Ok(())
 }
 
-/// Handle `AutoplayToggle|{chat_id}`, `GetSuggestions|{chat_id}`, and `play_{vidid}` callbacks.
+/// Handle autoplay settings and suggestions. Playback buttons use the music dispatcher.
 pub async fn handle_play_callback(
     bot: &Bot,
     q: &CallbackQuery,
@@ -1061,55 +1084,6 @@ pub async fn handle_play_callback(
         return Ok(true);
     }
 
-    if let Some(vidid) = data.strip_prefix("play_") {
-        if !state.db.is_playtype_everyone(msg_chat_id)
-            && !state.can_control_playback(bot, msg_chat_id, q.from.id.0).await
-        {
-            let _ = state.tg_rich.answer_callback(&q.id.0, Some(&t(state, &lang, "play_admins_only_alert")), true).await;
-            return Ok(true);
-        }
-        let _ = state
-            .tg_rich
-            .answer_callback(&q.id.0, Some(&t(state, &lang, "suggestion_queuing")), false)
-            .await;
-        let query = if vidid.starts_with("http") {
-            vidid.to_string()
-        } else {
-            format!("https://www.youtube.com/watch?v={vidid}")
-        };
-        let session = state.voice.session_token(msg_chat_id);
-        if let Ok(meta) = state.platforms.resolve_any(&query, false).await {
-            let track = QueuedTrack {
-                id: meta.id.clone(),
-                title: meta.title.clone(),
-                duration_secs: meta.duration_secs,
-                duration_label: meta.duration_label.clone(),
-                stream_url: meta.stream_url.clone().unwrap_or_else(|| meta.source_url.clone()),
-                source_url: Some(meta.source_url.clone()),
-                thumbnail: meta.thumbnail.clone(),
-                kind: StreamKind::Audio,
-                requested_by: q.from.full_name(),
-                requested_by_id: q.from.id.0,
-                position_secs: 0,
-            };
-            if let Err(e) = enqueue_and_maybe_start(
-                bot, state, msg_chat_id, track, false, session.as_ref(),
-            ).await {
-                reply_text(state, msg_chat_id, None, &tf(state, &lang, "assistant_join_failed_short",
-                    &[&pe("WARNING"), &escape_html(&e)])).await;
-            }
-        }
-        return Ok(true);
-    }
-
-    if let Some(mode) = data.strip_prefix("plplay ") {
-        // Playlist buttons act on the clicker's own playlist in this chat.
-        let _ = state.tg_rich.answer_callback(&q.id.0, Some(&t(state, &lang, "playlist_loading_alert")), false).await;
-        let is_group = msg.chat.is_group() || msg.chat.is_supergroup();
-        play_own_playlist(bot, state, msg_chat_id, q.from.id.0, &q.from.full_name(), None, is_group, mode.trim() == "v").await;
-        return Ok(true);
-    }
-
     Ok(false)
 }
 
@@ -1223,10 +1197,9 @@ fn playlist_keyboard(state: &AppState, lang: &str) -> RichKeyboard {
     ]
 }
 
-/// `/playlist`, `/deleteplaylist`, `/delplaylist`, `/playplaylist`, `/vplayplaylist`.
+/// `/playlist`, `/deleteplaylist`, `/delplaylist`.
 /// Returns false for unrelated commands so the router can fall through.
 pub async fn handle_playlist_command(
-    bot: &Bot,
     msg: &Message,
     state: &Arc<AppState>,
     cmd: &str,
@@ -1297,81 +1270,98 @@ pub async fn handle_playlist_command(
             }
             Ok(true)
         }
-        "playplaylist" | "vplayplaylist" => {
-            let is_group = msg.chat.is_group() || msg.chat.is_supergroup();
-            let requester = msg.from.as_ref().map(|u| u.full_name()).unwrap_or_else(|| "User".into());
-            play_own_playlist(bot, state, chat_id, uid, &requester, Some(msg.id.0), is_group, cmd.starts_with('v')).await;
-            Ok(true)
-        }
         _ => Ok(false),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn play_own_playlist(
-    bot: &Bot,
-    state: &Arc<AppState>,
-    chat_id: i64,
-    uid: u64,
-    requester: &str,
-    reply_to: Option<i32>,
-    is_group: bool,
-    video: bool,
-) {
-    let lang = state.db.get_lang(chat_id).await;
-    if !is_group {
-        reply_text(state, chat_id, reply_to, &t(state, &lang, "playplaylist_group_only")).await;
-        return;
+pub(crate) async fn play_own_playlist(job: &PlaybackRequest) -> String {
+    let (bot, state, msg) = (&job.bot, &job.state, &job.msg);
+    let (chat_id, lang, session) = (job.target, job.lang.as_str(), &job.session);
+    let uid = msg.from.as_ref().map_or(0, |u| u.id.0);
+    let requester = msg
+        .from
+        .as_ref()
+        .map(|u| u.full_name())
+        .unwrap_or_else(|| "User".into());
+    let video = job.cmd.starts_with('v');
+    if !(msg.chat.is_group() || msg.chat.is_supergroup()) {
+        return job.tr("playplaylist_group_only");
     }
-    if !state.db.is_playtype_everyone(chat_id) && !state.can_control_playback(bot, chat_id, uid).await {
-        reply_text(state, chat_id, reply_to, &t(state, &lang, "play_admins_only")).await;
-        return;
+    if !state.db.is_playtype_everyone(chat_id) {
+        match state.playback_access(bot, chat_id, uid).await {
+            Ok(true) => {}
+            Ok(false) => return job.tr("play_admins_only"),
+            Err(()) => return job.tr("music_permission_error"),
+        }
     }
     if video && !video_mode_allowed(state, chat_id) {
-        reply_text(state, chat_id, reply_to, &t(state, &lang, "videomode_disabled_playlist")).await;
-        return;
+        return job.tr("videomode_disabled_playlist");
     }
     let list = state.db.get_playlist(uid);
     if list.is_empty() {
-        reply_text(state, chat_id, reply_to, &t(state, &lang, "playlist_empty_nothing")).await;
-        return;
+        return job.tr("playlist_empty_nothing");
     }
-    let session = state.voice.session_token(chat_id);
     let cap = state.config.playlist_fetch_limit.clamp(1, 25);
     let total = list.len();
-    let requester = requester.to_string();
-    reply_text(state, chat_id, reply_to, &tf(state, &lang, "playlist_loading", &[&pe("LOADING"), &total.min(cap).to_string()])).await;
+    job.update(&tf(
+        state,
+        lang,
+        "playlist_loading",
+        &["⏳", &total.min(cap).to_string()],
+    ))
+    .await;
     let (mut queued, mut failed) = (0usize, 0usize);
     for (vidid, _title) in list.iter().take(cap) {
         let query = format!("https://www.youtube.com/watch?v={vidid}");
         let resolved = tokio::select! {
             biased;
-            _ = session.cancelled() => return,
-            result = state.platforms.resolve_any(&query, video) => result,
+            _ = session.cancelled() => return job.tr("music_cancelled"),
+            result = tokio::time::timeout(Duration::from_secs(45), state.platforms.resolve_any(&query, video)) =>
+                match result {
+                    Ok(resolved) => resolved,
+                    Err(_) => {
+                        failed = total.min(cap) - queued;
+                        break;
+                    }
+                },
         };
         match resolved {
-            Ok(meta) if meta.stream_url.as_deref().is_some_and(|u| !u.trim().is_empty()) => {
+            Ok(meta)
+                if meta
+                    .stream_url
+                    .as_deref()
+                    .is_some_and(|u| !u.trim().is_empty()) =>
+            {
                 let track = QueuedTrack {
                     id: meta.id.clone(),
                     title: meta.title.clone(),
                     duration_secs: meta.duration_secs,
                     duration_label: meta.duration_label.clone(),
-                    stream_url: meta.stream_url.clone().unwrap_or_else(|| meta.source_url.clone()),
+                    stream_url: meta
+                        .stream_url
+                        .clone()
+                        .unwrap_or_else(|| meta.source_url.clone()),
                     source_url: Some(meta.source_url.clone()),
                     thumbnail: meta.thumbnail.clone(),
-                    kind: if video { StreamKind::Video } else { StreamKind::Audio },
+                    kind: if video {
+                        StreamKind::Video
+                    } else {
+                        StreamKind::Audio
+                    },
                     requested_by: requester.clone(),
                     requested_by_id: uid,
                     position_secs: 0,
                 };
-                match enqueue_and_maybe_start(bot, state, chat_id, track, false, session.as_ref()).await {
+                match enqueue_and_maybe_start(bot, state, chat_id, track, false, session.as_ref())
+                    .await
+                {
                     Ok(_) => queued += 1,
-                    Err(_) if session.is_cancelled() => return,
+                    Err(_) if session.is_cancelled() => return job.tr("music_cancelled"),
                     Err(e) => {
                         failed += 1;
                         if queued == 0 {
-                            reply_text(state, chat_id, reply_to, &format!("{} {}", pe("WARNING"), escape_html(&e))).await;
-                            return;
+                            warn!("Playlist playback failed in {chat_id}: {e}");
+                            return tf(state, lang, "music_failed", &[&job.cmd]);
                         }
                     }
                 }
@@ -1379,79 +1369,99 @@ async fn play_own_playlist(
             _ => failed += 1,
         }
     }
+    if queued == 0 {
+        return rich_md(&job.tr("play_3"));
+    }
     let mut text = tf(
         state,
-        &lang,
+        lang,
         "playlist_queued",
         &[
             &pe("CHECK_CIRCLE"),
             &queued.to_string(),
-            &if video { t(state, &lang, "playlist_queued_video_suffix") } else { String::new() },
+            &if video {
+                t(state, lang, "playlist_queued_video_suffix")
+            } else {
+                String::new()
+            },
         ],
     );
     if failed > 0 {
-        text.push_str(&tf(state, &lang, "playlist_queued_failed_suffix", &[&failed.to_string()]));
+        text.push_str(&tf(
+            state,
+            lang,
+            "playlist_queued_failed_suffix",
+            &[&failed.to_string()],
+        ));
     }
     if total > cap {
-        text.push_str(&tf(state, &lang, "playlist_queued_cap_suffix", &[&cap.to_string(), &total.to_string()]));
+        text.push_str(&tf(
+            state,
+            lang,
+            "playlist_queued_cap_suffix",
+            &[&cap.to_string(), &total.to_string()],
+        ));
     }
-    reply_text(state, chat_id, reply_to, &text).await;
+    text
 }
 
-/// `/radio`, `/cradio`, `/streamstation`, `/radioplayforce`.
-pub async fn handle_radio_command(
-    bot: &Bot,
-    msg: &Message,
-    state: &Arc<AppState>,
-    cmd: &str,
-    args: &str,
-) -> ResponseResult<bool> {
-    if !matches!(cmd, "radio" | "cradio" | "streamstation" | "radioplayforce") {
-        return Ok(false);
-    }
-    let chat_id = msg.chat.id.0;
-    let lang = state.db.get_lang(chat_id).await;
-    let uid = msg.from.as_ref().map(|u| u.id.0).unwrap_or(0);
-    let target_chat = if cmd == "cradio" {
-        match state.db.get_cmode(chat_id) {
-            Some(cid) => cid,
-            None => {
-                reply_text(state, chat_id, Some(msg.id.0), &t(state, &lang, "radio_no_channel")).await;
-                return Ok(true);
-            }
-        }
-    } else {
-        chat_id
-    };
+pub(crate) async fn handle_radio_command(job: &PlaybackRequest) -> Answer {
+    let (bot, state, msg) = (&job.bot, &job.state, &job.msg);
+    let (target_chat, lang, args) = (job.target, job.lang.as_str(), job.args.as_str());
+    let uid = msg.from.as_ref().map_or(0, |u| u.id.0);
     let station = args.trim().to_ascii_lowercase();
     if station.is_empty() || station == "list" {
-        let mut lines = vec![tf(state, &lang, "radio_stations_title", &[&pe("BROADCAST_LIVE")])];
+        let mut lines = vec![tf(
+            state,
+            lang,
+            "radio_stations_title",
+            &[&pe("BROADCAST_LIVE")],
+        )];
         for (key, name, _) in crate::platforms::radio::RadioPlatform::list_stations() {
-            lines.push(format!("• <code>/radio {key}</code> — {}", escape_html(name)));
+            lines.push(format!(
+                "• <code>/radio {key}</code> — {}",
+                escape_html(name)
+            ));
         }
         let table = rich_table(
-            ["/radio", &t(state, &lang, "panel_title_label")],
-            crate::platforms::radio::RadioPlatform::list_stations().iter()
+            ["/radio", &t(state, lang, "panel_title_label")],
+            crate::platforms::radio::RadioPlatform::list_stations()
+                .iter()
                 .map(|(key, name, _)| [format!("/radio {key}"), name.to_string()]),
         );
         let html = format!("<h2>{}</h2>{table}", lines[0].trim());
-        let _ = state.tg_rich.send_card(chat_id, &html, &lines.join("\n"), None, Some(msg.id.0)).await;
-        return Ok(true);
+        return Answer::Card {
+            html,
+            text: lines.join("\n"),
+            keyboard: vec![],
+        };
     }
-    let force = cmd == "radioplayforce";
-    if force && !state.can_control_playback(bot, target_chat, uid).await {
-        reply_text(state, chat_id, Some(msg.id.0), &t(state, &lang, "radio_force_admin_only")).await;
-        return Ok(true);
-    }
-    if !state.db.is_playtype_everyone(target_chat) && !state.can_control_playback(bot, target_chat, uid).await {
-        reply_text(state, chat_id, Some(msg.id.0), &t(state, &lang, "play_admins_only")).await;
-        return Ok(true);
+    let force = job.cmd == "radioplayforce";
+    if force || !state.db.is_playtype_everyone(target_chat) {
+        match state.playback_access(bot, target_chat, uid).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return job
+                    .tr(if force {
+                        "radio_force_admin_only"
+                    } else {
+                        "play_admins_only"
+                    })
+                    .into()
+            }
+            Err(()) => return job.tr("music_permission_error").into(),
+        }
     }
     let meta = match state.platforms.radio.resolve(&station) {
         Ok(m) => m,
         Err(_) => {
-            reply_text(state, chat_id, Some(msg.id.0), &tf(state, &lang, "radio_unknown_station", &[&escape_html(&station)])).await;
-            return Ok(true);
+            return tf(
+                state,
+                lang,
+                "radio_unknown_station",
+                &[&escape_html(&station)],
+            )
+            .into()
         }
     };
     let track = QueuedTrack {
@@ -1459,20 +1469,42 @@ pub async fn handle_radio_command(
         title: meta.title.clone(),
         duration_secs: 0,
         duration_label: "LIVE".into(),
-        stream_url: meta.stream_url.clone().unwrap_or_else(|| meta.source_url.clone()),
+        stream_url: meta
+            .stream_url
+            .clone()
+            .unwrap_or_else(|| meta.source_url.clone()),
         source_url: Some(meta.source_url.clone()),
         thumbnail: None,
         kind: StreamKind::LiveRadio,
-        requested_by: msg.from.as_ref().map(|u| u.full_name()).unwrap_or_else(|| "User".into()),
+        requested_by: msg
+            .from
+            .as_ref()
+            .map(|u| u.full_name())
+            .unwrap_or_else(|| "User".into()),
         requested_by_id: uid,
         position_secs: 0,
     };
-    match enqueue_and_maybe_start(bot, state, target_chat, track, force, state.voice.session_token(target_chat).as_ref()).await {
-        Ok(0) => reply_text(state, chat_id, Some(msg.id.0), &tf(state, &lang, "radio_now_streaming", &[&pe("BROADCAST_LIVE"), &escape_html(&meta.title)])).await,
-        Ok(pos) => reply_text(state, chat_id, Some(msg.id.0), &tf(state, &lang, "radio_queued", &[&pe("CHECK_CIRCLE"), &escape_html(&meta.title), &pos.to_string()])).await,
-        Err(e) => reply_text(state, chat_id, Some(msg.id.0), &format!("{} {}", pe("WARNING"), escape_html(&e))).await,
+    match enqueue_and_maybe_start(bot, state, target_chat, track, force, &job.session).await {
+        Ok(_) | Err(_) if job.session.is_cancelled() => job.tr("music_cancelled").into(),
+        Ok(0) => tf(
+            state,
+            lang,
+            "radio_now_streaming",
+            &["📻", &escape_html(&meta.title)],
+        )
+        .into(),
+        Ok(pos) => tf(
+            state,
+            lang,
+            "radio_queued",
+            &["✅", &escape_html(&meta.title), &pos.to_string()],
+        )
+        .into(),
+        Err(e) => {
+            warn!("Radio playback failed in {target_chat}: {e}");
+            tf(state, lang, "music_failed", &[&job.cmd]).into()
+        }
     }
-    Ok(true)
 }
 
 /// `/instantplay`, `/streammode` — status panel for everyone, change = admin.

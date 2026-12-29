@@ -5,6 +5,8 @@
 
 use crate::core::music::LoopMode;
 use crate::core::AppState;
+use crate::core::bot::PlaybackRequest;
+use crate::core::voice::SkipOutcome;
 use crate::utils::premium_emoji::{escape_html, pe};
 use crate::utils::rich_msg::{format_lang, rich_md};
 use crate::utils::rich_panels::fmt_secs;
@@ -29,6 +31,158 @@ async fn seek_track(state: &AppState, chat_id: i64, delta: i64) -> anyhow::Resul
     Ok(state.queue.commit_position(chat_id, &track.id, pos, false).then_some(pos))
 }
 
+/// Return the outcome to the original command's progress reply. Never
+/// infer a successful skip just because a request reached the voice engine.
+pub(crate) async fn handle_control(job: &PlaybackRequest) -> String {
+    let state = &job.state;
+    let lang = &job.lang;
+    let target = job.target;
+    let uid = job.msg.from.as_ref().map_or(0, |user| user.id.0);
+    let user = job
+        .msg
+        .from
+        .as_ref()
+        .map(|u| escape_html(&u.full_name()))
+        .unwrap_or_else(|| job.tr("admin_default_name"));
+    let base = job.cmd.strip_prefix('c').unwrap_or(&job.cmd);
+    if base != "voteskip" {
+        match state.playback_access(&job.bot, target, uid).await {
+            Ok(true) => {}
+            Ok(false) => return job.tr("admin_playback_only"),
+            Err(()) => return job.tr("music_permission_error"),
+        }
+    }
+    if job.session.is_cancelled() {
+        return job.tr("music_cancelled");
+    }
+    if matches!(base, "stop" | "end") {
+        if state.voice.stop_stream(target).await.is_err() {
+            return trf(state, lang, "music_failed", &[&job.cmd]);
+        }
+        return format_lang(&rich_md(&job.tr("admin_9")), &[&user]);
+    }
+    if !state.voice.is_active(target) {
+        return job.tr("admin_nothing_playing");
+    }
+    let args = job.args.trim();
+    let failure = |error: anyhow::Error| {
+        tracing::warn!("Playback control /{base} failed in {target}: {error}");
+        if job.session.is_cancelled() {
+            job.tr("music_cancelled")
+        } else {
+            trf(state, lang, "music_failed", &[&job.cmd])
+        }
+    };
+    let result = match base {
+        "pause" | "resume" | "mute" | "unmute" | "vcmute" | "vcunmute" => {
+            let (outcome, key) = match base {
+                "pause" => (state.voice.pause_stream(target).await, "admin_2"),
+                "resume" => (state.voice.resume_stream(target).await, "admin_4"),
+                "mute" | "vcmute" => (state.voice.mute_stream(target, true).await, "admin_6"),
+                _ => (state.voice.mute_stream(target, false).await, "admin_8"),
+            };
+            if let Err(e) = outcome {
+                return failure(e);
+            }
+            format_lang(&rich_md(&job.tr(key)), &[&user])
+        }
+        "skip" | "voteskip" => {
+            let count = if base == "voteskip" {
+                let required = state.config.vote_skip_limit.max(1);
+                let (votes, passed) = state.queue.vote_skip(target, uid, required);
+                if !passed {
+                    return trf(
+                        state,
+                        lang,
+                        "admin_voteskip_recorded",
+                        &[&votes.to_string(), &required.to_string()],
+                    );
+                }
+                1
+            } else if args.is_empty() {
+                1
+            } else {
+                match args.parse::<usize>() {
+                    Ok(n) if n > 0 => n,
+                    _ => return job.tr("admin_13"),
+                }
+            };
+            if count > 1 && count > state.queue.list(target).len() {
+                return trf(
+                    state,
+                    lang,
+                    "admin_15",
+                    &[&state.queue.list(target).len().to_string()],
+                );
+            }
+            return match state.voice.skip(target, count).await {
+                SkipOutcome::Started(title) => format!(
+                    "{} · <b>{}</b>",
+                    job.tr("admin_skipped"),
+                    escape_html(&title)
+                ),
+                SkipOutcome::Empty => format_lang(&rich_md(&job.tr("admin_10")), &[&user]),
+                SkipOutcome::Cancelled => job.tr("music_cancelled"),
+                SkipOutcome::Changed => job.tr("music_changed"),
+                SkipOutcome::Failed => job.tr("music_skip_failed"),
+                SkipOutcome::TimedOut => trf(state, lang, "music_timeout", &[&job.cmd]),
+            };
+        }
+        "shuffle" => {
+            let key = if state.queue.shuffle(target) == 0 {
+                "admin_21"
+            } else {
+                "admin_23"
+            };
+            format_lang(&rich_md(&job.tr(key)), &[&user])
+        }
+        "loop" => {
+            let mode = match args.to_ascii_lowercase().as_str() {
+                "disable" | "off" | "0" => LoopMode::Off,
+                "enable" | "queue" | "all" => LoopMode::Queue,
+                n => match n.parse::<u32>() {
+                    Ok(v) if (1..=10).contains(&v) => LoopMode::Single(v),
+                    _ => return rich_md(&job.tr("admin_24")),
+                },
+            };
+            state.queue.set_loop(target, mode);
+            return trf(
+                state,
+                lang,
+                "admin_loop_mode",
+                &[&format!("{mode:?}"), &user],
+            );
+        }
+        "seek" | "seekback" => {
+            let secs = if args.is_empty() {
+                10
+            } else {
+                match args.parse::<i64>() {
+                    Ok(n) if n > 0 => n,
+                    _ => return rich_md(&job.tr("admin_29")),
+                }
+            };
+            let delta = if base == "seekback" { -secs } else { secs };
+            match seek_track(state, target, delta).await {
+                Ok(Some(pos)) => trf(state, lang, "admin_seeked", &[&fmt_secs(pos), &user]),
+                Ok(None) => return job.tr("admin_nothing_playing"),
+                Err(e) => return failure(e),
+            }
+        }
+        _ => return job.tr("command_unknown"),
+    };
+    state
+        .panels
+        .refresh_panel(
+            &state.tg_rich,
+            &state.queue,
+            target,
+            state.db.is_autoplay(target),
+        )
+        .await;
+    result
+}
+
 pub async fn handle_admin_music_command(
     bot: &Bot,
     msg: &Message,
@@ -38,22 +192,15 @@ pub async fn handle_admin_music_command(
 ) -> ResponseResult<()> {
     let chat_id = msg.chat.id.0;
     let lang = state.db.get_lang(chat_id).await;
-    let target_chat = if cmd.starts_with('c') {
-        state.db.get_cmode(chat_id).unwrap_or(chat_id)
-    } else {
-        chat_id
-    };
     let user_name = msg
         .from
         .as_ref()
         .map(|u| u.full_name())
         .unwrap_or_else(|| tr(state, &lang, "admin_default_name"));
-    let autoplay = state.db.is_autoplay(target_chat);
 
     // Permission gate — previously ANY member could pause/skip/stop and
     // even /auth themselves into permanent playback control.
     let uid = msg.from.as_ref().map(|u| u.id.0).unwrap_or(0);
-    let base_cmd = cmd.trim_start_matches('c');
     // /activevoice etc. are sudo-only in Python even though they live in
     // this handler; /reboot needs a chat admin (Python: can_manage_video_chats).
     // Exact cmd match: there is no /creboot.
@@ -65,12 +212,8 @@ pub async fn handle_admin_music_command(
         "activevoice" | "activevc" | "activevideo" | "activevd" | "ac" => {
             state.is_owner_or_sudo(uid)
         }
-        "reboot" => state.can_moderate(bot, chat_id, uid).await,
-        _ => match base_cmd {
-            "voteskip" | "authusers" => true,
-            "auth" | "unauth" => state.can_moderate(bot, target_chat, uid).await,
-            _ => state.can_control_playback(bot, target_chat, uid).await,
-        },
+        "authusers" => true,
+        _ => state.can_moderate(bot, chat_id, uid).await,
     };
     if !allowed {
         let text = if sudo_only {
@@ -85,204 +228,7 @@ pub async fn handle_admin_music_command(
         return Ok(());
     }
 
-    if matches!(base_cmd, "pause" | "resume" | "skip" | "mute" | "unmute" | "vcmute" |
-        "vcunmute" | "seek" | "seekback" | "voteskip" | "shuffle") && !state.voice.is_active(target_chat) {
-        let _ = state.tg_rich.send_message(chat_id, &tr(state, &lang, "admin_nothing_playing"),
-            None, Some(msg.id.0), true).await;
-        return Ok(());
-    }
-
-    match base_cmd {
-        "pause" => {
-            if let Err(e) = state.voice.pause_stream(target_chat).await {
-                let _ = state.tg_rich.send_message(chat_id, &trf(state, &lang, "admin_error", &[&escape_html(&e.to_string())]), None, Some(msg.id.0), true).await;
-                return Ok(());
-            }
-            let text = rich_md(&format_lang(
-                &state.i18n.get(&lang, "admin_2"),
-                &[&escape_html(&user_name)],
-            ));
-            let _ = state
-                .tg_rich
-                .send_message(chat_id, &text, None, Some(msg.id.0), true)
-                .await;
-            state
-                .panels
-                .refresh_panel(&state.tg_rich, &state.queue, target_chat, autoplay)
-                .await;
-        }
-        "resume" => {
-            if let Err(e) = state.voice.resume_stream(target_chat).await {
-                let _ = state.tg_rich.send_message(chat_id, &trf(state, &lang, "admin_error", &[&escape_html(&e.to_string())]), None, Some(msg.id.0), true).await;
-                return Ok(());
-            }
-            let text = rich_md(&format_lang(
-                &state.i18n.get(&lang, "admin_4"),
-                &[&escape_html(&user_name)],
-            ));
-            let _ = state
-                .tg_rich
-                .send_message(chat_id, &text, None, Some(msg.id.0), true)
-                .await;
-            state
-                .panels
-                .refresh_panel(&state.tg_rich, &state.queue, target_chat, autoplay)
-                .await;
-        }
-        "skip" => {
-            let count = args.trim().parse::<usize>().unwrap_or(1).max(1);
-            if !state.voice.skip(target_chat, count).await {
-                let text = rich_md(&format_lang(
-                    &state.i18n.get(&lang, "admin_10"),
-                    &[&escape_html(&user_name)],
-                ));
-                let _ = state
-                    .tg_rich
-                    .send_message(chat_id, &text, None, Some(msg.id.0), true)
-                    .await;
-            }
-        }
-        "stop" | "end" => {
-            let _ = state.voice.stop_stream(target_chat).await;
-            let text = rich_md(&format_lang(
-                &state.i18n.get(&lang, "admin_9"),
-                &[&escape_html(&user_name)],
-            ));
-            let _ = state
-                .tg_rich
-                .send_message(chat_id, &text, None, Some(msg.id.0), true)
-                .await;
-        }
-        "shuffle" => {
-            let count = state.queue.shuffle(target_chat);
-            let text = rich_md(&format_lang(
-                &state.i18n.get(&lang, if count == 0 { "admin_21" } else { "admin_23" }),
-                &[&escape_html(&user_name)],
-            ));
-            let _ = state
-                .tg_rich
-                .send_message(
-                    chat_id,
-                    &text,
-                    None,
-                    Some(msg.id.0),
-                    true,
-                )
-                .await;
-            state
-                .panels
-                .refresh_panel(&state.tg_rich, &state.queue, target_chat, autoplay)
-                .await;
-        }
-        "loop" => {
-            let arg = args.trim().to_ascii_lowercase();
-            let mode = match arg.as_str() {
-                "disable" | "off" | "0" => LoopMode::Off,
-                "enable" | "queue" | "all" => LoopMode::Queue,
-                n => match n.parse::<u32>() {
-                    Ok(v) if (1..=10).contains(&v) => LoopMode::Single(v),
-                    _ => {
-                        let text = rich_md(&tr(state, &lang, "admin_24"));
-                        let _ = state.tg_rich.send_message(chat_id, &text, None, Some(msg.id.0), true).await;
-                        return Ok(());
-                    }
-                },
-            };
-            state.queue.set_loop(target_chat, mode);
-            let text = format!(
-                "{} {}",
-                pe("REPEAT"),
-                trf(
-                    state,
-                    &lang,
-                    "admin_loop_mode",
-                    &[&format!("{mode:?}"), &escape_html(&user_name)]
-                )
-            );
-            let _ = state
-                .tg_rich
-                .send_message(chat_id, &text, None, Some(msg.id.0), true)
-                .await;
-        }
-        "seek" | "seekback" => {
-            let secs = args.trim().parse::<i64>().unwrap_or(10).saturating_abs();
-            let delta = if cmd.contains("back") { -secs } else { secs };
-            let text = match seek_track(state, target_chat, delta).await {
-                Ok(Some(pos)) => format!(
-                    "{} {}",
-                    pe("FORWARD_ARROW"),
-                    trf(state, &lang, "admin_seeked", &[&fmt_secs(pos), &escape_html(&user_name)])
-                ),
-                Ok(None) => rich_md(&state.i18n.get(&lang, "admin_30")),
-                Err(e) => trf(state, &lang, "admin_seek_failed", &[&escape_html(&e.to_string())]),
-            };
-            let _ = state
-                .tg_rich
-                .send_message(chat_id, &text, None, Some(msg.id.0), true)
-                .await;
-            state
-                .panels
-                .refresh_panel(&state.tg_rich, &state.queue, target_chat, autoplay)
-                .await;
-        }
-        "vcmute" | "mute" => {
-            if let Err(e) = state.voice.mute_stream(target_chat, true).await {
-                let _ = state.tg_rich.send_message(chat_id, &trf(state, &lang, "admin_error", &[&escape_html(&e.to_string())]), None, Some(msg.id.0), true).await;
-                return Ok(());
-            }
-            let text = rich_md(&format_lang(
-                &state.i18n.get(&lang, "admin_6"),
-                &[&escape_html(&user_name)],
-            ));
-            let _ = state
-                .tg_rich
-                .send_message(chat_id, &text, None, Some(msg.id.0), true)
-                .await;
-        }
-        "vcunmute" | "unmute" => {
-            if let Err(e) = state.voice.mute_stream(target_chat, false).await {
-                let _ = state.tg_rich.send_message(chat_id, &trf(state, &lang, "admin_error", &[&escape_html(&e.to_string())]), None, Some(msg.id.0), true).await;
-                return Ok(());
-            }
-            let text = rich_md(&format_lang(
-                &state.i18n.get(&lang, "admin_8"),
-                &[&escape_html(&user_name)],
-            ));
-            let _ = state
-                .tg_rich
-                .send_message(chat_id, &text, None, Some(msg.id.0), true)
-                .await;
-        }
-        "voteskip" => {
-            let uid = msg.from.as_ref().map(|u| u.id.0).unwrap_or(0);
-            let required = state.config.vote_skip_limit.max(1);
-            let (count, passed) = state.queue.vote_skip(target_chat, uid, required);
-            if passed {
-                if !state.voice.skip(target_chat, 1).await {
-                    let _ = state
-                        .tg_rich
-                        .send_message(
-                            chat_id,
-                            &format!("{} {}", pe("CHECK_CIRCLE"), trf(state, &lang, "admin_voteskip_passed_ended", &[&count.to_string(), &required.to_string()])),
-                            None,
-                            Some(msg.id.0),
-                            true,
-                        )
-                        .await;
-                }
-            } else {
-                let _ = state
-                    .tg_rich
-                    .send_message(
-                        chat_id,
-                        &format!("{} {}", pe("USERS_GROUP"), trf(state, &lang, "admin_voteskip_recorded", &[&count.to_string(), &required.to_string()])),
-                        None,
-                        Some(msg.id.0),
-                        true,
-                    )
-                    .await;
-            }
-        }
+    match cmd {
         "auth" => {
             if let Some(target_uid) = msg
                 .reply_to_message()
@@ -319,7 +265,10 @@ pub async fn handle_admin_music_command(
                 .map(|u| u.id.0)
                 .or_else(|| args.trim().parse::<u64>().ok())
             {
-                let _ = state.db.remove_auth_user(chat_id, target_uid).await;
+                if state.db.remove_auth_user(chat_id, target_uid).await.is_err() {
+                    state.tg_rich.command_reply(chat_id, msg.id.0, &trf(state, &lang, "music_failed", &[cmd])).await;
+                    return Ok(());
+                }
                 let _ = state
                     .tg_rich
                     .send_message(
@@ -330,6 +279,8 @@ pub async fn handle_admin_music_command(
                         true,
                     )
                     .await;
+            } else {
+                state.tg_rich.command_reply(chat_id, msg.id.0, &rich_md(&tr(state, &lang, "general_1"))).await;
             }
         }
         "authusers" => {
@@ -535,29 +486,6 @@ pub async fn handle_admin_callback(
         return Ok(());
     }
 
-    if let Some(_cid_str) = data.strip_prefix("VSkip|") {
-        let chat_id = msg_chat_id;
-        let required = state.config.vote_skip_limit.max(1);
-        let (count, passed) = state.queue.vote_skip(chat_id, q.from.id.0, required);
-        if passed {
-            let _ = state
-                .tg_rich
-                .answer_callback(&q.id.0, Some(&tr(state, &lang, "admin_voteskip_passed")), false)
-                .await;
-            state.voice.skip(chat_id, 1).await;
-        } else {
-            let _ = state
-                .tg_rich
-                .answer_callback(
-                    &q.id.0,
-                    Some(&trf(state, &lang, "admin_voteskip_count", &[&count.to_string(), &required.to_string()])),
-                    false,
-                )
-                .await;
-        }
-        return Ok(());
-    }
-
     // `ADMIN <action>|<chat_id>` — embedded chat id is NEVER trusted
     // (cross-chat spoofing); the panel's own chat is authoritative.
     if let Some(rest) = data.strip_prefix("ADMIN ") {
@@ -620,13 +548,6 @@ pub async fn handle_admin_callback(
                         .answer_callback(&q.id.0, Some(&tr(state, &lang, "admin_nothing_to_replay")), false)
                         .await;
                 }
-            }
-            "Skip" => {
-                let _ = state
-                    .tg_rich
-                    .answer_callback(&q.id.0, Some(&tr(state, &lang, "admin_skipped")), false)
-                    .await;
-                state.voice.skip(chat_id, 1).await;
             }
             "Stop" => {
                 let _ = state.voice.stop_stream(chat_id).await;

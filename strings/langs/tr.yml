@@ -1204,3 +1204,18 @@ yt_unknown_title: "Bilinmeyen"
 yt_dlp_no_stream_url: "yt-dlp yayın URL'si döndürmedi"
 
 play_usage: "🎵 <b>Şarkı çal</b>\n\n<code>/{0} &lt;şarkı adı veya bağlantısı&gt;</code>\nÖrnek · <code>/{0} tum hi ho</code>\n\nVeya bir ses ya da video dosyasına şu komutla yanıt verin <code>/{0}</code>"
+
+# Music command feedback
+music_processing: "⏳ /{0} işleniyor…"
+music_skipping: "⏭ Sonraki parçaya geçiliyor…"
+music_preparing: "🎧 <b>{0}</b> hazırlanıyor…"
+music_waiting: "⏳ /{0} alındı. Önceki komut bekleniyor…"
+music_busy: "⌛ Sıra dolu. /{0} çalışmadı. Birazdan tekrar deneyin."
+music_cancelled: "⏹ Çalma durdu. İstek iptal edildi."
+music_changed: "🔄 Parça değişti. /queue ile kontrol edin."
+music_permission_error: "⚠️ Telegram yönetici izinlerinizi doğrulayamadı. Tekrar deneyin."
+music_failed: "⚠️ /{0} tamamlanamadı. Tekrar deneyin."
+music_skip_failed: "⚠️ Sonraki parça yüklenemedi. /play ile başka bir parça deneyin."
+music_timeout: "⌛ /{0} zaman aşımına uğradı. Tekrar deneyin."
+music_private: "🔒 Bu grup botu kullanmaya yetkili değil."
+command_unknown: "❔ Bilinmeyen komut. Komutlar için /help yazın."

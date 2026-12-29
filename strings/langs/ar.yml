@@ -1205,3 +1205,18 @@ yt_unknown_title : "غير معروف"
 yt_dlp_no_stream_url : "لم يُرجع yt-dlp أي رابط بث"
 
 play_usage: "🎵 <b>تشغيل أغنية</b>\n\n<code>/{0} &lt;اسم الأغنية أو الرابط&gt;</code>\nمثال · <code>/{0} tum hi ho</code>\n\nأو رد على ملف صوتي أو فيديو باستخدام <code>/{0}</code>"
+
+# Music command feedback
+music_processing: "⏳ جارٍ تنفيذ /{0}…"
+music_skipping: "⏭ جارٍ الانتقال إلى المقطع التالي…"
+music_preparing: "🎧 جارٍ تحضير <b>{0}</b>…"
+music_waiting: "⏳ تم استلام /{0}. بانتظار انتهاء الأمر السابق…"
+music_busy: "⌛ قائمة الانتظار مشغولة. لم يُنفَّذ /{0}. حاول بعد قليل."
+music_cancelled: "⏹ توقف التشغيل وأُلغي الطلب."
+music_changed: "🔄 تغيّر المقطع بالفعل. تحقق من /queue."
+music_permission_error: "⚠️ تعذر التحقق من صلاحياتك عبر تيليجرام. حاول مجددًا."
+music_failed: "⚠️ تعذر إكمال /{0}. حاول مجددًا."
+music_skip_failed: "⚠️ تعذر تحميل المقطع التالي. جرّب عنوانًا آخر مع /play."
+music_timeout: "⌛ انتهت مهلة /{0}. حاول مجددًا."
+music_private: "🔒 هذه المجموعة غير مخولة باستخدام البوت."
+command_unknown: "❔ أمر غير معروف. استخدم /help لعرض الأوامر."

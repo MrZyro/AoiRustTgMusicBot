@@ -39,6 +39,18 @@ pub enum CallStatus {
     Reconnecting,
 }
 
+/// Keep a normal end of queue distinct from a failed source, a stopped
+/// session and a concurrent stream change. Only Started confirms a skip.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SkipOutcome {
+    Started(String),
+    Empty,
+    Cancelled,
+    Changed,
+    Failed,
+    TimedOut,
+}
+
 enum Control {
     Pause,
     Resume,
@@ -383,10 +395,13 @@ impl VoiceEngine {
             if let Some(api) = self.media_api.get() {
                 let is_video = matches!(track.kind, StreamKind::Video | StreamKind::TelegramVideo);
                 let stem = format!("{chat_id}_{is_video}_{}", track.id);
-                let local_path = api
-                    .download_stream_to(&raw, Path::new("downloads"), &stem, is_video)
-                    .await
-                    .map_err(|e| anyhow!("Media download failed: {e}"))?;
+                let local_path = tokio::time::timeout(
+                    Duration::from_secs(90),
+                    api.download_stream_to(&raw, Path::new("downloads"), &stem, is_video),
+                )
+                .await
+                .map_err(|_| anyhow!("playback timed out"))?
+                .map_err(|e| anyhow!("Media download failed: {e}"))?;
                 let local_str = local_path.to_string_lossy().into_owned();
                 track.stream_url = local_str.clone();
                 return Ok(local_str);
@@ -513,9 +528,9 @@ impl VoiceEngine {
         });
     }
 
-    pub async fn skip(&self, chat_id: i64, count: usize) -> bool {
+    pub(crate) async fn skip(&self, chat_id: i64, count: usize) -> SkipOutcome {
         let Some(call) = self.get_call(chat_id) else {
-            return false;
+            return SkipOutcome::Cancelled;
         };
         let started = self.last_started.get(&chat_id).map(|t| *t);
         self.advance(&call, Some(count), started).await
@@ -528,42 +543,57 @@ impl VoiceEngine {
         call: &ActiveCall,
         skip: Option<usize>,
         started: Option<Instant>,
-    ) -> bool {
+    ) -> SkipOutcome {
         let chat_id = call.chat_id;
         let _transition = self.transition(chat_id).await;
         if call.session.is_cancelled() || !self.current_session(chat_id, &call.session) {
-            return false;
+            return SkipOutcome::Cancelled;
         }
         if self.last_started.get(&chat_id).map(|t| *t) != started {
-            return true; // A concurrent skip/seek already replaced this stream.
+            return SkipOutcome::Changed; // A concurrent skip/seek already replaced this stream.
         }
         let Some(queue) = self.queue.get() else {
-            return false;
+            return SkipOutcome::Cancelled;
         };
         let mut next = match skip {
             Some(count) => queue.skip_n(chat_id, count),
             None => queue.advance(chat_id),
         };
         let mut seed = call.current_track.clone();
+        let mut outcome = SkipOutcome::Empty;
+        // A bad sequence of autoplay candidates must not hold the queue
+        // for ten full media API timeouts. Leave the worker on expiry.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
         for _ in 0..10 {
             if call.session.is_cancelled() {
-                return false;
+                return SkipOutcome::Cancelled;
             }
             let autoplay = self.autoplay_fn.get().is_some_and(|f| f(chat_id));
             if next.is_none() && autoplay {
+                outcome = SkipOutcome::Failed;
                 if let Some(platforms) = self.platforms.get() {
                     next = tokio::select! {
                         biased;
-                        _ = call.session.cancelled() => return false,
+                        _ = call.session.cancelled() => return SkipOutcome::Cancelled,
+                        _ = tokio::time::sleep_until(deadline) => {
+                            outcome = SkipOutcome::TimedOut;
+                            break;
+                        }
                         track = platforms.autoplay_next(queue, chat_id, &seed) => track,
                     };
                 }
             }
             let Some(track) = next.take() else { break };
-            match self.change_stream(chat_id, track.clone()).await {
+            let Ok(result) =
+                tokio::time::timeout_at(deadline, self.change_stream(chat_id, track.clone())).await
+            else {
+                outcome = SkipOutcome::TimedOut;
+                break;
+            };
+            match result {
                 Ok(()) => {
                     if call.session.is_cancelled() {
-                        return false;
+                        return SkipOutcome::Cancelled;
                     }
                     if let Some(db) = self.db.get() {
                         db.record_play(chat_id, track.requested_by_id, &track.id, &track.title);
@@ -576,12 +606,17 @@ impl VoiceEngine {
                             warn!("Could not send player in {chat_id}: {e}");
                         }
                     }
-                    return true;
+                    return if call.session.is_cancelled() {
+                        SkipOutcome::Cancelled
+                    } else {
+                        SkipOutcome::Started(track.title)
+                    };
                 }
                 Err(e) => {
                     if call.session.is_cancelled() {
-                        return false;
+                        return SkipOutcome::Cancelled;
                     }
+                    outcome = SkipOutcome::Failed;
                     warn!("Track failed in {chat_id}, trying next: {e}");
                     // Broken tracks must not loop/re-enter the queue.
                     next = queue.skip_n(chat_id, 1);
@@ -593,7 +628,7 @@ impl VoiceEngine {
         if skip.is_none() {
             self.ended_notice(chat_id, false).await;
         }
-        false
+        outcome
     }
 
     /// Build FFmpeg arguments for streaming audio or video to Telegram group calls.
@@ -719,10 +754,19 @@ impl VoiceEngine {
                 src = self.resolve_playable_source(chat_id, &mut track) => src?,
             };
             info!("Joining chat {chat_id} via assistant #{assistant_index} (video={is_video})");
-            if let Err(e) = calls.play(chat_id, source(&stream_src, is_video)).await {
+            let joined = tokio::select! {
+                biased;
+                _ = session.cancelled() => Err(anyhow!("voice chat ended during join")),
+                result = tokio::time::timeout(Duration::from_secs(45),
+                    calls.play(chat_id, source(&stream_src, is_video))) => match result {
+                    Ok(result) => result.map_err(|e| anyhow!("assistant could not start the voice chat: {e}")),
+                    Err(_) => Err(anyhow!("playback timed out")),
+                }
+            };
+            if let Err(e) = joined {
                 let _ = calls.leave(chat_id).await;
                 Self::cleanup_local_file(&track);
-                return Err(anyhow!("assistant could not start the voice chat: {e}"));
+                return Err(e);
             }
             let call = ActiveCall {
                 chat_id,
@@ -1003,7 +1047,7 @@ impl VoiceEngine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use crate::core::music::LoopMode;
@@ -1013,7 +1057,7 @@ mod tests {
         Mock, MockServer, ResponseTemplate,
     };
 
-    fn fake_call(engine: &VoiceEngine, chat_id: i64) -> ActiveCall {
+    pub(crate) fn fake_call(engine: &VoiceEngine, chat_id: i64) -> ActiveCall {
         let track = QueuedTrack {
             id: "current".into(),
             title: "Current".into(),
@@ -1103,7 +1147,23 @@ mod tests {
         assert_eq!(queue.loop_mode(-123), LoopMode::Off);
         assert!(engine.is_active(-456) && queue.current(-456).is_some());
         assert!(engine.change_stream(-123, queued).await.is_err());
-        assert!(!engine.skip(-123, 1).await);
+        assert_eq!(engine.skip(-123, 1).await, SkipOutcome::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn skip_distinguishes_empty_queue_bad_media_and_changed_stream() {
+        let engine = VoiceEngine::new();
+        let call = fake_call(&engine, -7);
+        assert_eq!(
+            engine.advance(&call, Some(1), None).await,
+            SkipOutcome::Changed
+        );
+        assert_eq!(engine.skip(-7, 1).await, SkipOutcome::Empty);
+        let mut bad = fake_call(&engine, -7).current_track;
+        bad.stream_url.clear();
+        engine.queue.get().unwrap().enqueue(-7, bad, false).unwrap();
+        assert_eq!(engine.skip(-7, 1).await, SkipOutcome::Failed);
+        assert!(!engine.is_active(-7));
     }
 
     #[tokio::test]
@@ -1135,7 +1195,10 @@ mod tests {
         assert!(playlist.is_cancelled());
         assert!(!engine.session_token(-7).is_cancelled());
         assert!(!engine.end_session(&old).await);
-        assert!(!engine.advance(&old, None, None).await);
+        assert_eq!(
+            engine.advance(&old, None, None).await,
+            SkipOutcome::Cancelled
+        );
         assert!(engine.current_session(-7, &new.session));
         assert!(engine.queue.get().unwrap().current(-7).is_some());
     }
@@ -1171,7 +1234,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             engine.stop_stream(-7).await.unwrap();
-            assert!(!skip.await.unwrap());
+            assert_eq!(skip.await.unwrap(), SkipOutcome::Cancelled);
         })
         .await
         .expect("stop must interrupt a stalled download");

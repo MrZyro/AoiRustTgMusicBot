@@ -66,6 +66,7 @@ fn every_help_command_has_a_handler() {
     let mut handler_src = String::new();
     for rel in [
         "src/core/bot/mod.rs",
+        "src/core/bot/playback.rs",
         "src/plugins/play/mod.rs",
         "src/plugins/admins/mod.rs",
         "src/plugins/sudo/mod.rs",
